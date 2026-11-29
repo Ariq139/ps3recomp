@@ -35,5 +35,15 @@ with tempfile.TemporaryDirectory(prefix='spu-interp-handoff-') as tmp:
         if result.returncode:
             print(result.stderr[-2500:])
             failed.append(mode)
+    for setting in ('0', '1', 'shadow'):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
+        env.update(SPU_DISPATCH_CACHE=setting, SPU_DISPATCH_CACHE_MISSES='1')
+        result = subprocess.run([str(binary), 'dcache-miss'], capture_output=True,
+                                text=True, timeout=5, cwd=tmp, env=env)
+        print(result.stdout.strip())
+        if result.returncode or 'shadow mismatch' in result.stderr:
+            print(result.stderr[-2500:])
+            failed.append('dcache-miss:' + setting)
     if failed:
         raise SystemExit('FAILED: ' + ', '.join(failed))

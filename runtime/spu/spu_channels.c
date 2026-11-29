@@ -1948,18 +1948,10 @@ static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa
  *    same address starts with id 0 and takes a fresh one.
  * A verified slot is not re-compared, as without the cache (verify once per
  * load); a store by SPU code into a verified span is not tracked, the same as
- * there. Misses (NULL) are not cached, so a rejected or unlifted target is
- * resolved every time, as before. SPU_DISPATCH_CACHE=shadow runs the full
- * resolver on every hit, counts disagreements and returns its answer. */
-typedef struct {
-    spu_lifted_fn fn;
-    uint32_t id, lsa, rgen, residency;
-    int image, ovl, task;
-    /* A relocatable resolution also sets ctx->reloc_delta, which a hit must
-     * repeat: residency fixes the placement, so the delta is part of the answer. */
-    int reloc;
-    int32_t reloc_delta;
-} spu_dcache_ent;
+ * there. Misses are normally not cached. SPU_DISPATCH_CACHE_MISSES=1
+ * admits NULL only without bounded resident code, whose verification can
+ * depend on LS bytes. SPU_DISPATCH_CACHE=shadow still resolves every hit. */
+#include "spu_dcache_policy.h"
 #define SPU_DCACHE_ENTRIES 512u
 static SPU_TLS spu_dcache_ent t_dcache[SPU_DCACHE_ENTRIES];
 static uint32_t s_dcache_next_id;
@@ -1971,6 +1963,8 @@ static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
     if (m < 0) {
         const char* e = getenv("SPU_DISPATCH_CACHE");
         m = !e ? 1 : (!strcmp(e, "0") || !strcmp(e, "off")) ? 0 : !strcmp(e, "shadow") ? 2 : 1;
+        const char* negative = getenv("SPU_DISPATCH_CACHE_MISSES");
+        if (m && negative && !strcmp(negative, "1")) m |= SPU_DCACHE_NEGATIVE;
         __atomic_store_n(&s_mode, m, __ATOMIC_RELAXED);
     }
     return m;
@@ -2000,11 +1994,10 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      * a count newer than the registry it saw. */
     const uint32_t rgen = atomic_load_explicit(&s_registry_count, memory_order_acquire);
     spu_dcache_ent* e = &t_dcache[((lsa >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
-    if (e->fn && e->id == id && e->lsa == lsa && e->rgen == rgen &&
-        e->residency == c->dcache_residency && e->image == c->image_id &&
-        e->ovl == c->resident_ovl && e->task == c->resident_task) {
+    const int shadow = (mode & 3) == 2;
+    if (spu_dcache_matches(e, c, id, lsa, rgen, mode)) {
         if (e->reloc) c->reloc_delta = e->reloc_delta;
-        if (mode == 2) {
+        if (shadow) {
             __atomic_fetch_add(&s_dcache_hits, 1, __ATOMIC_RELAXED);
             const spu_lifted_fn full = spu_lifted_lookup_full(ctx, lsa, NULL);
             if (full != e->fn) {
@@ -2012,27 +2005,22 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
                     fprintf(stderr, "[spu-dcache] shadow mismatch img=%d ovl=%d task=%d lsa=0x%05X "
                             "cached=%p full=%p\n", c->image_id, c->resident_ovl, c->resident_task,
                             lsa, (void*)e->fn, (void*)full);
-                e->fn = NULL;
+                spu_dcache_invalidate(e);
                 return full;
             }
             spu_dcache_shadow_stats();
         }
         return e->fn;
     }
-    if (mode == 2) {   /* shared counters only in shadow mode: they would bounce between SPU threads */
+    if (shadow) {   /* shared counters only in shadow mode: they would bounce between SPU threads */
         __atomic_fetch_add(&s_dcache_misses, 1, __ATOMIC_RELAXED);
         spu_dcache_shadow_stats();
     }
     int reloc = 0;
     const spu_lifted_fn fn = spu_lifted_lookup_full(ctx, lsa, &reloc);
-    if (fn) {
-        /* The resolver may have verified a pending slot; the entry records the
-         * residency it resolved against, read after it. */
-        e->fn = fn; e->id = id; e->lsa = lsa; e->rgen = rgen;
-        e->residency = c->dcache_residency; e->image = c->image_id;
-        e->ovl = c->resident_ovl; e->task = c->resident_task;
-        e->reloc = reloc; e->reloc_delta = c->reloc_delta;
-    }
+    /* A successful resolution can verify a pending slot; snapshot the
+     * residency after it. Negative admission rejects every bounded slot. */
+    spu_dcache_store(e, c, id, lsa, rgen, fn, reloc, mode);
     return fn;
 }
 

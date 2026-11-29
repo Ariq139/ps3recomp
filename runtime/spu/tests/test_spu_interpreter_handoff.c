@@ -65,6 +65,21 @@ int main(int argc, char** argv) {
         spu_register_function(0x204, wrong_continuation);
     spu_register_function(0x240, finish);
     if (!strcmp(mode, "top-zero")) spu_register_function(0, finish);
+    if (!strcmp(mode, "dcache-miss")) {
+        /* Real registry: two misses, then append a new entry. A cached
+         * miss must expire on registration and context lifetime change. */
+        assert(spu_lifted_lookup(&ctx, 0x4000) == NULL);
+        assert(spu_lifted_lookup(&ctx, 0x4000) == NULL);
+        spu_register_function(0x4000, finish);
+        assert(spu_lifted_lookup(&ctx, 0x4000) == finish);
+        spu_context_init(&ctx, 0);
+        ctx.image_id = 78;
+        assert(spu_lifted_lookup(&ctx, 0x4000) == NULL);
+        ctx.resident_task = 77;
+        assert(spu_lifted_lookup(&ctx, 0x4000) == finish);
+        puts("dcache-miss PASS");
+        return 0;
+    }
     if (!strcmp(mode, "negative-stepcap")) {
         ctx.image_id = -1;
         spu_begin_image(0);

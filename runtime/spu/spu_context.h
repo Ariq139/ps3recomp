@@ -441,6 +441,10 @@ typedef struct spu_context {
      * reservation ends on this thread. Owner thread only. */
     uint32_t coh_live_line;
     int coh_live_counted;
+
+    /* Optional membership hint under the lock-line lock, slot + 1. A
+     * pointer comparison validates the hint before using it. */
+    unsigned coh_holder_slot;
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own

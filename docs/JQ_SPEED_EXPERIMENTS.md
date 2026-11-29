@@ -79,3 +79,32 @@ tails, unsigned extrema and output canaries) and 200 full 256 KiB staging
 comparisons against scalar reset/copies plus rejected-layout cases. The
 Windows shared-header lifecycle regression was extended but not executed.
 No real game, D3D12 or Windows integration measurement available.
+
+## Third batch: SPU resolver misses and membership index
+
+- SPU_DISPATCH_CACHE_MISSES=1 adds generation-qualified complete NULL
+  resolutions to the existing dispatch cache; SPU_DISPATCH_CACHE=0 still
+  disables it. No negative entries for bounded resident overlays (the
+  verification can depend on live LS bytes). Full lifetime, image, task,
+  overlay, residency, registry-generation and PC key preserved. Shadow mode
+  re-resolves NULL hits too and clears the entry identity on disagreement.
+- PS3RECOMP_SPU_HOLDER_INDEX=1 adds a pointer-validated slot hint under
+  the existing lock-line lock, speeding membership and removal after the
+  first registration. Stale hints fall back to a scan; swap-removal repairs
+  the moved entry. No change to writer notification scans, watches, live-line
+  counters, lock-free retargeting, atomic fences or LR event publication.
+  The per-line holder index remains deferred.
+
+Local Linux policy tests (minimal context fixture, not a runtime build):
+
+    gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_spu_speed_indexes.c -o speed-indexes-test
+    ./speed-indexes-test
+
+PASS: key invalidation, overlay rejection, original positive-hit semantics,
+40,000 randomized holder operations including stale slots. Original JQ helper
+and trace tests also reran successfully. The real interpreter handoff fixture
+now includes a registration-after-miss regression in off/on/shadow modes;
+it was not run locally. Run the existing real coherency fixture with the
+holder flag on and off, including range cleanup and ABA/wake tests.
+All experiments retain default-off switches (header pooling extends the
+existing opt-in). No measured title speedup or full build is claimed.

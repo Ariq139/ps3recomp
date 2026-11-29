@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include "spu_coherency.h"
 #include "spu_coh_bitmap.h"
+#include "spu_coh_holder_index.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -160,6 +161,17 @@ static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
  * few entries ahead. */
 static spu_context** s_coh_ctxs;
 static unsigned s_coh_n, s_coh_cap;
+
+/* Called only under the lock-line lock. This policy is launch-time only. */
+static int spu_coh_holder_index_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("PS3RECOMP_SPU_HOLDER_INDEX");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled;
+}
 #define SPU_COH_PREFETCH 4
 static inline void spu_coh_prefetch_holder(unsigned i)
 {
@@ -266,8 +278,11 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 
     if (!ctx) return;
     spu_coh_live_begin(ctx, ea);   /* counted before the caller reads the line */
-    for (unsigned i = 0; i < s_coh_n; i++)
-        if (s_coh_ctxs[i] == ctx) { __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED); return; }
+    const int indexed = spu_coh_holder_index_enabled();
+    if (spu_coh_holder_find(s_coh_ctxs, s_coh_n, ctx, indexed) < s_coh_n) {
+        __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
+        return;
+    }
     if (s_coh_n == s_coh_cap) {
         unsigned cap = s_coh_cap ? s_coh_cap * 2u : 64u;
         spu_context** grown = (spu_context**)realloc(s_coh_ctxs, cap * sizeof(*grown));
@@ -279,7 +294,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         s_coh_ctxs = grown;
         s_coh_cap = cap;
     }
-    s_coh_ctxs[s_coh_n++] = ctx;
+    spu_coh_holder_insert(s_coh_ctxs, &s_coh_n, ctx, indexed);
     __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
 }
 
@@ -331,11 +346,11 @@ void spu_coh_unregister(spu_context* ctx)
      * (or its whole async thread) was gone. GH3 at -O2 crashed that way in
      * spu_coh_notify_write, reading a freed thread stack. */
     spu_lockline_lock();
-    for (unsigned i = 0; i < s_coh_n; i++) {
-        if (s_coh_ctxs[i] != ctx) continue;
-        s_coh_ctxs[i] = s_coh_ctxs[--s_coh_n];   /* order does not matter */
-        break;
-    }
+    const int indexed = spu_coh_holder_index_enabled();
+    const unsigned slot = spu_coh_holder_find(s_coh_ctxs, s_coh_n, ctx, indexed);
+    if (slot < s_coh_n)
+        spu_coh_holder_remove(s_coh_ctxs, &s_coh_n, slot, indexed);
+    ctx->coh_holder_slot = 0;
     __atomic_store_n(&ctx->coh_listed, 0, __ATOMIC_RELAXED);
     spu_coh_live_end(ctx);
     spu_lockline_unlock();
@@ -357,7 +372,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
             if (PS3_LOG_FIRST(_n, 16))
                 fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
                         (void*)c, s_coh_ctxs[i]->image_id);
-            s_coh_ctxs[i] = s_coh_ctxs[--s_coh_n];   /* re-check slot i */
+            spu_coh_holder_remove(s_coh_ctxs, &s_coh_n, i, spu_coh_holder_index_enabled()); /* re-check slot i */
         } else {
             i++;
         }
