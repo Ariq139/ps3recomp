@@ -697,3 +697,8 @@ jobs:
           python3 tools/test_jq_trace_report.py
           python3 tools/test_sys_memory_container.py
           python3 tools/test_spu_interpreter_handoff.py
+
+      - name: Run host speed helper regressions
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} -std=c++17 -O2 -UNDEBUG -ffp-contract=off tests/test_host_speed_helpers.cpp -o /tmp/test_host_speed_helpers
+          /tmp/test_host_speed_helpers

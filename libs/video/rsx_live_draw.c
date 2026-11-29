@@ -129,6 +129,8 @@ extern volatile unsigned long long g_yz_auto_start_tick;
 #define LD_SWAP_BUFFERS  2
 #define MAX_SURFACES     64
 #define MAX_TEXTURES     1024
+#include "rsx_texture_speed.h"
+_Static_assert(MAX_TEXTURES == RSX_TEXTURE_LRU_SLOTS, "texture LRU capacity");
 #define MAX_RETIRED_TEXTURES 4096
 #define MAX_VTEX         64
 #define MAX_SAMPLERS     128
@@ -322,6 +324,7 @@ typedef struct {
     ID3D12Resource*            white_tex;
     texcache_t                 textures[MAX_TEXTURES];
     u32                        n_textures;
+    rsx_texture_lru            texture_lru;
     u32                        texture_heads[2 * MAX_TEXTURES];
     u32                        texture_next[MAX_TEXTURES], texture_bucket[MAX_TEXTURES];
     vtexcache_t                vtex[MAX_VTEX];
@@ -2178,6 +2181,16 @@ static u32 texture_source_span(const rsx_dsp_texture* t)
     return t->cubemap ? span * 6 : span;
 }
 
+static int ld_parallel_texture_hash(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_LD_PARALLEL_TEXTURE_HASH");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled;
+}
+
 static u64 texture_content_hash(const rsx_dsp_texture* t, int* readable)
 {
     const u32 span = texture_source_span(t);
@@ -2214,6 +2227,10 @@ static u64 texture_content_hash(const rsx_dsp_texture* t, int* readable)
 
     /* One hash per cached texture per presented frame.  Word-at-a-time FNV is
      * deliberately cheap; this is a mutation detector, not a content ID. */
+    if (ld_parallel_texture_hash()) {
+        *readable = 1;
+        return rsx_texture_hash_parallel(src, span);
+    }
     u64 hash = 1469598103934665603ull;
     u32 i = 0;
     for (; i + 8 <= span; i += 8) {
@@ -2586,6 +2603,11 @@ static void ld_texture_index_insert(u32 index, u32 bucket)
 static u32 texture_srv_slot(const rsx_dsp_texture* t)
 {
     const u32 remap = t->remap & 0xFFFF;
+    static int lru_enabled = -1;
+    if (lru_enabled < 0) {
+        const char* e = getenv("RSX_LD_TEXTURE_LRU");
+        lru_enabled = e && !strcmp(e, "1");
+    }
     static int refresh_enabled = -1;
     if (refresh_enabled < 0)
         refresh_enabled = getenv("RSX_NO_TEX_REFRESH") ? 0 : 1;
@@ -2672,6 +2694,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             }
         }
         entry->last_use_serial = ++g_ld_texture_use_serial;
+        if (lru_enabled) rsx_texture_lru_touch(&g.texture_lru, i);
         return entry->tex ? SRV_TEXTURE_BASE + i : SRV_WHITE;
     }
 
@@ -2691,11 +2714,15 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
          * so rewriting this CPU cache slot cannot alter earlier draws.
          */
         g_ld_texture_cache_full++;
-        index = 0;
-        for (u32 i = 1; i < g.n_textures; i++)
-            if (g.textures[i].last_use_serial <
-                g.textures[index].last_use_serial)
-                index = i;
+        if (lru_enabled && g.texture_lru.first && g.texture_lru.first <= g.n_textures) {
+            index = g.texture_lru.first - 1u;
+        } else {
+            index = 0;
+            for (u32 i = 1; i < g.n_textures; i++)
+                if (g.textures[i].last_use_serial <
+                    g.textures[index].last_use_serial)
+                    index = i;
+        }
         evicted = g.textures[index].tex;
         g_ld_texture_cache_evictions++;
         if (g_ld_texture_cache_full <= 16 ||
@@ -2744,8 +2771,10 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
     }
     /* Failed nonfull entries are cached as white by the baseline too.
      * Failed full-cache replacements leave the old key and index intact. */
-    if (indexed && (replacement.tex || !cache_was_full))
-        ld_texture_index_insert(index, bucket);
+    if (replacement.tex || !cache_was_full) {
+        if (indexed) ld_texture_index_insert(index, bucket);
+        if (lru_enabled) rsx_texture_lru_touch(&g.texture_lru, index);
+    }
     return replacement.tex ? SRV_TEXTURE_BASE + index : SRV_WHITE;
 }
 
@@ -2840,7 +2869,8 @@ static u64 vertex_texture_hash(const rsx_dsp_vertex_texture* vt,
     const u8* src = span ? guest_ptr(vt->location, vt->offset, span) : NULL;
     if (out_src) *out_src = src;
     if (out_pitch) *out_pitch = pitch;
-    return src ? fnv1a(src, span, 1469598103934665603ull) : 0;
+    return src ? (ld_parallel_texture_hash() ? rsx_texture_hash_parallel(src, span)
+                  : fnv1a(src, span, 1469598103934665603ull)) : 0;
 }
 
 static ID3D12Resource* decode_vertex_texture(

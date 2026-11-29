@@ -215,3 +215,37 @@ tail avoids only 176/304 bytes, potentially less than its extra clear-range
 overhead. Benchmark all switches independently and reject any non-improving
 or divergent path. Full title performance and Windows release compatibility
 are outstanding; regenerate/rebuild all users of spu_context.
+
+## Sixth batch: PPU/HLE bulk memory, audio and render/lookup experiments
+
+- PPU/HLE block reservation checks and locked notification walks now reuse the
+  existing byte-wise scanner used by SPU DMA, including modulo-32-bit range
+  splitting. No extra reservation bitmap or weakened lock protocol.
+- RSX_LD_PARALLEL_TEXTURE_HASH=1: alternate full-span runtime mutation hash
+  (four independent word chains) for live draw fragment and vertex textures.
+  All bytes remain covered. Hash values differ; do not use for persistent
+  shader or content IDs. This does not change the other backend's sparse hash.
+- AUDIO_SURROUND_SIMD=1: stable gain 7.1 to stereo downmix in SSE2 pairs.
+  AUDIO_ADD_DATA_SIMD=1: SIMD source/prior loads and arithmetic for disjoint
+  aligned PCM blocks with no existing destination reservation or active watch;
+  each write still goes through vm_write_f32. Ramps, overlapping or wrapping
+  buffers, reservation/watch mode, and other AddData layouts keep scalar code.
+  Both require the existing AUDIO_ENABLE_SSE2_MIX=1 build and appropriate
+  FP mode (no reassociation or FMA). Guest buffers must be synchronized.
+- RSX_LD_TEXTURE_LRU=1: O(1) live-draw LRU victim and touch using per-slot
+  links; failed full-cache replacement does not change recency, white
+  entries and resource retirement retain old semantics. This does not alter
+  the main D3D12 batch-used slot eviction policy.
+- RSX_FP_METADATA_ASSOC=1: two-way 64-entry FP metadata cache. Full captured
+  instruction/constant validation and sanitizer behavior are unchanged.
+- Build defines PS3RECOMP_PPU_ASSOC_CACHE=1 and
+  PS3RECOMP_PPU_PROF_ASSOC_CACHE=1: two-way per-thread caches at the original
+  entry counts, indirect targets retain the registry generation check.
+  Profiler assumes the same boot-time immutable inverse table as before.
+  These are compile-time switches to preserve original hot loops by default.
+
+The new helper test is tests/test_host_speed_helpers.cpp; Linux CI runs it.
+No full build, Windows audio/RSX execution or title benchmark is established
+by these changes. Verify both build configurations and measure each flag
+independently. Associativity can trade extra comparisons for fewer misses;
+the SIMD AddData path retains scalar stores and may offer limited benefit.

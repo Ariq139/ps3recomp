@@ -3,6 +3,7 @@
 #include "rsx_fp_decompiler.h"
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define RSX_FP_METADATA_BYTES 4096u
 /* Every constant follows a 16-byte instruction, so at most 128 payloads
@@ -15,12 +16,36 @@ typedef struct {
     u32 offsets[RSX_FP_METADATA_OFFSETS];
     rsx_fp_constant_block constants;
 } rsx_fp_metadata;
-typedef struct { rsx_fp_metadata entries[64]; } rsx_fp_metadata_cache;
+typedef struct {
+    rsx_fp_metadata entries[64];
+    unsigned char next[32];
+} rsx_fp_metadata_cache;
+
+static inline rsx_fp_metadata* rsx_fp_metadata_slot(rsx_fp_metadata_cache* cache,
+                                                  const u8* code, int associative)
+{
+    const uintptr_t key = (uintptr_t)code >> 4;
+    if (!associative) return &cache->entries[key & 63u];
+    const unsigned set = (unsigned)(key ^ (key >> 9) ^ (key >> 19)) & 31u;
+    rsx_fp_metadata* a = &cache->entries[set*2u];
+    unsigned way = cache->next[set];
+    for (unsigned i=0;i<2;++i) {
+        if (a[i].bytes && a[i].source == code) { way=i; break; }
+        if (!a[i].bytes) way=i;
+    }
+    cache->next[set] = (unsigned char)(way ^ 1u);
+    return &a[way];
+}
 
 static const rsx_fp_metadata* rsx_fp_metadata_get(rsx_fp_metadata_cache* cache, const u8* code)
 {
     if (!code) return NULL;
-    rsx_fp_metadata* e = &cache->entries[((uintptr_t)code >> 4) & 63u];
+    static int associative = -1;
+    if (associative < 0) {
+        const char* mode = getenv("RSX_FP_METADATA_ASSOC");
+        associative = mode && !strcmp(mode, "1");
+    }
+    rsx_fp_metadata* e = rsx_fp_metadata_slot(cache, code, associative);
     if (e->bytes && e->source == code) {
         if (!memcmp(e->snapshot, code, e->bytes)) return e;
 

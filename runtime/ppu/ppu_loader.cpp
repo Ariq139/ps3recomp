@@ -34,6 +34,7 @@
 #endif
 
 #include "ppu_thread_lifetime.h"
+#include "ppu_lookup_cache.h"
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #include "ps3emu/aio_service.h"
 #include "../ps3_console.h"
@@ -2516,6 +2517,14 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
      * steps: in God of War HD gameplay it was a third of lv2_syscall. Call
      * sites are few, so each thread keeps its last answer per site. The
      * inverse table is built once, so an answer does not go stale. */
+#if defined(PS3RECOMP_PPU_PROF_ASSOC_CACHE) && PS3RECOMP_PPU_PROF_ASSOC_CACHE
+    static PPU_THREAD_LOCAL PpuLookupCache<uint32_t,128> t_ra;
+    uint32_t cached;
+    if (g_inv_n && t_ra.get((uintptr_t)ra,0,cached)) return cached;
+    const uint32_t g = ppu_prof_resolve_host_slow(ra);
+    if (g_inv_n) t_ra.put((uintptr_t)ra,0,g);
+    return g;
+#else
     struct RaSlot { void* ra; uint32_t guest; };
     static PPU_THREAD_LOCAL RaSlot t_ra[256];
     RaSlot& slot = t_ra[((uintptr_t)ra >> 2) & 255u];
@@ -2523,6 +2532,7 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
     const uint32_t g = ppu_prof_resolve_host_slow(ra);
     if (g_inv_n) { slot.ra = ra; slot.guest = g; }
     return g;
+#endif
 }
 
 static uint32_t ppu_prof_resolve_host_slow(void* ra)
@@ -2555,6 +2565,15 @@ static ppu_fn ppu_lookup(uint32_t a);
  * count they were found under; any later registration retires them. */
 static ppu_fn ppu_lookup_icall(uint32_t a)
 {
+#if defined(PS3RECOMP_PPU_ASSOC_CACHE) && PS3RECOMP_PPU_ASSOC_CACHE
+    static PPU_THREAD_LOCAL PpuLookupCache<ppu_fn,256> t_ic;
+    const uint32_t gen = __atomic_load_n(&g_fn_gen, __ATOMIC_ACQUIRE);
+    ppu_fn fn;
+    if (t_ic.get(a,gen,fn)) return fn;
+    fn = ppu_lookup(a);
+    if (fn) t_ic.put(a,gen,fn);
+    return fn;
+#else
     struct IcSlot { uint32_t addr, gen; ppu_fn fn; };
     static PPU_THREAD_LOCAL IcSlot t_ic[512];
     IcSlot& s = t_ic[(a >> 2) & 511u];
@@ -2563,6 +2582,7 @@ static ppu_fn ppu_lookup_icall(uint32_t a)
     ppu_fn fn = ppu_lookup(a);
     if (fn) { s.addr = a; s.gen = gen; s.fn = fn; }
     return fn;
+#endif
 }
 
 static ppu_fn ppu_lookup(uint32_t a)

@@ -30,6 +30,7 @@
     (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
 # include <emmintrin.h>
 # define AUDIO_MIX_SSE2 1
+# include "audio_simd_pcm.h"
 #else
 # define AUDIO_MIX_SSE2 0
 #endif
@@ -558,9 +559,17 @@ static void audio_mix_one_block(void)
 #endif
 
 #if AUDIO_MIX_SSE2
+        static int surround_simd = -1;
+        if (surround_simd < 0) {
+            const char* e = getenv("AUDIO_SURROUND_SIMD");
+            surround_simd = e && !strcmp(e, "1");
+        }
         if (nch == 2 && !port->level_remaining) {
             audio_mix_stereo_constant(s_mix_buffer, src,
                                       CELL_AUDIO_BLOCK_SAMPLES, port->level_current);
+        } else if (surround_simd && nch == 8 && !port->level_remaining) {
+            audio_mix_surround_constant(s_mix_buffer, src,
+                                        CELL_AUDIO_BLOCK_SAMPLES, port->level_current);
         } else
 #endif
         for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
@@ -1180,7 +1189,28 @@ s32 cellAudioAddData(u32 portNum, const float* data, u32 samples, float volume)
     const u32 block = (u32)(port->write_index % block_count);
     const u32 dst_ea = (u32)(port->port_addr +
                              (u64)block * CELL_AUDIO_BLOCK_SAMPLES * channels * sizeof(float));
-    for (u32 i = 0; i < samples * channels; i++) {
+    u32 i = 0;
+#if AUDIO_MIX_SSE2
+    static int add_simd = -1;
+    if (add_simd < 0) {
+        const char* e = getenv("AUDIO_ADD_DATA_SIMD");
+        add_simd = e && !strcmp(e, "1");
+    }
+    const u32 bytes = samples * channels * sizeof(float);
+    /* Only disjoint, synchronized PCM buffers. The scalar write accessor
+     * still performs every reservation check and diagnostic hook, including
+     * a reservation newly established after this admission check. */
+    if (add_simd && vm_base && audio_pcm_disjoint(src_ea, dst_ea, bytes) &&
+        !(g_ww_lo < g_ww_hi && (u64)g_ww_lo < (u64)dst_ea + bytes && dst_ea < g_ww_hi) &&
+        g_resv_store_active <= 0 && !vm_block_reserved(dst_ea, bytes)) {
+        for (; i + 4u <= samples * channels; i += 4u) {
+            float mixed[4];
+            audio_pcm_add4(mixed, vm_ptr8(src_ea + i*4u), vm_ptr8(dst_ea + i*4u), volume);
+            for (u32 j=0; j<4u; ++j) vm_write_f32(dst_ea+(i+j)*4u, mixed[j]);
+        }
+    }
+#endif
+    for (; i < samples * channels; i++) {
         const float mixed = vm_read_f32(src_ea + i * sizeof(float)) * volume;
         const float prior = vm_read_f32(dst_ea + i * sizeof(float));
         vm_write_f32(dst_ea + i * sizeof(float), prior + mixed);

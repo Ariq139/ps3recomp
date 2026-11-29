@@ -244,20 +244,34 @@ static inline int vm_block_reserved(uint32_t guest_dst, size_t len)
     if (len == 0) return 0;
     uint32_t first = guest_dst & ~127u;
     uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        if (spu_coh_line_reserved(line)) return 1;
-        if (line == last) break;
+    if (first <= last)
+        return spu_coh_next_reserved(first, last) != UINT32_MAX;
+    return spu_coh_next_reserved(first, UINT32_MAX) != UINT32_MAX ||
+           spu_coh_next_reserved(0, last) != UINT32_MAX;
+}
+
+/* Called under the existing lock-line lock. Keep exact ascending line
+ * order, including legacy modulo-32-bit ranges, and never cache a bitmap
+ * byte across a notification. */
+static inline void vm_block_notify_range(uint32_t first, uint32_t last)
+{
+    uint32_t line = spu_coh_next_reserved(first, last);
+    while (line != UINT32_MAX) {
+        spu_coh_notify_write(line);
+        if (line == (last & ~127u)) break;
+        line = spu_coh_next_reserved(line + 128u, last);
     }
-    return 0;
 }
 
 static inline void vm_block_notify(uint32_t guest_dst, size_t len)
 {
+    if (!len) return;
     uint32_t first = guest_dst & ~127u;
     uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        if (spu_coh_is_reserved(line)) spu_coh_notify_write(line);
-        if (line == last) break;
+    if (first <= last) vm_block_notify_range(first, last);
+    else {
+        vm_block_notify_range(first, UINT32_MAX);
+        vm_block_notify_range(0, last);
     }
 }
 
