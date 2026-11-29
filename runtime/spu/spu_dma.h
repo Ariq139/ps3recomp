@@ -19,6 +19,7 @@
 #include "../../include/ps3emu/log_first.h"
 #include "spu_coherency.h"
 #include "spu_coh_bitmap.h"
+#include "spu_dma_put_runs.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -907,29 +908,43 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
              * transfer spans at most 129 lines. */
             uint64_t locked_lines[3] = {0, 0, 0};
             if (span_reserved && a0 != a1 && ((a1 - a0) >> 7) < 64u * 3u) {
-                const uint32_t ea32 = (uint32_t)ea;
-                uint32_t i = 0;
-                for (uint32_t a = a0; ; a += 128u, i++) {
-                    const uint32_t lo = a > ea32 ? a - ea32 : 0u;
-                    const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
-                    if (spu_coh_is_reserved(a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
-                    else memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
-                    if (a == a1) break;
+                static int put_runs_mode = -1;
+                int put_runs = __atomic_load_n(&put_runs_mode, __ATOMIC_RELAXED);
+                if (put_runs < 0) {
+                    const char* e = getenv("SPU_DMA_COALESCE_PUT_RUNS");
+                    put_runs = e && !strcmp(e, "1");
+                    __atomic_store_n(&put_runs_mode, put_runs, __ATOMIC_RELAXED);
                 }
-                spu_lockline_lock();
-                i = 0;
-                for (uint32_t a = a0; ; a += 128u, i++) {
-                    const uint32_t lo = a > ea32 ? a - ea32 : 0u;
-                    const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
-                    if ((locked_lines[i >> 6] >> (i & 63u)) & 1u) {
-                        memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
-                        spu_coh_notify_write_except(a, spu);
-                    } else if (spu_coh_is_reserved(a)) {
-                        spu_coh_notify_write_except(a, spu);   /* reserved after its copy */
+                if (put_runs) {
+                    spu_put_copy_runs(ea_ptr, ls_ptr, (uint32_t)ea, size, locked_lines);
+                    spu_lockline_lock();
+                    spu_put_finish_runs(ea_ptr, ls_ptr, (uint32_t)ea, size, locked_lines, spu);
+                    spu_lockline_unlock();
+                } else {
+                    const uint32_t ea32 = (uint32_t)ea;
+                    uint32_t i = 0;
+                    for (uint32_t a = a0; ; a += 128u, i++) {
+                        const uint32_t lo = a > ea32 ? a - ea32 : 0u;
+                        const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
+                        if (spu_coh_is_reserved(a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
+                        else memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
+                        if (a == a1) break;
                     }
-                    if (a == a1) break;
+                    spu_lockline_lock();
+                    i = 0;
+                    for (uint32_t a = a0; ; a += 128u, i++) {
+                        const uint32_t lo = a > ea32 ? a - ea32 : 0u;
+                        const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
+                        if ((locked_lines[i >> 6] >> (i & 63u)) & 1u) {
+                            memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
+                            spu_coh_notify_write_except(a, spu);
+                        } else if (spu_coh_is_reserved(a)) {
+                            spu_coh_notify_write_except(a, spu);   /* reserved after its copy */
+                        }
+                        if (a == a1) break;
+                    }
+                    spu_lockline_unlock();
                 }
-                spu_lockline_unlock();
             } else if (span_reserved) {
                 spu_lockline_lock();
                 memcpy(ea_ptr, ls_ptr, size);

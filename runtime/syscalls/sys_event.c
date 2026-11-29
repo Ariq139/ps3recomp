@@ -3,6 +3,7 @@
  */
 
 #include "sys_event.h"
+#include "sys_event_ring.h"
 #include "sys_ppu_thread.h"         /* ppu_thread_note_block */
 #include "../ps3_log.h"
 #include "sys_timer.h"             /* lv2_usec_deadline: sub-ms timed waits */
@@ -812,7 +813,7 @@ static int64_t event_queue_receive_pinned(ppu_context* ctx, sys_event_queue_info
     }
 
     sys_event_t evt = q->buffer[q->head];
-    q->head = (q->head + 1) % q->capacity;
+    q->head = sys_event_ring_next(q->head, q->capacity);
     q->count--;
 
     q->waiters--;
@@ -865,7 +866,7 @@ static int64_t event_queue_receive_pinned(ppu_context* ctx, sys_event_queue_info
     }
 
     sys_event_t evt = q->buffer[q->head];
-    q->head = (q->head + 1) % q->capacity;
+    q->head = sys_event_ring_next(q->head, q->capacity);
     q->count--;
 
     q->waiters--;
@@ -957,7 +958,7 @@ int64_t sys_event_queue_tryreceive(ppu_context* ctx)
 
     while (received < max_count && q->count > 0) {
         sys_event_t evt = q->buffer[q->head];
-        q->head = (q->head + 1) % q->capacity;
+        q->head = sys_event_ring_next(q->head, q->capacity);
         q->count--;
 
         if (event_addr != 0) {
@@ -1087,7 +1088,7 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
     }
 
     q->buffer[q->tail] = *evt;
-    q->tail = (q->tail + 1) % q->capacity;
+    q->tail = sys_event_ring_next(q->tail, q->capacity);
     q->count++;
 
 #ifdef _WIN32

@@ -402,6 +402,7 @@ jobs:
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_texture_layout libs/video/tests/test_texture_layout.c libs/video/rsx_texture_layout.c
           /tmp/test_texture_layout
+          RSX_TEXTURE_WIDE_SIMD=1 /tmp/test_texture_layout
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_primitives libs/video/tests/test_rsx_primitives.c
           /tmp/test_rsx_primitives
           # The fragment-program decoder on its own: the word swap, source
@@ -549,6 +550,8 @@ jobs:
           PS3RECOMP_SPU_LIVE_HOLDERS=1 /tmp/test_spu_lockline_peer
           PS3RECOMP_SPU_LINE_INDEX=1 /tmp/test_spu_lockline_peer
           PS3RECOMP_SPU_LINE_INDEX=1 PS3RECOMP_SPU_LIVE_HOLDERS=1 /tmp/test_spu_lockline_peer
+          SPU_DMA_COALESCE_PUT_RUNS=1 /tmp/test_spu_lockline_peer
+          SPU_DMA_COALESCE_PUT_RUNS=1 PS3RECOMP_SPU_LINE_INDEX=1 PS3RECOMP_SPU_LIVE_HOLDERS=1 /tmp/test_spu_lockline_peer
 
       # A task parked in WAIT_SIGNAL, signalled by another SPU. libspurs does
       # that with PUTLLC on the taskset line, which never woke the parked
@@ -705,3 +708,9 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -UNDEBUG -I include libs/video/tests/test_fp_metadata_assoc.c libs/video/rsx_fp_decompiler.c -o /tmp/test_fp_metadata_assoc
           RSX_FP_METADATA_ASSOC=0 /tmp/test_fp_metadata_assoc
           RSX_FP_METADATA_ASSOC=1 /tmp/test_fp_metadata_assoc
+
+      - name: Extra texture, mixed DMA PUT and event ring parity
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -ffp-contract=off tests/test_extra_speed_paths.c -o /tmp/test_extra_speed_paths
+          /tmp/test_extra_speed_paths
+          CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} python3 tools/test_sys_event_queue_race.py

@@ -3,6 +3,7 @@
  */
 #include "rsx_texture_layout.h"
 #include "rsx_texture_simd.h"
+#include "rsx_texture_wide.h"
 
 #include <stdlib.h>   /* getenv, atoi */
 #include <string.h>   /* memcpy       */
@@ -325,6 +326,65 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
 #endif
 
 #if RSX_TEXTURE_SSE2
+    /* Independently opt in to wider format coverage. Resolve policy once
+     * per decode, not per texel; keep the old decoder for all other cases. */
+    static int wide_mode = -1;
+    int wide = __atomic_load_n(&wide_mode, __ATOMIC_RELAXED);
+    if (wide < 0) {
+        const char* e = getenv("RSX_TEXTURE_WIDE_SIMD");
+        wide = e && !strcmp(e, "1");
+        __atomic_store_n(&wide_mode, wide, __ATOMIC_RELAXED);
+    }
+    if (wide && !tl->swizzled && sbpp == dbpp &&
+        (size_t)w * sbpp <= tl->row_bytes && (size_t)w * dbpp <= dst_pitch) {
+        unsigned component = 0;
+        switch (tl->fmt) {
+        case RSX_TEXFMT_R16:
+        case RSX_TEXFMT_R16G16:
+        case RSX_TEXFMT_R16G16F:
+        case RSX_TEXFMT_R16G16B16A16F: component = 2; break;
+        case RSX_TEXFMT_R32F:
+        case RSX_TEXFMT_R32G32B32A32F: component = 4; break;
+        default: break;
+        }
+        if (tl->base_format == 0x90u) {
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+            if (sbpp == 4u) {
+                for (u32 y = 0; y < h; ++y)
+                    rsx_decode_depth24_row(d + (size_t)y * dst_pitch,
+                        src + (size_t)y * tl->row_bytes, w);
+                return;
+            }
+#endif
+        } else if (component && sbpp && !(sbpp % component)) {
+            for (u32 y = 0; y < h; ++y)
+                rsx_decode_endian_row(d + (size_t)y * dst_pitch,
+                    src + (size_t)y * tl->row_bytes, (size_t)w * sbpp, component);
+            return;
+        }
+    }
+    if (wide && tl->swizzled && w >= 4u && h >= 2u &&
+        !(w & (w-1u)) && !(h & (h-1u)) && sbpp == 2u && dbpp == 4u &&
+        (size_t)w * 4u <= dst_pitch &&
+        (tl->base_format == 0x82u || tl->base_format == 0x83u ||
+         tl->base_format == 0x84u || tl->base_format == 0x97u || tl->base_format == 0x9Du)) {
+        const u32 xmask = rsx_swizzle_offset(w-1u, 0, l2w, l2h);
+        /* Low Morton x bits are at positions 0 and 2: one tile consumes
+         * those two bits. Step only the remaining dilated x bits. */
+        const u32 tile_mask = xmask & ~5u;
+        for (u32 y = 0; y < h; y += 2u) {
+            const u32 yoff = rsx_swizzle_offset(0, y, l2w, l2h);
+            u8* top = d + (size_t)y * dst_pitch;
+            u32 xoff = 0;
+            for (u32 x = 0; x < w; x += 4u) {
+                rsx_decode_packed16_tile4x2(top + (size_t)x*4u,
+                    top + dst_pitch + (size_t)x*4u, src + (size_t)(xoff | yoff)*2u,
+                    tl->base_format);
+                xoff = (xoff - tile_mask) & tile_mask;
+            }
+        }
+        return;
+    }
     /* Preserve scalar fallback for unusual layouts, small rows and tails. */
     if (!tl->swizzled && sbpp == 2u && dbpp == 4u &&
         (tl->base_format == 0x82u || tl->base_format == 0x83u ||

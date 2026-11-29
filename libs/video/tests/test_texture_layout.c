@@ -935,8 +935,41 @@ static void test_decode_packed16_exhaustive(void)
     }
 }
 
+/* Full production decoder: rectangular Morton tiles, linear padded rows,
+ * and exact depth/component values. Run with wide SIMD both off and on. */
+static void test_wide_decode_rows_and_tiles(void)
+{
+    static const u32 formats[] = {0x82,0x83,0x84,0x97,0x9D,
+                                  0x92,0x94,0x95,0x9F,0x9A,0x9B,0x9C,0x90};
+    static const u32 widths[] = {4,8,32,7,17};
+    static const u32 heights[] = {2,32,4,3,5};
+    u8 source[32768], output[32768], expected[32768];
+    for (u32 f=0; f<sizeof(formats)/sizeof(formats[0]); ++f) {
+        for (u32 k=0; k<sizeof(widths)/sizeof(widths[0]); ++k) {
+            const u32 w=widths[k], h=heights[k], fmt=formats[f] | (k>=3 ? 0x20u : 0u);
+            rsx_tex_layout l, one;
+            rsx_texture_layout_pitched(fmt,w,h,1024,&l);
+            rsx_texture_layout(formats[f] | 0x20u,1,1,&one);
+            const u32 pitch = w*l.dst_bytes_per_texel+11u;
+            CHECK(l.face_bytes<=sizeof source && pitch*h+1<=sizeof output);
+            for (u32 i=0;i<l.face_bytes;++i) source[i]=(u8)(i*37u+f*23u+k*11u);
+            memset(output,0xCD,sizeof output);memset(expected,0xCD,sizeof expected);
+            for (u32 y=0;y<h;++y) for (u32 x=0;x<w;++x) {
+                const u32 off = l.swizzled
+                    ? rsx_swizzle_offset(x,y,rsx_log2_ceil(w),rsx_log2_ceil(h))*l.bytes_per_texel
+                    : y*l.row_bytes+x*l.bytes_per_texel;
+                rsx_texture_decode(expected+1+y*pitch+x*l.dst_bytes_per_texel,
+                    l.dst_bytes_per_texel,source+off,1,1,&one,0);
+            }
+            rsx_texture_decode(output+1,pitch,source,w,h,&l,0);
+            CHECK(!memcmp(output,expected,sizeof output));
+        }
+    }
+}
+
 int main(void)
 {
+    test_wide_decode_rows_and_tiles();
     test_decode_swizzled_argb_tiles();
     test_decode_packed16_exhaustive();
     test_argb();

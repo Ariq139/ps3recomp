@@ -259,3 +259,32 @@ metadata sources, constant-only mutations and instruction replacement in
 both cache modes. Those actual decoder integration tests have not been run
 locally. The PPU profiler's existing inverse-table publication and
 registration-lifetime assumptions have not been changed.
+
+## Seventh batch: wider texture decoding, mixed DMA PUT and event cursors
+
+- RSX_TEXTURE_WIDE_SIMD=1: additional SSE2 paths in the shared texture
+  decoder: endian-only 16/32-bit component rows, exact DEPTH24_D8 conversion,
+  and 4x2 Morton tiles for all five packed-16 color formats. Preserve
+  pitches, tails, padding, alpha and component bits. The depth vector path
+  is disabled under fast-math; the existing scalar force switch disables
+  all SSE2 paths. Default off for the new paths.
+- SPU_DMA_COALESCE_PUT_RUNS=1: in the existing mixed-reservation PUT path,
+  copy contiguous unmarked runs rather than one 128-byte memcpy per line.
+  Defer observed marked lines; under the original lock, freshly scan marked
+  lines in order and copy only deferred ones. A late mark is notified
+  without replaying bytes. No change to GET, PUTLLC, PUTLLUC, single-line,
+  unreserved-span or wrapping fallback. This is experimental: longer
+  unlocked copies can change reservation timing; run real peer stress.
+- Event ring: replace four modulo cursor updates with increment/wrap.
+  Creation bounds capacity to 1..127, and the queue lock still serializes
+  all cursor updates. No change to capacity, ordering or wake policy.
+
+Actual isolated Linux checks:
+    clang -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined tests/test_extra_speed_paths.c -o extra
+    ./extra
+    # Same command and run using gcc.
+Both passed: 327680 packed texels, 1024 endian row cases, 512 depth row cases,
+4000 mixed DMA spans with synthetic late marks/peer writes (including the
+last 32-bit address range), all 8128 event cursor/capacity pairs. Real
+concurrent DMA and event queue tests and full texture integration are
+scheduled in CI, not claimed executed locally. No title speedup is claimed.
