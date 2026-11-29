@@ -10933,7 +10933,30 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         const char* e = getenv("RSX_RAW_INDEX_SIMD");
         index_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
     }
-    if (index_simd && indexed && !immediate && primitive == RSX_PRIMITIVE_TRIANGLES &&
+    static int primitive_simd = -1;
+    if (primitive_simd < 0) {
+        const char* e = getenv("RSX_RAW_PRIMITIVE_SIMD");
+        primitive_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
+    }
+    if (primitive_simd && output_count >= 24 && !indexed) {
+        rsx_expand_sources(s_raw_vertex_ids, output_count, first, primitive,
+            state->shade_mode == CELL_GCM_FLAT, 1);
+    } else if (primitive_simd && output_count >= 24 && indexed && !immediate &&
+        (primitive != RSX_PRIMITIVE_TRIANGLES || state->shade_mode == CELL_GCM_FLAT) &&
+        (u64)first + count <= 0x100000000ull) {
+        /* All referenced source vertices are contiguous; decode each once.
+         * Truncated quads do not read their unused final one to three indices.
+         * The existing second-half dense scratch is large enough and is not
+         * needed by raw indexed preparation until after this gather. */
+        const u32 source_count = primitive == RSX_PRIMITIVE_QUADS ? count / 4 * 4 : count;
+        u32* source_ids = s_raw_vertex_ids + output_count;
+        rsx_index_decode_be(source_ids, index_data + (u64)first * index_size,
+            source_count, index_size, state->vertex_data_base_index, 1);
+        rsx_expand_sources(s_raw_vertex_ids, output_count, 0, primitive,
+            state->shade_mode == CELL_GCM_FLAT, 1);
+        for (u32 i = 0; i < output_count; ++i)
+            s_raw_vertex_ids[i] = source_ids[s_raw_vertex_ids[i]];
+    } else if (index_simd && indexed && !immediate && primitive == RSX_PRIMITIVE_TRIANGLES &&
         state->shade_mode != CELL_GCM_FLAT && (u64)first + output_count <= 0x100000000ull) {
         rsx_index_decode_be(s_raw_vertex_ids, index_data + (u64)first * index_size,
             output_count, index_size, state->vertex_data_base_index, 1);

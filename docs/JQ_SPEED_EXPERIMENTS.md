@@ -108,3 +108,46 @@ it was not run locally. Run the existing real coherency fixture with the
 holder flag on and off, including range cleanup and ABA/wake tests.
 All experiments retain default-off switches (header pooling extends the
 existing opt-in). No measured title speedup or full build is claimed.
+
+## Fourth batch: decode, DMA, primitive expansion and idle images
+
+Four of the eight follow-up opportunities, independently opt-in:
+
+- SPU_INTERP_DECODE_CACHE=1: 512 direct-mapped decoded instructions per host
+  thread, keyed by exact PC and the freshly fetched 32-bit live instruction.
+  Same-PC replacements, DMA'd overlays, PC-relative decoding and context
+  reuse never bypass the live fetch. No lifted-pointer or executed-state
+  caching, no changes to interpreter stop/rejoin or pause checks.
+- SPU_JOB_COALESCE_DMA=1: only immutable JQ descriptor/binary snapshots with
+  complete bounded lists. Coalesce byte-contiguous source and LS destination
+  ranges without copying alignment gaps. Preserve cache-then-input order,
+  cache pointers and aligned used size; decline malformed/non-beneficial
+  plans to the existing loops. This assumes synchronized source payloads,
+  as ordinary job staging does; does not coalesce asynchronous MFC commands.
+- RSX_RAW_PRIMITIVE_SIMD=1: SSE2 four-triangle repeating patterns for raw
+  triangles/quads/strips/fans, including flat provoking-vertex rotation.
+  Non-immediate indexed expanded/flat primitives decode each referenced
+  source index once in existing dense scratch then gather. Restart-enabled,
+  wrapping indexed, small, immediate and unsupported paths keep old logic.
+  No change to the vertex upload packet or cache validation.
+- SPURS_JQ_PERSIST_IMAGES=1 with SPURS_JQ_SHARE_IMAGES=1: retain idle immutable
+  snapshots in the existing 64-slot directory, each capped at 64 KiB (4 MiB
+  idle payload total plus headers). Pin before full guest-byte comparison on
+  every admission; collision evicts only idle snapshots, live owners remain.
+  Global shutdown detaches all retained entries. Combined with the shared
+  fingerprint switch this can avoid recomputing the hash across jobs whose
+  lifetimes do not overlap. No EA-only identity or guest allocator changes.
+
+Actual local Linux check:
+    cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_speed_followup.c -o speed-followup
+    ./speed-followup
+
+Four helper regressions passed, including 1600 scalar/SSE2 source-expansion
+cases with tails/wrap/canaries, 200 full LS staging comparisons, decode-key
+replacement/collision, and idle-directory ownership. Decoder fixture uses a
+pure stand-in decoder; the real decoder differential test now checks the
+actual decoder across 262144 requests, but was not executed locally. Windows
+CopyPush adds --persist; it was not executed. Indexed gather integration,
+actual game performance, real SPU and D3D12 runtime remain unverified.
+The other four follow-up paths (guest descriptor recycling, per-line holders,
+worker-wakeup tuning and further reset elision) are unchanged by this batch.

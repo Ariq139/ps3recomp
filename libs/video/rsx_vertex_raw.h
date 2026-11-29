@@ -34,6 +34,8 @@ static u32 rsx_raw_vertex_source(u32 primitive, u32 output, int flat)
     return triangle + ((triangle & 1) && corner ? 3 - corner : corner);
 }
 
+#include "rsx_primitive_expand.h"
+
 typedef struct {
     u32 source, size, destination;
 } rsx_raw_vertex_range;

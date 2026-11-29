@@ -264,8 +264,8 @@ static void jq_finish_locked(JqTask* t, s32 status)
 extern int32_t ps3_guest_memory_alloc(uint32_t, uint32_t, uint32_t*);
 extern int32_t ps3_guest_memory_free(uint32_t);
 
-/* Bounded directory of active immutable snapshots. Slots do not own a
- * reference; a task or a temporary comparison pin must keep the image alive.
+/* Bounded directory of immutable snapshots. Normally slots are non-owning.
+ * Optional idle retention owns at most 64 payloads of at most 64 KiB each.
  * Collisions only lose reuse, never invalidate an in-flight job. */
 #define JQ_IMAGE_SLOTS 64u
 struct JqImage {
@@ -274,6 +274,19 @@ struct JqImage {
     uint8_t bytes[];
 };
 static JqImage* s_jq_images[JQ_IMAGE_SLOTS];
+#include "jq_image_directory.h"
+
+static int jq_persist_images(void)
+{
+    static atomic_int cached;
+    int on = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!on) {
+        const char* e = getenv("SPURS_JQ_PERSIST_IMAGES");
+        on = e && !strcmp(e, "1") ? 2 : 1;
+        atomic_store_explicit(&cached, on, memory_order_relaxed);
+    }
+    return on == 2;
+}
 
 static int jq_share_images(void)
 {
@@ -290,10 +303,10 @@ static void jq_image_release(JqImage* image)
 {
     if (!image) return;
     jq_lock();
-    if (--image->refs) { jq_unlock(); return; }
-    if (s_jq_images[image->slot] == image) s_jq_images[image->slot] = NULL;
+    const int destroy = jq_directory_drop(s_jq_images, image, jq_persist_images(),
+        atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
     jq_unlock();
-    free(image);
+    if (destroy) free(image);
 }
 static JqImage* jq_image_capture(u32 ea, u32 size)
 {
@@ -314,8 +327,10 @@ static JqImage* jq_image_capture(u32 ea, u32 size)
     spu_immutable_fingerprint_init(&image->fingerprint);
     memcpy(image->bytes, vm_base + ea, size);
     jq_lock();
-    s_jq_images[slot] = image;
+    JqImage* evicted = jq_directory_publish(s_jq_images, image,
+        jq_persist_images() && atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
     jq_unlock();
+    free(evicted);
     return image;
 }
 
@@ -813,6 +828,9 @@ s32 cellSpursShutdownJobQueue(void)
     s_pool_workers = 0;
     s_pool_stopping = 0;
     jq_release_recycled_locked();
+    if (jq_persist_images())
+        for (unsigned i = 0; i < JQ_IMAGE_SLOTS; ++i)
+            free(jq_directory_detach(s_jq_images, i));
     const JqRejectProfile rejected = s_jq_reject_profile;
     const int report_rejected = s_jq_reject_profile_enabled == 1;
     memset(&s_jq_reject_profile, 0, sizeof(s_jq_reject_profile));

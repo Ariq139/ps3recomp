@@ -41,6 +41,7 @@
 #include "spu_context.h"
 #include "spu_job_context_cache.h"
 #include "spu_job_reset_plan.h"
+#include "spu_stage_copy_plan.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -300,28 +301,43 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     uint32_t dma_base   = job_ea + JH_SIZE;          /* input list ... */
     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
-    for (uint32_t i = 0; i < n_cache; i++) {
-        uint64_t e   = job_g64(job_ea, desc_copy, job_desc_size, cache_base + i * 8u);
-        uint32_t sz  = (uint32_t)(e >> 32);
-        uint32_t eal = (uint32_t)e;
-        if (!sz || !eal) continue;
-        if (p + sz > SPU_LS_SIZE) break;
-        cache_ls[i] = p;
-        memcpy(ls + p, vm_base + eal, sz);
-        p += ALIGN1024(sz);
-    }
-
-    /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
     uint32_t io_cur = io_ls, io_used = 0;
-    for (uint32_t i = 0; i < n_dma; i++) {
-        uint64_t e   = job_g64(job_ea, desc_copy, job_desc_size, dma_base + i * 8u);
-        uint32_t sz  = (uint32_t)((e >> 32) & 0x7FFFu);
-        uint32_t eal = (uint32_t)e;
-        if (!sz || !eal) continue;
-        if (!io_ls || io_cur + sz > SPU_LS_SIZE) break;
-        memcpy(ls + io_cur, vm_base + eal, sz);
-        io_cur  += (sz + 15u) & ~15u;
-        io_used += (sz + 15u) & ~15u;
+    static SPURS_JOB_TLS int coalesce_mode;
+    if (!coalesce_mode) {
+        const char* e = getenv("SPU_JOB_COALESCE_DMA");
+        coalesce_mode = e && !strcmp(e, "1") ? 2 : 1;
+    }
+    spu_stage_plan copies;
+    if (coalesce_mode == 2 && image_copy && desc_copy &&
+        spu_stage_make(&copies, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p)) {
+        spu_stage_execute(&copies, ls, vm_base);
+        memcpy(cache_ls, copies.cache_ls, sizeof(cache_ls));
+        p = copies.cache_end;
+        io_cur = copies.io_end;
+        io_used = io_cur - io_ls;
+    } else {
+        for (uint32_t i = 0; i < n_cache; i++) {
+            uint64_t e   = job_g64(job_ea, desc_copy, job_desc_size, cache_base + i * 8u);
+            uint32_t sz  = (uint32_t)(e >> 32);
+            uint32_t eal = (uint32_t)e;
+            if (!sz || !eal) continue;
+            if (p + sz > SPU_LS_SIZE) break;
+            cache_ls[i] = p;
+            memcpy(ls + p, vm_base + eal, sz);
+            p += ALIGN1024(sz);
+        }
+
+        /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
+        for (uint32_t i = 0; i < n_dma; i++) {
+            uint64_t e   = job_g64(job_ea, desc_copy, job_desc_size, dma_base + i * 8u);
+            uint32_t sz  = (uint32_t)((e >> 32) & 0x7FFFu);
+            uint32_t eal = (uint32_t)e;
+            if (!sz || !eal) continue;
+            if (!io_ls || io_cur + sz > SPU_LS_SIZE) break;
+            memcpy(ls + io_cur, vm_base + eal, sz);
+            io_cur  += (sz + 15u) & ~15u;
+            io_used += (sz + 15u) & ~15u;
+        }
     }
 
     /* ---- context + descriptor, parked above the job's memory region ------

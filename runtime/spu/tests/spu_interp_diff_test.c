@@ -758,6 +758,30 @@ static void emit_cases(long scale) {
     }
 }
 
+/* Actual generated decoder, including relative branch targets and live-word
+ * replacements. Do not compare uninitialized struct padding. */
+static long decode_cache_check(void)
+{
+    static spu_decode_cache_entry entries[SPU_DECODE_CACHE_SIZE];
+    uint32_t seed = 0x12345678;
+    long bad = 0;
+    for (unsigned i=0; i<65536; ++i) {
+        seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5;
+        uint32_t pc = (i*4u) & 0x3FFFCu;
+        for (unsigned j=0; j<4; ++j) {
+            uint32_t word = seed ^ (j == 2 ? 0x100u : 0u);
+            uint32_t at = pc + (j == 3 ? 2048u : 0u);
+            spu_ins a, b;
+            spu_decode1(word, at, &a);
+            spu_decode_cached(entries, word, at, &b);
+            if (a.op!=b.op || a.rt!=b.rt || a.ra!=b.ra || a.rb!=b.rb ||
+                a.rc!=b.rc || a.ch!=b.ch || a.imm!=b.imm || a.tgt!=b.tgt) ++bad;
+        }
+    }
+    printf("decode cache mismatches: %ld\n", bad);
+    return bad;
+}
+
 int main(int argc, char** argv) {
     long scale = 1; const char* only = 0; int npos = 0, emit = 0, lifted = 0;
     for (int i = 1; i < argc; i++) {
@@ -773,7 +797,7 @@ int main(int argc, char** argv) {
     memcpy(g_ls0, g_ctx.ls, sizeof g_ls0);
     rpcs3_oracle_set_ls(g_ls0);
     for (int r = 0; r < 128; r++) fill_reg(r, 0);
-    long dbad = (g_audit || lifted) ? 0 : decode_check();
+    long dbad = (g_audit || lifted) ? 0 : decode_check() + decode_cache_check();
     int failing = 0;
 #ifdef LIFTED_CASES_INC
     if (lifted) {

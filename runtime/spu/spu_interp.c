@@ -73,6 +73,25 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
     }
 }
 
+#include "spu_decode_cache.h"
+#if defined(_MSC_VER)
+#define SPU_DECODE_TLS __declspec(thread)
+#else
+#define SPU_DECODE_TLS __thread
+#endif
+static SPU_DECODE_TLS spu_decode_cache_entry s_decode_cache[SPU_DECODE_CACHE_SIZE];
+static SPU_DECODE_TLS int s_decode_cache_mode;
+
+static inline void spu_decode_live(uint32_t word, uint32_t pc, spu_ins* out)
+{
+    if (!s_decode_cache_mode) {
+        const char* e = getenv("SPU_INTERP_DECODE_CACHE");
+        s_decode_cache_mode = e && !strcmp(e, "1") ? 2 : 1;
+    }
+    spu_decode_cached(s_decode_cache_mode == 2 ? s_decode_cache : NULL, word, pc, out);
+}
+#undef SPU_DECODE_TLS
+
 /* spu_lifted_lookup() is defined by spu_fn_registry.c (the single owner of the
  * lifted-function table + eviction). Declared in spu_interp.h. */
 
@@ -90,7 +109,7 @@ static int spu_step(spu_context* ctx) {
     const uint8_t* p = ctx->ls;
     uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
                   | ((uint32_t)p[m+2] << 8) | p[m+3];
-    spu_ins d; spu_decode1(insn, pc, &d);
+    spu_ins d; spu_decode_live(insn, pc, &d);
     uint32_t next = (pc + 4) & 0x3FFFC;
 
     switch (d.op) {
