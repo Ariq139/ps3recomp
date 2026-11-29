@@ -239,41 +239,7 @@ static inline void vm_memcpy_from(void* host_dst, uint32_t guest_src, size_t len
  * under the lock-line lock, with the lost-reservation event raised per line.
  * Only the lines that are reserved are notified, and a block that touches
  * none takes the plain path. */
-static inline int vm_block_reserved(uint32_t guest_dst, size_t len)
-{
-    if (len == 0) return 0;
-    uint32_t first = guest_dst & ~127u;
-    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    if (first <= last)
-        return spu_coh_next_reserved(first, last) != UINT32_MAX;
-    return spu_coh_next_reserved(first, UINT32_MAX) != UINT32_MAX ||
-           spu_coh_next_reserved(0, last) != UINT32_MAX;
-}
-
-/* Called under the existing lock-line lock. Keep exact ascending line
- * order, including legacy modulo-32-bit ranges, and never cache a bitmap
- * byte across a notification. */
-static inline void vm_block_notify_range(uint32_t first, uint32_t last)
-{
-    uint32_t line = spu_coh_next_reserved(first, last);
-    while (line != UINT32_MAX) {
-        spu_coh_notify_write(line);
-        if (line == (last & ~127u)) break;
-        line = spu_coh_next_reserved(line + 128u, last);
-    }
-}
-
-static inline void vm_block_notify(uint32_t guest_dst, size_t len)
-{
-    if (!len) return;
-    uint32_t first = guest_dst & ~127u;
-    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    if (first <= last) vm_block_notify_range(first, last);
-    else {
-        vm_block_notify_range(first, UINT32_MAX);
-        vm_block_notify_range(0, last);
-    }
-}
+#include "ppu_bulk_reservation.h"
 
 static inline void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t len)
 {

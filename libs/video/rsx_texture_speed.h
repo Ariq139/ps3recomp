@@ -7,6 +7,12 @@
 /* Full-span mutation detector, not a persistent shader/content identity.
  * Four independent word chains expose instruction-level parallelism.
  * Every byte contributes, including unaligned input and a partial tail. */
+static inline uint64_t rsx_texture_hash_round(uint64_t h, uint64_t word)
+{
+    h = (h ^ word) * 1099511628211ull;
+    return (h << 23) | (h >> 41);
+}
+
 static inline uint64_t rsx_texture_hash_parallel(const void* data, size_t n)
 {
     const unsigned char* p=(const unsigned char*)data;
@@ -18,14 +24,18 @@ static inline uint64_t rsx_texture_hash_parallel(const void* data, size_t n)
         uint64_t w,x,y,z;
         memcpy(&w,p+i,8);memcpy(&x,p+i+8,8);
         memcpy(&y,p+i+16,8);memcpy(&z,p+i+24,8);
-        a=(a^w)*prime;b=(b^x)*prime;c=(c^y)*prime;d=(d^z)*prime;
+        a=rsx_texture_hash_round(a,w);b=rsx_texture_hash_round(b,x);
+        c=rsx_texture_hash_round(c,y);d=rsx_texture_hash_round(d,z);
     }
-    a=(a^b)*prime;a=(a^c)*prime;a=(a^d)*prime;
+    a=rsx_texture_hash_round(a,b);a=rsx_texture_hash_round(a,c);a=rsx_texture_hash_round(a,d);
     for (; n-i>=8; i+=8) {
-        uint64_t w;memcpy(&w,p+i,8);a=(a^w)*prime;
+        uint64_t w;memcpy(&w,p+i,8);a=rsx_texture_hash_round(a,w);
     }
     for (; i<n; ++i) a=(a^p[i])*prime;
-    return (a^(uint64_t)n)*prime;
+    a=(a^(uint64_t)n)*prime;
+    a^=a>>33;a*=0xff51afd7ed558ccdull;
+    a^=a>>33;a*=0xc4ceb9fe1a85ec53ull;
+    return a^(a>>33);
 }
 
 /* Intrusive LRU order by slot. A zero-initialized list belongs to one

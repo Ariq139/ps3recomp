@@ -702,3 +702,6 @@ jobs:
         run: |
           ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} -std=c++17 -O2 -UNDEBUG -ffp-contract=off tests/test_host_speed_helpers.cpp -o /tmp/test_host_speed_helpers
           /tmp/test_host_speed_helpers
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -UNDEBUG -I include libs/video/tests/test_fp_metadata_assoc.c libs/video/rsx_fp_decompiler.c -o /tmp/test_fp_metadata_assoc
+          RSX_FP_METADATA_ASSOC=0 /tmp/test_fp_metadata_assoc
+          RSX_FP_METADATA_ASSOC=1 /tmp/test_fp_metadata_assoc

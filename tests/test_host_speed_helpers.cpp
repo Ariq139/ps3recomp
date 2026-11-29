@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cmath>
 #include "../runtime/ppu/ppu_lookup_cache.h"
+#include "../runtime/ppu/ppu_bulk_reservation.h"
 #include "../libs/video/rsx_texture_speed.h"
 #if defined(__SSE2__) || defined(_M_X64)
 #include "../libs/audio/audio_simd_pcm.h"
@@ -35,8 +36,14 @@ static void texture()
         assert(h==rsx_texture_hash_parallel(b+1,n));
         for(size_t j=0;j<n;++j) {
             b[j+1]^=1;assert(h!=rsx_texture_hash_parallel(b+1,n));b[j+1]^=1;
+            b[j+1]^=128;assert(h!=rsx_texture_hash_parallel(b+1,n));b[j+1]^=128;
         }
     }
+    /* Two high-bit mutations in separate words must not cancel trivially. */
+    uint64_t h=rsx_texture_hash_parallel(b,128);
+    b[7]^=128;b[39]^=128;
+    assert(h!=rsx_texture_hash_parallel(b,128));
+    b[7]^=128;b[39]^=128;
     rsx_texture_lru l{};
     uint64_t age[RSX_TEXTURE_LRU_SLOTS]={};
     uint64_t t=0;
@@ -71,7 +78,8 @@ static void audio()
         for(unsigned i=0;i<n*8;++i)be(src+i,words[rnd()%9]);
         for(unsigned i=0;i<n*2;++i)dst[i]=want[i]=(float)((int)(rnd()%11)-5)/8;
         float level=gain;
-        if(!std::isfinite(level)||level<0)level=0;if(level>1)level=1;
+        if(!std::isfinite(level)||level<0)level=0;
+        if(level>1)level=1;
         for(unsigned i=0;i<n;++i) {
             const float* p=src+i*8;
             float left=read(p)*level,right=read(p+1)*level;
@@ -95,7 +103,39 @@ static void audio()
     assert(!audio_pcm_disjoint(0x101,0x200,4));
 }
 #endif
-int main(){lookup();texture();
+static unsigned char reservation_bits[1u << (32-SPU_COH_LINE_SHIFT-3)];
+static uint32_t notified[8];
+static unsigned n_notified;
+extern "C" void spu_coh_notify_write(uint32_t ea)
+{
+    assert(n_notified < 8);
+    notified[n_notified++]=ea;
+}
+static void mark(uint32_t ea)
+{
+    uint32_t line=ea>>SPU_COH_LINE_SHIFT;
+    spu_coh_bitmap_mark_bit(&reservation_bits[line>>3],(unsigned char)(1u<<(line&7u)));
+}
+static void bulk()
+{
+    assert(!vm_block_reserved(0,4096));
+    g_spu_coh_bits=reservation_bits;
+    mark(0);mark(128);mark(0x1000);mark(0x1800);mark(0xffffff80u);
+    assert(!vm_block_reserved(0x100,32));
+    assert(vm_block_reserved(0x0fff,2));
+    assert(!vm_block_reserved(0x1000,0));
+    vm_block_notify(0x1000,0);
+    assert(n_notified==0);
+    assert(vm_block_reserved(0x1000,2049));
+    vm_block_notify(0x1000,2049);
+    assert(n_notified==2 && notified[0]==0x1000 && notified[1]==0x1800);
+    n_notified=0;
+    assert(vm_block_reserved(0xffffff81u,256));
+    vm_block_notify(0xffffff81u,256);
+    assert(n_notified==3 && notified[0]==0xffffff80u && notified[1]==0 && notified[2]==128);
+    g_spu_coh_bits=nullptr;
+}
+int main(){lookup();texture();bulk();
 #if defined(__SSE2__) || defined(_M_X64)
 audio();
 #endif

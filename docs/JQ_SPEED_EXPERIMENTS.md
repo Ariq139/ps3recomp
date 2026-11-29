@@ -249,3 +249,13 @@ No full build, Windows audio/RSX execution or title benchmark is established
 by these changes. Verify both build configurations and measure each flag
 independently. Associativity can trade extra comparisons for fewer misses;
 the SIMD AddData path retains scalar stores and may offer limited benefit.
+
+The bulk-memory helpers are isolated in ppu_bulk_reservation.h for direct
+regression testing (including last-line wrap and exact notification order).
+The parallel texture detector rotates each word-chain state and avalanches
+the result; it is still a noncryptographic mutation detector, not a proof
+of byte identity. CI also runs the actual FP decoder against colliding
+metadata sources, constant-only mutations and instruction replacement in
+both cache modes. Those actual decoder integration tests have not been run
+locally. The PPU profiler's existing inverse-table publication and
+registration-lifetime assumptions have not been changed.
