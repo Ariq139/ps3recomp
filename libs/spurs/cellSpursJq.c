@@ -323,7 +323,8 @@ static JqImage* jq_image_capture(u32 ea, u32 size)
  * jq_free_task, after its pending entry has retired and guest-owned copy has
  * been freed. The existing queue mutex protects the pool as well; allocation
  * and disposal callers run outside that lock. */
-#define JQ_ALLOC_CLASSES 11u /* 256 B through 256 KiB */
+#define JQ_ALLOC_HEADER_CLASS 11u /* no inline image storage */
+#define JQ_ALLOC_CLASSES 12u /* 256 B through 256 KiB, plus exact header */
 #define JQ_ALLOC_PER_CLASS 2u
 static JqTask* s_alloc_free[JQ_ALLOC_CLASSES];
 static unsigned s_alloc_count[JQ_ALLOC_CLASSES];
@@ -341,6 +342,7 @@ static int jq_recycle_enabled(void)
 }
 static unsigned jq_alloc_class(u32 bytes)
 {
+    if (!bytes) return JQ_ALLOC_HEADER_CLASS;
     unsigned c = 0;
     while (bytes > (256u << c)) ++c; /* caller validated 1..0x40000 */
     return c;
@@ -356,7 +358,7 @@ static JqTask* jq_alloc_task(u32 bytes)
         --s_alloc_count[c];
     }
     jq_unlock();
-    return t ? t : (JqTask*)malloc(sizeof(JqTask) + (256u << c));
+    return t ? t : (JqTask*)malloc(sizeof(JqTask) + (c == JQ_ALLOC_HEADER_CLASS ? 0u : (256u << c)));
 }
 static void jq_free_task(JqTask* t)
 {
@@ -364,9 +366,10 @@ static void jq_free_task(JqTask* t)
     if (t->owned_descriptor) ps3_guest_memory_free(t->owned_descriptor);
     const int has_shared_image = t->image != NULL;
     jq_image_release(t->image);
-    /* Shared-image tasks only allocate a header, never inline binary storage. */
-    if (!has_shared_image && jq_recycle_enabled()) {
-        const unsigned c = jq_alloc_class(t->binary_size);
+    /* Shared-image headers use their own bounded class, never the
+     * inline binary classes. Keep the old launch-time recycling gate. */
+    if (jq_recycle_enabled()) {
+        const unsigned c = jq_alloc_class(has_shared_image ? 0u : t->binary_size);
         jq_lock();
         if (!atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire) &&
             s_alloc_count[c] < JQ_ALLOC_PER_CLASS) {
@@ -852,7 +855,7 @@ static JqTask* jq_prepare(u32 job_ea, u32 descriptor_size)
     /* Keep private snapshots inline in the recyclable task allocation. Shared
      * snapshots use an exact-size header and a pinned immutable image. */
     const int share = jq_share_images();
-    JqTask* t = share ? (JqTask*)malloc(sizeof(*t)) : jq_alloc_task(binary_size);
+    JqTask* t = jq_alloc_task(share ? 0u : binary_size);
     if (!t) return NULL;
     memset(t, 0, sizeof(*t));
     memcpy(t->descriptor, descriptor, descriptor_size);

@@ -42,9 +42,9 @@ static void test_shared_images(void) {
  guest[0x1800]=0x22;
  JqTask* c=jq_prepare(0x1400,128);
  assert(c && c->binary!=a->binary && c->binary[0]==0x22 && a->binary[0]==0x11);
- jq_free_task(a);assert(b->binary[0]==0x11);jq_free_task(b);
+ jq_free_task(a);assert(b->binary[0]==0x11);b->flags=7; b->id=99; jq_free_task(b);
  JqTask* d=jq_prepare(0x1400,128);
- assert(d && d->binary==c->binary);
+ assert(d && d->binary==c->binary && d->flags==0 && d->id==0);
  jq_free_task(c);jq_free_task(d);
  for(unsigned i=0;i<JQ_IMAGE_SLOTS;++i)assert(!s_jq_images[i]);
 }
@@ -77,8 +77,15 @@ int main(int argc,char** argv) {
   assert(_putenv_s("SPURS_JQ_SHARE_IMAGES","1")==0);
   assert(_putenv_s("SPURS_JQ_ALLOC_RECYCLE","1")==0);
   test_shared_images();
+  for(unsigned i=0;i<JQ_ALLOC_HEADER_CLASS;++i) assert(!s_alloc_free[i] && !s_alloc_count[i]);
+  assert(s_alloc_count[JQ_ALLOC_HEADER_CLASS]==JQ_ALLOC_PER_CLASS);
+  JqTask* cached=s_alloc_free[JQ_ALLOC_HEADER_CLASS];
+  JqTask* reused=jq_prepare(0x1400,128);
+  assert(reused==cached && reused->image && reused->id==0 && reused->flags==0);
+  jq_free_task(reused);
+  assert(cellSpursShutdownJobQueue()==0);
   for(unsigned i=0;i<JQ_ALLOC_CLASSES;++i) assert(!s_alloc_free[i] && !s_alloc_count[i]);
-  puts("CopyPush shared immutable images and inline-pool isolation passed");
+  puts("CopyPush shared immutable images and separate header recycling passed");
   return 0;
  }
  if (!strcmp(mode,"--recycle")) {

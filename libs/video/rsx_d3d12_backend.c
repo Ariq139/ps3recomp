@@ -10928,20 +10928,31 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     if (indexed && !immediate)
         index_data = vm_base + cellGcmResolveLocated(
             (state->index_array_dma & 0xFu) == 0, state->index_array_offset);
-    for (u32 i = 0; i < output_count; ++i) {
-        const u32 source = first + rsx_raw_vertex_source(primitive, i,
-            state->shade_mode == CELL_GCM_FLAT);
-        u32 vertex = source;
-        if (indexed) {
-            if (immediate) vertex = immediate[source];
-            else {
-                const u8* p = index_data + (u64)source * index_size;
-                vertex = index_size == 2 ? ((u32)p[0] << 8) | p[1]
-                    : ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+    static int index_simd = -1;
+    if (index_simd < 0) {
+        const char* e = getenv("RSX_RAW_INDEX_SIMD");
+        index_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
+    }
+    if (index_simd && indexed && !immediate && primitive == RSX_PRIMITIVE_TRIANGLES &&
+        state->shade_mode != CELL_GCM_FLAT && (u64)first + output_count <= 0x100000000ull) {
+        rsx_index_decode_be(s_raw_vertex_ids, index_data + (u64)first * index_size,
+            output_count, index_size, state->vertex_data_base_index, 1);
+    } else {
+        for (u32 i = 0; i < output_count; ++i) {
+            const u32 source = first + rsx_raw_vertex_source(primitive, i,
+                state->shade_mode == CELL_GCM_FLAT);
+            u32 vertex = source;
+            if (indexed) {
+                if (immediate) vertex = immediate[source];
+                else {
+                    const u8* p = index_data + (u64)source * index_size;
+                    vertex = index_size == 2 ? ((u32)p[0] << 8) | p[1]
+                        : ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+                }
+                vertex = (vertex + state->vertex_data_base_index) & 0x000FFFFFu;
             }
-            vertex = (vertex + state->vertex_data_base_index) & 0x000FFFFFu;
+            s_raw_vertex_ids[i] = vertex;
         }
-        s_raw_vertex_ids[i] = vertex;
     }
     u32 capacity = MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset;
     const u32 converted_bytes = output_count * s_d3d.vp_upload_stride;
@@ -10955,9 +10966,9 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         reuse_enabled = !setting || setting[0] != '0';
     }
     u32* dense = s_raw_vertex_ids + output_count;
-    const int native_indexed = indexed_enabled && rsx_raw_vertex_indexed_prepare(state,
+    const int native_indexed = indexed_enabled && rsx_raw_vertex_indexed_prepare_simd(state,
         s_d3d.vp_upload_mask, s_raw_vertex_ids, output_count, dense,
-        capacity, cellGcmResolveLocated, &plan);
+        capacity, cellGcmResolveLocated, &plan, index_simd);
     if (native_indexed) {
         *index_offset = plan.bytes;
     } else if (!rsx_raw_vertex_prepare(state, s_d3d.vp_upload_mask, s_raw_vertex_ids,

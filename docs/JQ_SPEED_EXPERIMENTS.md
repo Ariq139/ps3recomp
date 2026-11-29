@@ -49,3 +49,33 @@ scene compare matched one-worker and two-worker captures, job-phase timings,
 audio holes, underruns and p50/p95/p99 frame times. Keep guest descriptor
 allocation, reset elision, interpreter changes, SIMD and reservation indexing
 separate until measurements justify them. No default P5 settings changed.
+
+## Second batch: host allocation, local-store staging, raw RSX indices
+
+- Existing SPURS_JQ_ALLOC_RECYCLE=1 now also pools up to two header-only
+  allocations when image sharing is enabled. These never enter the inline
+  binary size classes, and normal shutdown drains every class. Guest-owned
+  CopyPush descriptor allocation/free remains unchanged; retaining guest EAs
+  would change lifetime/allocator behavior and needs actual allocation profiles.
+- SPU_JOB_RESET_RANGES=1 admits only immutable JQ descriptor/binary snapshots
+  with completely contained DMA/cache lists, bounded non-overlapping LS
+  layout and at least 16 KiB of additional overwritten bytes. Clear gaps,
+  alignment padding and all non-LS state; the existing staging copies retain
+  their original order. Reject invalid/overflowing/small layouts to the
+  existing prefix reset. No assumption that arbitrary scratch is unused.
+- RSX_RAW_INDEX_SIMD=1 uses baseline SSE2 for 16/32-bit big-endian index decode
+  on non-flat contiguous indexed triangles, plus unsigned bounds and rebasing
+  for raw indexed packets. Primitive expansion, immediate indices, wrapping
+  source indices, flat shading, raw-upload validation and other architectures
+  retain scalar behavior. No new CPU ISA requirement on x86-64.
+
+Local Linux helper check (actually executed, not a complete runtime build):
+
+    gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_speed_staging_indices.c -o speed-staging-test
+    ./speed-staging-test
+
+PASS: 1026 index width/count combinations (unaligned source, arbitrary base,
+tails, unsigned extrema and output canaries) and 200 full 256 KiB staging
+comparisons against scalar reset/copies plus rejected-layout cases. The
+Windows shared-header lifecycle regression was extended but not executed.
+No real game, D3D12 or Windows integration measurement available.

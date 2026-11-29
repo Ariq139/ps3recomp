@@ -40,6 +40,7 @@
 #include "spu_job_profile.h"
 #include "spu_context.h"
 #include "spu_job_context_cache.h"
+#include "spu_job_reset_plan.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -242,8 +243,26 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         if (phases) phases->reset = spu_job_profile_now() - phase_start;
         return -1;
     }
-    /* The validated image immediately overwrites this private LS prefix. */
-    spu_context_init_job_prefix(ctx, 0, size_bin);
+    /* Only skip bytes proven to be overwritten by the immutable staging
+     * descriptor. The original copy order and all LS layout math below stay. */
+    static SPURS_JOB_TLS int reset_mode;
+    if (!reset_mode) {
+        const char* e = getenv("SPU_JOB_RESET_RANGES");
+        reset_mode = e && !strcmp(e, "1") ? 2 : 1;
+    }
+    spu_job_reset_plan reset_plan;
+    if (reset_mode == 2 && image_copy && desc_copy &&
+        spu_job_reset_make(&reset_plan, desc_copy, job_desc_size, size_bin,
+                          size_io, size_out, size_stk, size_scr, n_dma, n_cache)) {
+        const size_t ls_offset = offsetof(spu_context, ls_store);
+        const size_t ls_end = ls_offset + sizeof(ctx->ls_store);
+        memset(ctx, 0, ls_offset);
+        memset((uint8_t*)ctx + ls_end, 0, sizeof(*ctx) - ls_end);
+        spu_job_reset_clear(ctx->ls_store, &reset_plan);
+        spu_context_init_defaults(ctx, 0);
+    } else {
+        spu_context_init_job_prefix(ctx, 0, size_bin);
+    }
     uint8_t* ls = ctx->ls;
     if (phases) {
         double now = spu_job_profile_now();

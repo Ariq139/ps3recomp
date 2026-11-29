@@ -3,6 +3,7 @@
 
 #include "rsx_commands.h"
 #include "rsx_primitives.h"
+#include "rsx_index_prepare.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -147,16 +148,13 @@ static int rsx_raw_vertex_prepare(const rsx_state* state, u32 mask,
                                         resolve, plan);
 }
 
-static int rsx_raw_vertex_indexed_prepare(const rsx_state* state, u32 mask,
+static int rsx_raw_vertex_indexed_prepare_simd(const rsx_state* state, u32 mask,
     u32* indices, u32 count, u32* dense, u32 capacity,
-    u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan)
+    u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan, int simd)
 {
     if (!count || count > capacity / 4u) return 0;
-    u32 lo = indices[0], hi = lo;
-    for (u32 i = 1; i < count; ++i) {
-        if (indices[i] < lo) lo = indices[i];
-        if (indices[i] > hi) hi = indices[i];
-    }
+    u32 lo, hi;
+    rsx_index_bounds(indices, count, &lo, &hi, simd);
     if ((u64)hi - lo + 1u >= count) return 0;
     const u32 dense_count = hi - lo + 1u;
     const u32 index_bytes = (count * 4u + 15u) & ~15u;
@@ -164,8 +162,16 @@ static int rsx_raw_vertex_indexed_prepare(const rsx_state* state, u32 mask,
     for (u32 i = 0; i < dense_count; ++i) dense[i] = lo + i;
     if (!rsx_raw_vertex_prepare_range(state, mask, lo, hi, dense_count,
             capacity - index_bytes, resolve, plan)) return 0;
-    for (u32 i = 0; i < count; ++i) indices[i] -= lo;
+    rsx_index_rebase(indices, count, lo, simd);
     return 1;
+}
+
+static inline int rsx_raw_vertex_indexed_prepare(const rsx_state* state, u32 mask,
+    u32* indices, u32 count, u32* dense, u32 capacity,
+    u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan)
+{
+    return rsx_raw_vertex_indexed_prepare_simd(state, mask, indices, count,
+        dense, capacity, resolve, plan, 0);
 }
 
 static void rsx_raw_vertex_write(const rsx_raw_vertex_plan* plan,
