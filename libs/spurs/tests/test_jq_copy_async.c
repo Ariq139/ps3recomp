@@ -120,3 +120,13 @@ int main(int argc,char** argv) {
  assert(jq_push_slot_mode(slot,0x1400,128,7,0,1)==0);assert(s_queues[slot].jobCount==0 && freed==1);
  CloseHandle(entered);CloseHandle(release_job);puts("CopyPush: async return, descriptor lifetime, binary reuse, cleanup, allocation fallback passed");
 }
+
+
+/* The fixture replaces execution, not JQ ownership or scheduling. */
+int spu_workload_dispatch_job_snapshot_shared(const uint8_t* image, uint32_t size,
+        uint32_t ea, uint32_t ds, const uint8_t* desc,
+        struct spu_immutable_fingerprint* fingerprint)
+{
+    assert(fingerprint);
+    return spu_workload_dispatch_job_snapshot(image, size, ea, ds, desc);
+}

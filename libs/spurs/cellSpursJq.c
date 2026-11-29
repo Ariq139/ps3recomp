@@ -10,6 +10,7 @@
 #include "cellSpursJq.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
 #include "../../runtime/spu/spu_workload.h"
+#include "../../runtime/spu/spu_immutable_fingerprint.h"
 #include "../system/sysPrxForUser.h"
 #include "ps3emu/ps3_ftrace.h"
 #include <stdio.h>
@@ -35,7 +36,7 @@ enum { JQ_FLAG_SYNC_JOB=1u, JQ_FLAG_EXCLUSIVE_JOB=2u, JQ_FLAG_NON_BLOCKING=4u };
 #define JQ_BARRIER_FLAGS (JQ_FLAG_SYNC_JOB | JQ_FLAG_EXCLUSIVE_JOB)
 typedef struct JqTask JqTask;
 struct JqTask {
-    JqTask* next; /* global worker dispatch list */
+    JqTask* next; /* worker dispatch list (global or per queue) */
     JqTask *pending_prev, *pending_next;
     JqTask *barrier_prev, *barrier_next;
     JqTask *tag_prev, *tag_next;
@@ -269,6 +270,7 @@ extern int32_t ps3_guest_memory_free(uint32_t);
 #define JQ_IMAGE_SLOTS 64u
 struct JqImage {
     u32 ea, size, refs, slot;
+    spu_immutable_fingerprint fingerprint;
     uint8_t bytes[];
 };
 static JqImage* s_jq_images[JQ_IMAGE_SLOTS];
@@ -309,6 +311,7 @@ static JqImage* jq_image_capture(u32 ea, u32 size)
     JqImage* image = (JqImage*)malloc(sizeof(*image) + (size_t)size);
     if (!image) return NULL;
     image->ea = ea; image->size = size; image->slot = slot; image->refs = 1;
+    spu_immutable_fingerprint_init(&image->fingerprint);
     memcpy(image->bytes, vm_base + ea, size);
     jq_lock();
     s_jq_images[slot] = image;
@@ -388,16 +391,32 @@ static void jq_release_recycled_locked(void)
         s_alloc_count[c] = 0;
     }
 }
+static int jq_shared_fingerprint_enabled(void)
+{
+    static atomic_int cached = ATOMIC_VAR_INIT(-1);
+    int value = atomic_load_explicit(&cached, memory_order_acquire);
+    if (value < 0) {
+        const char* e = getenv("SPURS_JQ_SHARED_FINGERPRINT");
+        value = e && !strcmp(e, "1");
+        atomic_store_explicit(&cached, value, memory_order_release);
+    }
+    return value;
+}
+
 static s32 jq_execute(JqTask* t)
 {
     /* The generated SPU code gets a fresh local store. Descriptor/binary reads
      * performed by the runner are from immutable copies; DMA payload EAs remain
      * guest-owned and must remain valid until completion. */
     const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
-    s32 rc = spu_workload_dispatch_job_snapshot(t->binary, t->binary_size,
+    const int dispatched = t->image && jq_shared_fingerprint_enabled()
+        ? spu_workload_dispatch_job_snapshot_shared(t->binary, t->binary_size,
                                                t->job_ea, t->descriptor_size,
-                                               t->descriptor)
-        ? CELL_OK : (s32)CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND;
+                                               t->descriptor, &t->image->fingerprint)
+        : spu_workload_dispatch_job_snapshot(t->binary, t->binary_size,
+                                               t->job_ea, t->descriptor_size,
+                                               t->descriptor);
+    s32 rc = dispatched ? CELL_OK : (s32)CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND;
     if (ft0) ps3_ft_span(PS3_FT_JQ_EXEC, ps3_ft_host_tid(), t->queue_slot,
                          t->id, ft0, ps3_ft_now());
     return rc;
@@ -413,8 +432,36 @@ static int jq_task_runnable(const JqTask* task)
         return !q->pending_head || q->pending_head->sequence >= task->sequence;
     return !q->barrier_head || q->barrier_head->sequence >= task->sequence;
 }
+#include "jq_dispatch_heads.h"
+static JqDispatchHeads s_dispatch_heads;
+
+/* All callers hold the pool lock. Launch-time choice is immutable so
+ * tasks can never be split between the two dispatch representations. */
+static int jq_heads_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char* e = getenv("SPURS_JQ_DISPATCH_HEADS");
+        cached = e && !strcmp(e, "1");
+    }
+    return cached;
+}
+
+static void jq_enqueue_locked(JqTask* t)
+{
+    if (jq_heads_enabled()) {
+        jq_heads_enqueue(&s_dispatch_heads, t);
+    } else {
+        t->next = NULL;
+        if (s_task_tail) s_task_tail->next = t;
+        else s_task_head = t;
+        s_task_tail = t;
+    }
+}
+
 static JqTask* jq_take_runnable(void)
 {
+    if (jq_heads_enabled()) return jq_heads_take(&s_dispatch_heads);
     JqTask* previous=NULL;
     for(JqTask* t=s_task_head;t;previous=t,t=t->next) {
         if(!jq_task_runnable(t)) continue;
@@ -903,9 +950,7 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
     if (id_ea) vm_write32(id_ea, t->id);
     int asynchronous = !synchronous_copy && jq_pool_start_locked();
     if (asynchronous) {
-        if (s_task_tail) s_task_tail->next = t;
-        else s_task_head = t;
-        s_task_tail = t;
+        jq_enqueue_locked(t);
         /* Only workers gain runnable work on enqueue. Completion and
          * capacity predicates cannot become true until a job finishes. */
         jq_notify_workers();

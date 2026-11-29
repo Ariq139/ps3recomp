@@ -86,3 +86,13 @@ int main(void)
     puts("job queue sync: tag mask ABI, completion ordering, no extra job/writes PASS");
     return 0;
 }
+
+
+/* The fixture replaces execution, not JQ ownership or scheduling. */
+int spu_workload_dispatch_job_snapshot_shared(const uint8_t* image, uint32_t size,
+        uint32_t ea, uint32_t ds, const uint8_t* desc,
+        struct spu_immutable_fingerprint* fingerprint)
+{
+    assert(fingerprint);
+    return spu_workload_dispatch_job_snapshot(image, size, ea, ds, desc);
+}

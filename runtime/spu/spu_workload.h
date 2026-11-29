@@ -175,6 +175,14 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
 int spu_workload_dispatch_job_snapshot(const uint8_t* image, uint32_t image_size,
                                        uint32_t job_ea, uint32_t job_desc_size,
                                        const uint8_t* job_desc_copy);
+/* Only for the owner of a pinned immutable image. The cache must belong
+ * to these exact bytes for their entire lifetime and cannot be reused for
+ * another image. The first hash is computed inside the dispatch profile. */
+struct spu_immutable_fingerprint;
+int spu_workload_dispatch_job_snapshot_shared(const uint8_t* image, uint32_t image_size,
+                                       uint32_t job_ea, uint32_t job_desc_size,
+                                       const uint8_t* job_desc_copy,
+                                       struct spu_immutable_fingerprint* fingerprint);
 void spurs_job_set_spu_num(uint32_t n);
 void spu_workload_job_cache_thread_cleanup(void);
 

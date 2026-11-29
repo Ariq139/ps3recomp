@@ -12,6 +12,7 @@
 #include "spu_workload.h"
 #include "spu_job_profile.h"
 #include "spu_image_fingerprint_tls.h"
+#include "spu_immutable_fingerprint.h"
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
 #include <stdio.h>
@@ -1785,14 +1786,17 @@ static int spu_workload_dispatch_job_internal(const uint8_t* image,
                                               uint32_t image_size,
                                               uint32_t job_ea,
                                               uint32_t job_desc_size,
-                                              const uint8_t* desc_copy)
+                                              const uint8_t* desc_copy,
+                                              spu_immutable_fingerprint* fingerprint)
 {
     if (!image || image_size == 0) return 0;
 
     const int profile_period = spu_job_profile_period_seconds();
     const double profile_start = profile_period ? spu_job_profile_now() : 0.0;
 
-    uint64_t fp = spu_image_fingerprint_cached(&s_job_image_cache, image, image_size,
+    uint64_t fp = fingerprint
+        ? spu_immutable_fingerprint_get(fingerprint, image, image_size, spu_workload_fingerprint)
+        : spu_image_fingerprint_cached(&s_job_image_cache, image, image_size,
                                                spu_workload_fingerprint);
     spu_dump_job_image(spu_job_dump_directory(), fp, image, image_size);
     spu_lifted_entry_fn fn = NULL;
@@ -1879,14 +1883,24 @@ int spu_workload_dispatch_job_snapshot(const uint8_t* image, uint32_t image_size
 {
     if (!job_desc_copy) return 0;
     return spu_workload_dispatch_job_internal(image, image_size, job_ea,
-                                               job_desc_size, job_desc_copy);
+                                               job_desc_size, job_desc_copy, NULL);
+}
+
+int spu_workload_dispatch_job_snapshot_shared(const uint8_t* image, uint32_t image_size,
+                                       uint32_t job_ea, uint32_t job_desc_size,
+                                       const uint8_t* job_desc_copy,
+                                       spu_immutable_fingerprint* fingerprint)
+{
+    if (!job_desc_copy || !fingerprint) return 0;
+    return spu_workload_dispatch_job_internal(image, image_size, job_ea,
+                                               job_desc_size, job_desc_copy, fingerprint);
 }
 
 int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                               uint32_t job_ea, uint32_t job_desc_size)
 {
     return spu_workload_dispatch_job_internal(image, image_size, job_ea,
-                                               job_desc_size, NULL);
+                                               job_desc_size, NULL, NULL);
 }
 
 /* RPCS3_REFERENCE_REVIEWED: this host wait/wake path implements the documented
