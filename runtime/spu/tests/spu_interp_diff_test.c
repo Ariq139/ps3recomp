@@ -564,7 +564,7 @@ typedef int (*backend_fn)(spu_context* ctx, uint32_t insn, uint32_t pc, void* us
 static int backend_interp(spu_context* ctx, uint32_t insn, uint32_t pc, void* user) {
     (void)user; uint32_t m = pc & 0x3FFFC;
     ctx->ls[m] = insn >> 24; ctx->ls[m+1] = insn >> 16; ctx->ls[m+2] = insn >> 8; ctx->ls[m+3] = insn;
-    ctx->pc = pc; return spu_step(ctx);
+    ctx->pc = pc; return spu_step(ctx, spu_interp_decode_cache_for_thread());
 }
 
 static long g_total_trials, g_total_fail, g_total_skip, g_total_hand, g_total_audit;

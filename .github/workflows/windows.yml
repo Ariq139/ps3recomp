@@ -226,3 +226,32 @@ jobs:
           cmake -S tests/sync_stress -B build-sync -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           cmake --build build-sync --target test_cond_semantics
           ctest --test-dir build-sync -R "^cond_" --output-on-failure
+
+      - name: Run SPURS queue speed-path integration regressions
+        run: |
+          foreach ($test in @("test_jq_copy_async","test_jq_ordering","test_jq_sync","test_jq_spu0_lease")) {
+            clang-cl /nologo /W0 /std:c11 /D_CRT_SECURE_NO_WARNINGS /I include /I runtime/spu "/Fe:$test.exe" "libs/spurs/tests/$test.c"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          foreach ($mode in @("--async","--sync","--recycle","--share","--persist","--descriptor")) {
+            .\test_jq_copy_async.exe $mode
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          .\test_jq_ordering.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_jq_sync.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_jq_spu0_lease.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:SPURS_JQ_DISPATCH_HEADS = "1"
+          $env:SPURS_JQ_SELECTIVE_WAKE = "1"
+          .\test_jq_ordering.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_jq_ordering.exe --exclusive
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_jq_sync.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_jq_spu0_lease.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item Env:SPURS_JQ_DISPATCH_HEADS
+          Remove-Item Env:SPURS_JQ_SELECTIVE_WAKE

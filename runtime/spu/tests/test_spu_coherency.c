@@ -440,6 +440,29 @@ static void test_line_retarget(void)
     spu_coh_unregister(&g_spu_a);
 }
 
+static void test_line_bucket_collision(void)
+{
+    TEST("same bucket does not mean same reservation; self exclusion remains");
+    uint32_t other = 128;
+    while (other < sizeof(g_guest_mem) &&
+           (other == LINE_A || spu_coh_line_bucket(other) != spu_coh_line_bucket(LINE_A)))
+        other += 128u;
+    CHECK(other < sizeof(g_guest_mem));
+    if (other >= sizeof(g_guest_mem)) return;
+    spu_reset(&g_spu_a, 0); spu_reset(&g_spu_b, 1);
+    spu_getllar(&g_spu_a, LINE_A); spu_getllar(&g_spu_b, other);
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write_except(LINE_A, &g_spu_a);
+    spu_lockline_unlock();
+    CHECK(g_spu_a.resv_valid && g_spu_b.resv_valid && g_wakes == 0);
+    vm_write32(LINE_A, vm_read32(LINE_A));
+    CHECK(!g_spu_a.resv_valid && g_spu_b.resv_valid && g_wakes == 1);
+    vm_write32(other, vm_read32(other));
+    CHECK(!g_spu_b.resv_valid && g_wakes == 2);
+    spu_coh_unregister(&g_spu_a); spu_coh_unregister(&g_spu_b);
+}
+
 /* ===========================================================================
  * main: run all and report
  * ===========================================================================*/
@@ -455,6 +478,7 @@ int main(void)
     spu_coh_unregister(&g_spu_b);
     test_many_contexts();
     test_line_retarget();
+    test_line_bucket_collision();
 
     printf("\nSPU lock-line coherence tests: %d passed, %d failed\n",
            g_pass, g_fail);

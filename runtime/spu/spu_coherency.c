@@ -518,30 +518,52 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
     return 1;
 }
 
+static inline void spu_coh_notify_holder(spu_context* c, uint32_t line,
+                                         const void* self, int report)
+{
+    if (!c || (const void*)c == self || !spu_coh_holds(c, line)) return;
+    SPU_EVENT_SET(c, SPU_EVENT_LR);
+    __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
+    /* Retain the PPU-path reservation-loss diagnostic. */
+    if (report) {
+        static int s_w = -1;
+        if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+        if (s_w) {
+            static unsigned long long n;
+            if ((++n % 200000) == 1)
+                fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
+                        n, line, c->image_id, (void*)c);
+        }
+    }
+    g_spu_lr_raise++;
+    spu_ch_wake(c);
+}
+
+static inline void spu_coh_notify_candidates(uint32_t line, const void* self, int report)
+{
+    if (spu_coh_line_enabled()) {
+        for (unsigned link = s_coh_line_heads[spu_coh_line_bucket(line)];
+             link; link = s_coh_line_nodes[link-1u].next)
+            spu_coh_notify_holder(s_coh_ctxs[link-1u], line, self, report);
+        return;
+    }
+    /* Keep the ordinary prefetched linear walk free of per-holder
+     * experimental mode/bucket branches. */
+    for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
+    for (unsigned i = 0; i < s_coh_n; i++) {
+        spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
+        spu_coh_notify_holder(s_coh_ctxs[i], line, self, report);
+    }
+}
+
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
     uint32_t line = ea & ~127u;
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
     spu_coh_wake_watches(line);
-    if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
-    const int indexed = spu_coh_line_enabled();
-    if (!indexed)
-        for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
-    for (unsigned link = indexed ? s_coh_line_heads[spu_coh_line_bucket(line)] : (s_coh_n != 0);
-         link; ) {
-        const unsigned i = link - 1u;
-        link = indexed ? s_coh_line_nodes[i].next : (i+1u < s_coh_n ? i+2u : 0u);
-        if (!indexed) spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
-        spu_context* c = s_coh_ctxs[i];
-        if (!c || (const void*)c == self) continue;
-        if (spu_coh_holds(c, line)) {
-            SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
-            g_spu_lr_raise++;
-            spu_ch_wake(c);
-        }
-    }
+    if (spu_coh_live_idle(line)) return;
+    spu_coh_notify_candidates(line, self, 0);
 }
 
 void spu_coh_notify_write(uint32_t ea)
@@ -550,36 +572,8 @@ void spu_coh_notify_write(uint32_t ea)
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
     spu_coh_wake_watches(line);
-    if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
-    const int indexed = spu_coh_line_enabled();
-    if (!indexed)
-        for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
-    for (unsigned link = indexed ? s_coh_line_heads[spu_coh_line_bucket(line)] : (s_coh_n != 0);
-         link; ) {
-        const unsigned i = link - 1u;
-        link = indexed ? s_coh_line_nodes[i].next : (i+1u < s_coh_n ? i+2u : 0u);
-        if (!indexed) spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
-        spu_context* c = s_coh_ctxs[i];
-        if (!c) continue;
-        if (spu_coh_holds(c, line)) {
-            SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);   /* reservation lost, PUTLLC must fail */
-            /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
-             * always fails for "no reservation" is useless without knowing who
-             * took it away -- a peer SPU, or the PPU committing to the line. */
-            { static int s_w = -1;
-              if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-              if (s_w) { static unsigned long long n;
-                  if ((++n % 200000) == 1)
-                      fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
-                              n, line, c->image_id, (void*)c); } }
-            g_spu_lr_raise++;
-            /* The event_status store has to be visible before the wake. The
-             * waiter re-polls its predicate on a timeout as well, so a
-             * straggling store costs latency and not the wakeup itself. */
-            spu_ch_wake(c);
-        }
-    }
+    if (spu_coh_live_idle(line)) return;
+    spu_coh_notify_candidates(line, NULL, 1);
 }
 
 #ifdef __cplusplus

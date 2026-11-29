@@ -23,18 +23,20 @@ with tempfile.TemporaryDirectory(prefix='spu-interp-handoff-') as tmp:
                     str(root/'runtime/platform/win32_compat.c'), '-pthread', '-lm',
                     '-o', str(binary)], check=True)
     failed = []
-    for mode in ['top', 'top-zero', 'nested-return', 'nested-return-unlifted', 'nested-return-direct', 'nested-calls', 'stop-zero',
-                 'nested-stop', 'stop-code', 'halt', 'smc', 'smc-ldst', 'smc-ldst-diag', 'pure-interpreter', 'stepcap', 'negative-stepcap']:
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
-        if mode in ('stepcap', 'negative-stepcap'):
-            env.update(YDKJ_SPU_TRACE='1', SPU_STEPCAP='2')
-        result = subprocess.run([str(binary), mode], capture_output=True,
-                                text=True, timeout=5, cwd=tmp, env=env)
-        print(result.stdout.strip())
-        if result.returncode:
-            print(result.stderr[-2500:])
-            failed.append(mode)
+    for cache_mode in ('0', '1'):
+        for mode in ['top', 'top-zero', 'nested-return', 'nested-return-unlifted', 'nested-return-direct', 'nested-calls', 'stop-zero',
+                     'nested-stop', 'stop-code', 'halt', 'smc', 'smc-ldst', 'smc-ldst-diag', 'pure-interpreter', 'stepcap', 'negative-stepcap']:
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
+            env['SPU_INTERP_DECODE_CACHE'] = cache_mode
+            if mode in ('stepcap', 'negative-stepcap'):
+                env.update(YDKJ_SPU_TRACE='1', SPU_STEPCAP='2')
+            result = subprocess.run([str(binary), mode], capture_output=True,
+                                    text=True, timeout=5, cwd=tmp, env=env)
+            print(result.stdout.strip())
+            if result.returncode:
+                print(result.stderr[-2500:])
+                failed.append(mode + ':decode=' + cache_mode)
     for setting in ('0', '1', 'shadow'):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}

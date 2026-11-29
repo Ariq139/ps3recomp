@@ -82,13 +82,15 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
 static SPU_DECODE_TLS spu_decode_cache_entry s_decode_cache[SPU_DECODE_CACHE_SIZE];
 static SPU_DECODE_TLS int s_decode_cache_mode;
 
-static inline void spu_decode_live(uint32_t word, uint32_t pc, spu_ins* out)
+/* Resolve launch-time policy once per interpreter entry, not per guest
+ * instruction. The default path carries a NULL pointer in the loop. */
+static inline spu_decode_cache_entry* spu_interp_decode_cache_for_thread(void)
 {
     if (!s_decode_cache_mode) {
         const char* e = getenv("SPU_INTERP_DECODE_CACHE");
         s_decode_cache_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
-    spu_decode_cached(s_decode_cache_mode == 2 ? s_decode_cache : NULL, word, pc, out);
+    return s_decode_cache_mode == 2 ? s_decode_cache : NULL;
 }
 #undef SPU_DECODE_TLS
 
@@ -104,12 +106,12 @@ static inline void spu_decode_live(uint32_t word, uint32_t pc, spu_ins* out)
 #define I   (d.imm)
 #define PREF(r) ((r)._u32[0])
 
-static int spu_step(spu_context* ctx) {
+static int spu_step(spu_context* ctx, spu_decode_cache_entry* cache) {
     uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
     const uint8_t* p = ctx->ls;
     uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
                   | ((uint32_t)p[m+2] << 8) | p[m+3];
-    spu_ins d; spu_decode_live(insn, pc, &d);
+    spu_ins d; spu_decode_cached(cache, insn, pc, &d);
     uint32_t next = (pc + 4) & 0x3FFFC;
 
     switch (d.op) {
@@ -534,6 +536,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
     static int _g1=-1; if(_g1<0){const char*e=getenv("YDKJ_CRI_GATE1TRACE");_g1=e?atoi(e):0;}
     static int _g1in=0;
     uint32_t ring[64]; int rc=0, rn=0;
+    spu_decode_cache_entry* decode_cache = spu_interp_decode_cache_for_thread();
     for (;;) {
         /* Cooperate at instruction boundaries, with at most 63 instructions
          * between checks. Scanning the LV2 group table for every arithmetic
@@ -599,7 +602,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
             #undef LB
             fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
         }
-        if (spu_step(ctx)) {
+        if (spu_step(ctx, decode_cache)) {
             /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
              * the SPU queue number to its out-mailbox, stops, and lv2 replies
              * with {CELL_OK, data1, data2, data3} in the in-mailbox -- which is

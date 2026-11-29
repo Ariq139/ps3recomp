@@ -527,6 +527,8 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -I runtime/spu \
                 -o /tmp/test_spu_coherency runtime/spu/tests/test_spu_coherency.c
           /tmp/test_spu_coherency
+          PS3RECOMP_SPU_HOLDER_INDEX=1 /tmp/test_spu_coherency
+          PS3RECOMP_SPU_LINE_INDEX=1 /tmp/test_spu_coherency
 
       # The other writer: an SPU. Five SPURS kernels share one management line,
       # so a commit that does not break its peers' reservations lets two of them
@@ -545,6 +547,8 @@ jobs:
             -lpthread -lm
           /tmp/test_spu_lockline_peer
           PS3RECOMP_SPU_LIVE_HOLDERS=1 /tmp/test_spu_lockline_peer
+          PS3RECOMP_SPU_LINE_INDEX=1 /tmp/test_spu_lockline_peer
+          PS3RECOMP_SPU_LINE_INDEX=1 PS3RECOMP_SPU_LIVE_HOLDERS=1 /tmp/test_spu_lockline_peer
 
       # A task parked in WAIT_SIGNAL, signalled by another SPU. libspurs does
       # that with PUTLLC on the taskset line, which never woke the parked
@@ -661,6 +665,10 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spurs_job_stack
+          SPU_JOB_RESET_RANGES=1 /tmp/test_spurs_job_stack
+          SPU_JOB_COALESCE_DMA=1 /tmp/test_spurs_job_stack
+          SPU_JOB_RESET_TAIL=1 /tmp/test_spurs_job_stack
+          SPU_JOB_RESET_RANGES=1 SPU_JOB_COALESCE_DMA=1 SPU_JOB_RESET_TAIL=1 /tmp/test_spurs_job_stack
 
       # MFC transfers to the SPU thread local-store window (0xF0000000 +
       # spu_num * 0x100000) move data between local stores: a GET reads the
@@ -678,3 +686,14 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spu_thread_ls_dma
+
+      - name: Run isolated speed regressions and actual memory/interpreter checks
+        run: |
+          export CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
+          for test in test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final; do
+            "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread "tests/$test.c" -o "/tmp/$test"
+            "/tmp/$test"
+          done
+          python3 tools/test_jq_trace_report.py
+          python3 tools/test_sys_memory_container.py
+          python3 tools/test_spu_interpreter_handoff.py

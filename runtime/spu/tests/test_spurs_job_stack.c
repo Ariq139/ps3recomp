@@ -138,11 +138,69 @@ static void run_case(const char* name, uint16_t stack_qw, uint16_t scratch_qw)
         fprintf(stderr, "  $sp=0x%05X cacheBuffer[0]=0x%05X\n", g_sp, g_cache_ls);
 }
 
+static uint8_t expected_ls[SPU_LS_SIZE];
+static void expected32(uint32_t ls, uint32_t v)
+{
+    expected_ls[ls]=v>>24; expected_ls[ls+1]=v>>16;
+    expected_ls[ls+2]=v>>8; expected_ls[ls+3]=v;
+}
+static void snapshot_entry(spu_context* ctx)
+{
+    ++g_ran;
+    CHECK(!memcmp(ctx->ls, expected_ls, sizeof(expected_ls)));
+    CHECK(ctx->gpr[3]._u32[0] == SPU_LS_SIZE-0x440u);
+    CHECK(ctx->gpr[4]._u32[0] == SPU_LS_SIZE-0x400u);
+    /* A later job must not observe any of these bytes in unstaged gaps. */
+    memset(ctx->ls, 0xD7, SPU_LS_SIZE);
+}
+
+static void test_snapshot_staging(void)
+{
+    TEST("actual snapshot staging: coalesced inputs, cache, context and dirty reuse");
+    const uint32_t dma_ea=0x50000u, io_size=0x5000u, io=BIN_SIZE;
+    const uint32_t stack_start=io+io_size, cache=stack_start+8192u;
+    const uint32_t context=SPU_LS_SIZE-0x440u, descriptor=SPU_LS_SIZE-0x400u;
+    uint8_t image[BIN_SIZE], desc[256];
+    const spu_job_abi abi={0,20,0,0,0};
+    g_ran=0;
+    for (unsigned trial=0;trial<3;++trial) {
+        build_job(0,0);
+        put16(JOB_EA+0x0A,16); put32(JOB_EA+0x14,io_size);
+        put32(JOB_EA+0x24,16);
+        put32(JOB_EA+0x30,8192); put32(JOB_EA+0x34,dma_ea);
+        put32(JOB_EA+0x38,8192); put32(JOB_EA+0x3C,dma_ea+8192u);
+        put32(JOB_EA+0x40,1024); put32(JOB_EA+0x44,CACHE_EA);
+        put32(JOB_EA+0x48,1024); put32(JOB_EA+0x4C,CACHE_EA+1024u);
+        memset(image,0x71+trial,sizeof(image));
+        memcpy(desc,g_guest_mem+JOB_EA,sizeof(desc));
+        for (unsigned i=0;i<16384;++i) g_guest_mem[dma_ea+i]=(uint8_t)(i*13u+trial);
+        for (unsigned i=0;i<2048;++i) g_guest_mem[CACHE_EA+i]=(uint8_t)(i*7u+trial);
+        memset(expected_ls,0,sizeof(expected_ls));
+        memcpy(expected_ls,image,sizeof(image));
+        memcpy(expected_ls+io,g_guest_mem+dma_ea,16384);
+        memcpy(expected_ls+cache,g_guest_mem+CACHE_EA,2048);
+        memcpy(expected_ls+descriptor,desc,sizeof(desc));
+        expected32(context,io);
+        expected32(context+4,cache); expected32(context+8,cache+1024u);
+        expected32(context+0x14,0x20000000u);
+        expected32(context+0x18,0x00020002u);
+        expected32(context+0x1C,stack_start);
+        expected32(context+0x20,stack_start);
+        expected32(context+0x24,20); expected32(context+0x2C,JOB_EA);
+        /* Snapshot bytes, not mutable guest descriptor/image, are authoritative. */
+        memset(g_guest_mem+JOB_EA,0xEE,sizeof(desc));
+        memset(g_guest_mem+BIN_EA,0xEE,sizeof(image));
+        spu_run_spurs_job_with_abi_snapshot(snapshot_entry,7,JOB_EA,256,&abi,image,desc);
+    }
+    CHECK(g_ran==3);
+}
+
 int main(void)
 {
     run_case("default stack (sizeStack 0)", 0, 0);
     run_case("explicit stack, no scratch", 0x100, 0);
     run_case("stack and scratch", 0x80, 0x40);
+    test_snapshot_staging();
 
     printf("spurs job stack: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

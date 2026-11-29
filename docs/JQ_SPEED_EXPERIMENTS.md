@@ -187,3 +187,31 @@ Windows CopyPush (--descriptor), lock-line retarget/ABA/wake tests and
 worker scheduling are NOT executed locally. Rebuild runtime/generated code
 together (spu_context changed). Run with switches off and individually on.
 No guest arena or arbitrary dirty-LS reuse is claimed.
+
+## Review follow-up
+
+The five implementation commits were reviewed against the original master.
+Two avoidable default-path costs were corrected: resolve decode-cache policy
+once per interpreter invocation, and split the baseline reservation scan from
+the indexed walk rather than selecting a mode for every holder. No measured
+benefit is inferred from these source changes.
+
+Linux CI now includes the isolated helpers, actual allocator accounting,
+interpreter handoff with both decode modes, flagged coherence and peer-race
+runs, and complete LS snapshot staging checks with reused dirty contexts.
+Windows CI builds/runs the existing JQ CopyPush, ordering, sync and SPU0
+lease fixtures, including new switches. A real build/CI result is required;
+adding a test to CI does not constitute a passing run.
+
+Local exact-file suite: two Python trace tests and five C executables passed
+using clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined
+-pthread. Direct Git transport/Windows execution unavailable. These are
+isolated helper tests, not complete runtime or D3D12/game integration.
+
+Keep draft. The per-line index trades cross-line GETLLAR locking for shorter
+writer scans. The descriptor specialization does not remove first-fit scans
+or VM commit; an idle guest arena remains deliberately excluded. The reset
+tail avoids only 176/304 bytes, potentially less than its extra clear-range
+overhead. Benchmark all switches independently and reject any non-improving
+or divergent path. Full title performance and Windows release compatibility
+are outstanding; regenerate/rebuild all users of spu_context.
