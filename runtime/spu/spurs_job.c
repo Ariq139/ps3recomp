@@ -41,6 +41,7 @@
 #include "spu_context.h"
 #include "spu_job_context_cache.h"
 #include "spu_job_reset_plan.h"
+#include "spu_job_reset_tail.h"
 #include "spu_stage_copy_plan.h"
 
 #include <stdio.h>
@@ -246,15 +247,27 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     }
     /* Only skip bytes proven to be overwritten by the immutable staging
      * descriptor. The original copy order and all LS layout math below stay. */
-    static SPURS_JOB_TLS int reset_mode;
+    static SPURS_JOB_TLS int reset_mode, reset_tail_mode;
     if (!reset_mode) {
         const char* e = getenv("SPU_JOB_RESET_RANGES");
         reset_mode = e && !strcmp(e, "1") ? 2 : 1;
+        e = getenv("SPU_JOB_RESET_TAIL");
+        reset_tail_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
     spu_job_reset_plan reset_plan;
-    if (reset_mode == 2 && image_copy && desc_copy &&
+    int planned = reset_mode == 2 && image_copy && desc_copy &&
         spu_job_reset_make(&reset_plan, desc_copy, job_desc_size, size_bin,
-                          size_io, size_out, size_stk, size_scr, n_dma, n_cache)) {
+                          size_io, size_out, size_stk, size_scr, n_dma, n_cache);
+    if (reset_tail_mode == 2 && image_copy && desc_copy) {
+        if (!planned) {
+            reset_plan.count = reset_plan.saved = 0;
+            if (spu_job_reset_append(&reset_plan, 0, size_bin))
+                planned = spu_job_reset_add_tail(&reset_plan, job_desc_size);
+        } else {
+            (void)spu_job_reset_add_tail(&reset_plan, job_desc_size);
+        }
+    }
+    if (planned) {
         const size_t ls_offset = offsetof(spu_context, ls_store);
         const size_t ls_end = ls_offset + sizeof(ctx->ls_store);
         memset(ctx, 0, ls_offset);

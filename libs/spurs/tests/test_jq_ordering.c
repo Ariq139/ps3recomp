@@ -233,3 +233,22 @@ int spu_workload_dispatch_job_snapshot_shared(const uint8_t* image, uint32_t siz
     assert(fingerprint);
     return spu_workload_dispatch_job_snapshot(image, size, ea, ds, desc);
 }
+
+
+/* Descriptor-copy specialization uses the fixture's original guest allocator. */
+int32_t ps3_guest_memory_alloc_descriptor(const void* bytes, uint32_t size,
+        uint32_t* ea, uint32_t* hint)
+{
+    int32_t rc = ps3_guest_memory_alloc(size, 128u, ea);
+    *hint = 0;
+    if (rc == 0 && *ea) {
+        memcpy(vm_base + *ea, bytes, size);
+        *hint = 1;
+    }
+    return rc;
+}
+int32_t ps3_guest_memory_free_descriptor(uint32_t ea, uint32_t hint)
+{
+    assert(hint == 1);
+    return ps3_guest_memory_free(ea);
+}

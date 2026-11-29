@@ -445,6 +445,7 @@ typedef struct spu_context {
     /* Optional membership hint under the lock-line lock, slot + 1. A
      * pointer comparison validates the hint before using it. */
     unsigned coh_holder_slot;
+    uint32_t coh_index_line; /* last line bound under the lock; same-line fast reserve only */
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own

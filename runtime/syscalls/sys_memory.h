@@ -92,6 +92,11 @@ int32_t ps3_guest_memory_alloc(uint32_t size, uint32_t alignment,
 int32_t ps3_guest_memory_alloc_spill(uint32_t size, uint32_t alignment,
                                      uint32_t* out_addr);
 int32_t ps3_guest_memory_free(uint32_t addr);
+/* CopyPush-only complete initialization and a validated release-slot hint.
+ * Ordinary first-fit allocation, accounting and free lifetime are preserved. */
+int32_t ps3_guest_memory_alloc_descriptor(const void* bytes, uint32_t size,
+                                         uint32_t* out_addr, uint32_t* slot_hint);
+int32_t ps3_guest_memory_free_descriptor(uint32_t addr, uint32_t slot_hint);
 
 /* Syscall handlers */
 int64_t sys_memory_allocate(ppu_context* ctx);

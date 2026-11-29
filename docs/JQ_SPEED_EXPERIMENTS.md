@@ -151,3 +151,39 @@ CopyPush adds --persist; it was not executed. Indexed gather integration,
 actual game performance, real SPU and D3D12 runtime remain unverified.
 The other four follow-up paths (guest descriptor recycling, per-line holders,
 worker-wakeup tuning and further reset elision) are unchanged by this batch.
+
+## Fifth batch: remaining four follow-up paths
+
+- SPURS_JQ_DESCRIPTOR_RECYCLE=1 specializes CopyPush allocation and release.
+  The complete immutable descriptor initializes the exact aligned allocation
+  directly, skipping the redundant freed-range scan/zero-fill. A checked
+  slot hint avoids the release scan. Existing first-fit placement, VM commit,
+  guest accounting, failure fallback and retirement/free lifetime remain.
+  This deliberately does NOT retain allocated guest EAs in an idle arena:
+  that would change sys_memory_contains, available memory and reuse behavior.
+- PS3RECOMP_SPU_LINE_INDEX=1 selects notification candidates from 1024
+  line-hash buckets. Registry slot links survive realloc and swap-removal.
+  Exact line/validity and self-exclusion checks, watches, PPU break, fences,
+  and LR wake remain. Same-line registered polling stays lock-free; changed
+  lines take the lock before rebinding. This may trade more retarget locking
+  for shorter notification walks, so measure it independently.
+- SPURS_JQ_SELECTIVE_WAKE=1 suppresses worker broadcasts on a newly admitted
+  blocked job and on completion when no dispatch tasks remain. Completion
+  and producer notifications are unchanged; completion with waiting work
+  and shutdown still broadcast. Do not use arbitrary wake-one because a
+  synchronous fallback can hold worker zero's logical SPU lease.
+- SPU_JOB_RESET_TAIL=1 skips the exact 48 context bytes and 128/256 descriptor
+  bytes that the immutable staging path unconditionally writes. All padding
+  and optional manager-interface bytes still clear; no speculative scratch
+  or dirty-page elision. Works independently of larger reset ranges.
+  The additional saving is small (176/304 bytes), not a claimed speedup.
+
+Local isolated Linux test:
+    clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_speed_final.c -o speed-final
+    ./speed-final
+PASS: 40,000 bucket mutations against registry membership, 10,000 release
+hint comparisons, 200 full local-store tail comparisons. Real allocator,
+Windows CopyPush (--descriptor), lock-line retarget/ABA/wake tests and
+worker scheduling are NOT executed locally. Rebuild runtime/generated code
+together (spu_context changed). Run with switches off and individually on.
+No guest arena or arbitrary dirty-LS reuse is claimed.

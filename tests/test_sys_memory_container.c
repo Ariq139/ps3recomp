@@ -74,5 +74,24 @@ int main(void) {
  CHECK(destroy(b)==CELL_OK);
  CHECK(size_of(DEFAULT_CID,&total,&avail)==CELL_OK); CHECK(avail==USER_TOTAL);
 
+ /* Full initialization and retirement must retain normal first-fit and accounting. */
+ uint8_t desc[256]; memset(desc,0xA5,sizeof(desc));
+ uint32_t ea=0,hint=0,again=0;
+ CHECK(ps3_guest_memory_alloc_descriptor(desc,128,&ea,&hint)==CELL_OK && hint);
+ CHECK(sys_memory_contains(ea,128) && !memcmp(vm_base+ea,desc,128));
+ CHECK(size_of(DEFAULT_CID,&total,&avail)==CELL_OK && avail==USER_TOTAL-128);
+ CHECK(ps3_guest_memory_free_descriptor(ea,hint)==CELL_OK);
+ CHECK(!sys_memory_contains(ea,128));
+ CHECK(size_of(DEFAULT_CID,&total,&avail)==CELL_OK && avail==USER_TOTAL);
+ memset(desc,0x5A,sizeof(desc));
+ CHECK(ps3_guest_memory_alloc_descriptor(desc,128,&again,&hint)==CELL_OK && again==ea);
+ CHECK(!memcmp(vm_base+again,desc,128));
+ CHECK(ps3_guest_memory_free_descriptor(again,UINT32_MAX)==CELL_OK); /* stale hint fallback */
+ CHECK(ps3_guest_memory_alloc_descriptor(desc,64,&again,&hint)==CELL_EINVAL);
+ CHECK(ps3_guest_memory_alloc_descriptor(desc,256,&again,&hint)==CELL_OK);
+ CHECK(!memcmp(vm_base+again,desc,256));
+ CHECK(ps3_guest_memory_free_descriptor(again,hint)==CELL_OK);
+ CHECK(size_of(DEFAULT_CID,&total,&avail)==CELL_OK && avail==USER_TOTAL);
+
  vm_shutdown();printf("PASS %u memory container checks\n",checks);return 0;
 }

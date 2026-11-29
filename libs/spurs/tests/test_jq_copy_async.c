@@ -111,8 +111,12 @@ int main(int argc,char** argv) {
   puts("CopyPush bounded task allocation recycling passed");
   return 0;
  }
- int sync_mode = argc > 1 && strcmp(mode,"--async") != 0;
- if (!strcmp(mode,"--async")) {
+ int sync_mode = argc > 1 && strcmp(mode,"--async") != 0 && strcmp(mode,"--descriptor") != 0;
+ if (!strcmp(mode,"--descriptor")) {
+  assert(_putenv_s("SPURS_JQ_DESCRIPTOR_RECYCLE","1")==0);
+  assert(_putenv_s("SPURS_JQ_SELECTIVE_WAKE","1")==0);
+ }
+ if (!strcmp(mode,"--async") || !strcmp(mode,"--descriptor")) {
   assert(_putenv_s("SPURS_JQ_SHARE_IMAGES","0")==0);
   assert(_putenv_s("SPURS_JQ_ALLOC_RECYCLE","0")==0);
   sync_mode = 0;
@@ -153,4 +157,23 @@ int spu_workload_dispatch_job_snapshot_shared(const uint8_t* image, uint32_t siz
 {
     assert(fingerprint);
     return spu_workload_dispatch_job_snapshot(image, size, ea, ds, desc);
+}
+
+
+/* Descriptor-copy specialization uses the fixture's original guest allocator. */
+int32_t ps3_guest_memory_alloc_descriptor(const void* bytes, uint32_t size,
+        uint32_t* ea, uint32_t* hint)
+{
+    int32_t rc = ps3_guest_memory_alloc(size, 128u, ea);
+    *hint = 0;
+    if (rc == 0 && *ea) {
+        memcpy(vm_base + *ea, bytes, size);
+        *hint = 1;
+    }
+    return rc;
+}
+int32_t ps3_guest_memory_free_descriptor(uint32_t ea, uint32_t hint)
+{
+    assert(hint == 1);
+    return ps3_guest_memory_free(ea);
 }

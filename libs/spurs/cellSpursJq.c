@@ -42,7 +42,7 @@ struct JqTask {
     JqTask *tag_prev, *tag_next;
     u32 queue_slot, tag, id, job_ea, descriptor_size, binary_size;
     uint64_t tag_serial;
-    u32 owned_descriptor, flags, pending_index;
+    u32 owned_descriptor, descriptor_slot_hint, flags, pending_index;
     uint64_t sequence;
     uint8_t descriptor[256];
     const uint8_t* binary;
@@ -77,6 +77,19 @@ static uint64_t s_task_sequence;
 static JqTask* s_task_head;
 static JqTask* s_task_tail;
 static int s_pool_workers, s_pool_stopping;
+static unsigned s_waiting_tasks;
+
+/* All callers hold the pool lock. Do not signal a single arbitrary worker:
+ * worker zero may be barred by an in-flight synchronous fallback. */
+static int jq_selective_wake(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char* e = getenv("SPURS_JQ_SELECTIVE_WAKE");
+        cached = e && !strcmp(e, "1");
+    }
+    return cached;
+}
 /* Worker 0 and synchronous fallbacks both expose logical SPU 0 to jobs.
  * Protect that identity across queues, including allocation-failure fallback. */
 static int s_jq_spu0_busy;
@@ -95,7 +108,7 @@ static void jq_notify_workers(void) { if (s_jq_worker_waiters) WakeAllConditionV
 static void jq_notify_producers(void) { if (s_jq_producer_waiters) WakeAllConditionVariable(&s_jq_producer_cond); }
 static void jq_notify(void) {
     if (s_jq_completion_waiters) WakeAllConditionVariable(&s_jq_cond);
-    jq_notify_workers();
+    if (!jq_selective_wake() || s_waiting_tasks || s_pool_stopping) jq_notify_workers();
     jq_notify_producers();
 }
 static void jq_await(void) { ++s_jq_completion_waiters; SleepConditionVariableSRW(&s_jq_cond, &s_jq_mutex, INFINITE, 0); --s_jq_completion_waiters; }
@@ -113,7 +126,7 @@ static void jq_notify_workers(void) { if (s_jq_worker_waiters) pthread_cond_broa
 static void jq_notify_producers(void) { if (s_jq_producer_waiters) pthread_cond_broadcast(&s_jq_producer_cond); }
 static void jq_notify(void) {
     if (s_jq_completion_waiters) pthread_cond_broadcast(&s_jq_cond);
-    jq_notify_workers();
+    if (!jq_selective_wake() || s_waiting_tasks || s_pool_stopping) jq_notify_workers();
     jq_notify_producers();
 }
 static void jq_await(void) { ++s_jq_completion_waiters; pthread_cond_wait(&s_jq_cond, &s_jq_mutex); --s_jq_completion_waiters; }
@@ -263,6 +276,20 @@ static void jq_finish_locked(JqTask* t, s32 status)
 }
 extern int32_t ps3_guest_memory_alloc(uint32_t, uint32_t, uint32_t*);
 extern int32_t ps3_guest_memory_free(uint32_t);
+extern int32_t ps3_guest_memory_alloc_descriptor(const void*, uint32_t, uint32_t*, uint32_t*);
+extern int32_t ps3_guest_memory_free_descriptor(uint32_t, uint32_t);
+
+static int jq_descriptor_recycle_enabled(void)
+{
+    static atomic_int cached;
+    int mode = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!mode) {
+        const char* e = getenv("SPURS_JQ_DESCRIPTOR_RECYCLE");
+        mode = e && !strcmp(e, "1") ? 2 : 1;
+        atomic_store_explicit(&cached, mode, memory_order_relaxed);
+    }
+    return mode == 2;
+}
 
 /* Bounded directory of immutable snapshots. Normally slots are non-owning.
  * Optional idle retention owns at most 64 payloads of at most 64 KiB each.
@@ -378,7 +405,11 @@ static JqTask* jq_alloc_task(u32 bytes)
 static void jq_free_task(JqTask* t)
 {
     if (!t) return;
-    if (t->owned_descriptor) ps3_guest_memory_free(t->owned_descriptor);
+    if (t->owned_descriptor) {
+        if (t->descriptor_slot_hint)
+            ps3_guest_memory_free_descriptor(t->owned_descriptor, t->descriptor_slot_hint);
+        else ps3_guest_memory_free(t->owned_descriptor);
+    }
     const int has_shared_image = t->image != NULL;
     jq_image_release(t->image);
     /* Shared-image headers use their own bounded class, never the
@@ -467,6 +498,7 @@ static int jq_heads_enabled(void)
 
 static void jq_enqueue_locked(JqTask* t)
 {
+    ++s_waiting_tasks;
     if (jq_heads_enabled()) {
         jq_heads_enqueue(&s_dispatch_heads, t);
     } else {
@@ -479,12 +511,17 @@ static void jq_enqueue_locked(JqTask* t)
 
 static JqTask* jq_take_runnable(void)
 {
-    if (jq_heads_enabled()) return jq_heads_take(&s_dispatch_heads);
+    if (jq_heads_enabled()) {
+        JqTask* t = jq_heads_take(&s_dispatch_heads);
+        if (t) { assert(s_waiting_tasks); --s_waiting_tasks; }
+        return t;
+    }
     JqTask* previous=NULL;
     for(JqTask* t=s_task_head;t;previous=t,t=t->next) {
         if(!jq_task_runnable(t)) continue;
         if(previous) previous->next=t->next; else s_task_head=t->next;
         if(s_task_tail==t) s_task_tail=previous;
+        assert(s_waiting_tasks); --s_waiting_tasks;
         t->next=NULL;return t;
     }
     return NULL;
@@ -918,9 +955,13 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
     }
     if (copy_push && async_copy) {
         u32 copied_ea = 0;
-        if (ps3_guest_memory_alloc(jobSize, 128u, &copied_ea) == 0 && copied_ea) {
+        const int recycle = jq_descriptor_recycle_enabled();
+        const int32_t result = recycle
+            ? ps3_guest_memory_alloc_descriptor(t->descriptor, jobSize, &copied_ea, &t->descriptor_slot_hint)
+            : ps3_guest_memory_alloc(jobSize, 128u, &copied_ea);
+        if (result == 0 && copied_ea) {
             t->owned_descriptor = copied_ea;
-            memcpy(vm_base + copied_ea, t->descriptor, jobSize);
+            if (!recycle) memcpy(vm_base + copied_ea, t->descriptor, jobSize);
             t->job_ea = copied_ea;
         }
     }
@@ -974,7 +1015,7 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
         jq_enqueue_locked(t);
         /* Only workers gain runnable work on enqueue. Completion and
          * capacity predicates cannot become true until a job finishes. */
-        jq_notify_workers();
+        if (!jq_selective_wake() || jq_task_runnable(t)) jq_notify_workers();
         jq_unlock();
         return CELL_OK;
     }

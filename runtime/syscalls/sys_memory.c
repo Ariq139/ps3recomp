@@ -3,6 +3,7 @@
  */
 
 #include "sys_memory.h"
+#include "sys_memory_release_hint.h"
 #include <stdio.h>
 #include <string.h>
 #include "../../include/ps3emu/log_first.h"   /* relative: tools/test_*memory*.py compile this file alone */
@@ -159,10 +160,11 @@ static int range_was_freed(uint32_t addr, uint32_t size)
     return 0;
 }
 
-static int32_t allocate_guest_range(uint32_t size, uint32_t alignment,
+static int32_t allocate_guest_range_impl(uint32_t size, uint32_t alignment,
                                     uint32_t page_size, uint32_t kind,
                                     int account_user_memory, int spill_only, uint32_t cid,
-                                    uint32_t* out_addr)
+                                    uint32_t* out_addr, const void* initial_bytes,
+                                    uint32_t* slot_hint)
 {
     if (!size || !is_power_of_two(alignment) ||
         size > UINT32_MAX - (alignment - 1u))
@@ -207,7 +209,7 @@ static int32_t allocate_guest_range(uint32_t size, uint32_t alignment,
         bump_unlock();
         return CELL_ENOMEM;
     }
-    const int reused = range_was_freed(addr, size);
+    const int reused = !initial_bytes && range_was_freed(addr, size);
 
     sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
     a->active       = 1;
@@ -232,10 +234,33 @@ static int32_t allocate_guest_range(uint32_t size, uint32_t alignment,
     }
     /* A previously freed range is already committed and therefore is not
      * cleared by the host VM. Give a reused PS3 allocation fresh zeroed pages. */
-    if (reused) memset(vm_to_host(addr), 0, size);
+    if (initial_bytes) memcpy(vm_to_host(addr), initial_bytes, size);
+    else if (reused) memset(vm_to_host(addr), 0, size);
 
     *out_addr = addr;
+    if (slot_hint) *slot_hint = (uint32_t)slot + 1u;
     return CELL_OK;
+}
+
+static int32_t allocate_guest_range(uint32_t size, uint32_t alignment,
+                                    uint32_t page_size, uint32_t kind,
+                                    int account_user_memory, int spill_only, uint32_t cid,
+                                    uint32_t* out_addr)
+{
+    return allocate_guest_range_impl(size, alignment, page_size, kind,
+        account_user_memory, spill_only, cid, out_addr, NULL, NULL);
+}
+
+int32_t ps3_guest_memory_alloc_descriptor(const void* bytes, uint32_t size,
+                                         uint32_t* out_addr, uint32_t* slot_hint)
+{
+    if (!bytes || !out_addr || !slot_hint || (size != 128u && size != 256u))
+        return CELL_EINVAL;
+    *slot_hint = 0;
+    /* Size equals the aligned allocation size: copy initializes every byte.
+     * No idle guest allocation, changed first-fit placement or skipped commit. */
+    return allocate_guest_range_impl(size, 128u, VM_PAGE_SIZE,
+        SYS_MEM_ALLOC_KIND_MEMORY, 1, 0, 0, out_addr, bytes, slot_hint);
 }
 
 int sys_memory_contains(uint32_t addr, uint32_t size)
@@ -273,21 +298,25 @@ int32_t ps3_guest_memory_alloc_spill(uint32_t size, uint32_t alignment,
                                 SYS_MEM_ALLOC_KIND_MEMORY, 1, 1, 0, out_addr);
 }
 
-int32_t ps3_guest_memory_free(uint32_t addr)
+int32_t ps3_guest_memory_free_descriptor(uint32_t addr, uint32_t slot_hint)
 {
     bump_lock();
-    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
-        sys_mem_alloc_info* a = &g_sys_mem_allocs[i];
-        if (a->active && a->kind == SYS_MEM_ALLOC_KIND_MEMORY && a->addr == addr) {
-            if (s_total_allocated >= a->size) s_total_allocated -= a->size;
-            else s_total_allocated = 0;
-            a->active = 0;
-            bump_unlock();
-            return CELL_OK;
-        }
+    const int slot = sys_mem_release_slot(g_sys_mem_allocs, SYS_MEMORY_ALLOC_MAX, addr, slot_hint);
+    if (slot >= 0) {
+        sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
+        if (s_total_allocated >= a->size) s_total_allocated -= a->size;
+        else s_total_allocated = 0;
+        a->active = 0;
+        bump_unlock();
+        return CELL_OK;
     }
     bump_unlock();
     return CELL_EINVAL;
+}
+
+int32_t ps3_guest_memory_free(uint32_t addr)
+{
+    return ps3_guest_memory_free_descriptor(addr, 0);
 }
 
 /* ---------------------------------------------------------------------------

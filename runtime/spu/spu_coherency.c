@@ -15,6 +15,7 @@
 #include "spu_coherency.h"
 #include "spu_coh_bitmap.h"
 #include "spu_coh_holder_index.h"
+#include "spu_coh_line_index.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -161,6 +162,35 @@ static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
  * few entries ahead. */
 static spu_context** s_coh_ctxs;
 static unsigned s_coh_n, s_coh_cap;
+static unsigned s_coh_line_heads[SPU_COH_LINE_BUCKETS];
+static spu_coh_line_node* s_coh_line_nodes;
+
+/* Read on the lock-free reserve path too; launch-time-only setting. */
+static int spu_coh_line_enabled(void)
+{
+    static int enabled = -1;
+    int value = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+    if (value < 0) {
+        const char* e = getenv("PS3RECOMP_SPU_LINE_INDEX");
+        value = e && !strcmp(e, "1");
+        __atomic_store_n(&enabled, value, __ATOMIC_RELAXED);
+    }
+    return value;
+}
+
+static void spu_coh_line_bind(spu_context* c, unsigned slot, uint32_t ea)
+{
+    if (!spu_coh_line_enabled()) return;
+    spu_coh_line_link(s_coh_line_heads, s_coh_line_nodes, slot, spu_coh_line_bucket(ea));
+    c->coh_index_line = ea & ~127u;
+}
+
+static void spu_coh_remove_slot(unsigned slot, int indexed)
+{
+    if (spu_coh_line_enabled())
+        spu_coh_line_remove(s_coh_line_heads, s_coh_line_nodes, slot, s_coh_n-1u);
+    spu_coh_holder_remove(s_coh_ctxs, &s_coh_n, slot, indexed);
+}
 
 /* Called only under the lock-line lock. This policy is launch-time only. */
 static int spu_coh_holder_index_enabled(void)
@@ -278,8 +308,10 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 
     if (!ctx) return;
     spu_coh_live_begin(ctx, ea);   /* counted before the caller reads the line */
-    const int indexed = spu_coh_holder_index_enabled();
-    if (spu_coh_holder_find(s_coh_ctxs, s_coh_n, ctx, indexed) < s_coh_n) {
+    const int indexed = spu_coh_holder_index_enabled() || spu_coh_line_enabled();
+    const unsigned slot = spu_coh_holder_find(s_coh_ctxs, s_coh_n, ctx, indexed);
+    if (slot < s_coh_n) {
+        spu_coh_line_bind(ctx, slot, ea);
         __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
         return;
     }
@@ -292,8 +324,15 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
             abort(); /* A missed holder loses invalidation events, including ABA. */
         }
         s_coh_ctxs = grown;
+        if (spu_coh_line_enabled()) {
+            spu_coh_line_node* nodes = (spu_coh_line_node*)realloc(s_coh_line_nodes, cap * sizeof(*nodes));
+            if (!nodes) abort(); /* never silently omit an invalidation */
+            memset(nodes + s_coh_cap, 0, (cap - s_coh_cap) * sizeof(*nodes));
+            s_coh_line_nodes = nodes;
+        }
         s_coh_cap = cap;
     }
+    spu_coh_line_bind(ctx, s_coh_n, ea);
     spu_coh_holder_insert(s_coh_ctxs, &s_coh_n, ctx, indexed);
     __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
 }
@@ -346,11 +385,12 @@ void spu_coh_unregister(spu_context* ctx)
      * (or its whole async thread) was gone. GH3 at -O2 crashed that way in
      * spu_coh_notify_write, reading a freed thread stack. */
     spu_lockline_lock();
-    const int indexed = spu_coh_holder_index_enabled();
+    const int indexed = spu_coh_holder_index_enabled() || spu_coh_line_enabled();
     const unsigned slot = spu_coh_holder_find(s_coh_ctxs, s_coh_n, ctx, indexed);
     if (slot < s_coh_n)
-        spu_coh_holder_remove(s_coh_ctxs, &s_coh_n, slot, indexed);
+        spu_coh_remove_slot(slot, indexed);
     ctx->coh_holder_slot = 0;
+    ctx->coh_index_line = 0;
     __atomic_store_n(&ctx->coh_listed, 0, __ATOMIC_RELAXED);
     spu_coh_live_end(ctx);
     spu_lockline_unlock();
@@ -372,7 +412,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
             if (PS3_LOG_FIRST(_n, 16))
                 fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
                         (void*)c, s_coh_ctxs[i]->image_id);
-            spu_coh_holder_remove(s_coh_ctxs, &s_coh_n, i, spu_coh_holder_index_enabled()); /* re-check slot i */
+            spu_coh_remove_slot(i, spu_coh_holder_index_enabled() || spu_coh_line_enabled()); /* re-check slot i */
         } else {
             i++;
         }
@@ -464,6 +504,9 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
     if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||
         !spu_coh_is_reserved(ea))
         return 0;
+    /* A retarget must move its bucket under the writer lock; same-line
+     * polling retains the original lock-free publication/fence protocol. */
+    if (spu_coh_line_enabled() && ctx->coh_index_line != (ea & ~127u)) return 0;
     /* Retire any older reservation before retargeting it. The fence is what
      * the argument above rests on, and what orders the live count (raised
      * here, before it) against the caller's copy of the line. */
@@ -482,9 +525,14 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
     spu_coh_writer_fence();
     spu_coh_wake_watches(line);
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
-    for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
-    for (unsigned i = 0; i < s_coh_n; i++) {
-        spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
+    const int indexed = spu_coh_line_enabled();
+    if (!indexed)
+        for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
+    for (unsigned link = indexed ? s_coh_line_heads[spu_coh_line_bucket(line)] : (s_coh_n != 0);
+         link; ) {
+        const unsigned i = link - 1u;
+        link = indexed ? s_coh_line_nodes[i].next : (i+1u < s_coh_n ? i+2u : 0u);
+        if (!indexed) spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
         spu_context* c = s_coh_ctxs[i];
         if (!c || (const void*)c == self) continue;
         if (spu_coh_holds(c, line)) {
@@ -503,9 +551,14 @@ void spu_coh_notify_write(uint32_t ea)
     spu_coh_writer_fence();
     spu_coh_wake_watches(line);
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
-    for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
-    for (unsigned i = 0; i < s_coh_n; i++) {
-        spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
+    const int indexed = spu_coh_line_enabled();
+    if (!indexed)
+        for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
+    for (unsigned link = indexed ? s_coh_line_heads[spu_coh_line_bucket(line)] : (s_coh_n != 0);
+         link; ) {
+        const unsigned i = link - 1u;
+        link = indexed ? s_coh_line_nodes[i].next : (i+1u < s_coh_n ? i+2u : 0u);
+        if (!indexed) spu_coh_prefetch_holder(i + SPU_COH_PREFETCH);
         spu_context* c = s_coh_ctxs[i];
         if (!c) continue;
         if (spu_coh_holds(c, line)) {

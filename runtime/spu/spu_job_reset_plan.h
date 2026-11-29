@@ -9,7 +9,7 @@
  * savings; leave all padding, stack, scratch and context bytes initialized. */
 #define SPU_JOB_RESET_LS 0x40000u
 #define SPU_JOB_RESET_LIMIT (SPU_JOB_RESET_LS - 0x440u)
-#define SPU_JOB_RESET_RANGES 27u
+#define SPU_JOB_RESET_RANGES 29u
 #define SPU_JOB_RESET_MIN_SAVED 16384u
 typedef struct { uint32_t begin, end; } spu_job_reset_range;
 typedef struct {

@@ -423,6 +423,23 @@ static void test_many_contexts(void)
     spu_coh_unregister(&g_spu_a);
 }
 
+static void test_line_retarget(void)
+{
+    TEST("indexed retarget uses lock for a changed line and preserves same-line polling");
+    spu_reset(&g_spu_a, 0);
+    spu_getllar(&g_spu_a, LINE_A);
+    /* Both lines have previously been marked by the other tests. */
+    if (spu_coh_line_enabled()) CHECK(!spu_coh_reserve_fast(&g_spu_a, LINE_B));
+    spu_getllar(&g_spu_a, LINE_B);
+    CHECK(spu_coh_reserve_fast(&g_spu_a, LINE_B));
+    g_wakes=0;
+    vm_write32(LINE_A, vm_read32(LINE_A));
+    CHECK(g_spu_a.resv_valid && g_wakes==0);
+    vm_write32(LINE_B, vm_read32(LINE_B));
+    CHECK(!g_spu_a.resv_valid && g_wakes==1);
+    spu_coh_unregister(&g_spu_a);
+}
+
 /* ===========================================================================
  * main: run all and report
  * ===========================================================================*/
@@ -437,6 +454,7 @@ int main(void)
     spu_coh_unregister(&g_spu_a);
     spu_coh_unregister(&g_spu_b);
     test_many_contexts();
+    test_line_retarget();
 
     printf("\nSPU lock-line coherence tests: %d passed, %d failed\n",
            g_pass, g_fail);
