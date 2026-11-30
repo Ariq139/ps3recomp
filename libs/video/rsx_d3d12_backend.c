@@ -28,6 +28,8 @@
 #include "rsx_vp_decompiler.h"
 #include "rsx_texture_layout.h"
 #include "rsx_texture_snapshot.h"
+#include "rsx_texture_watch_shadow.h"
+#include "../../runtime/memory/vm_watch.h"
 #include "rsx_d3d12_mip_plan.h"
 #include "rsx_d3d12_depth_layout.h"
 #include "rsx_surface_membership.h"
@@ -347,6 +349,11 @@ typedef struct {
 #define VP_TEX_SNAPSHOT_BUDGET (128u * 1024u * 1024u)
 static rsx_tex_snapshot s_vp_tex_snapshots[VP_TEX_SLOTS];
 static size_t s_vp_tex_snapshot_bytes;
+static rsx_tex_watch_stamp s_vp_tex_watch[VP_TEX_SLOTS];
+static u64 s_perf_tex_watch_eligible, s_perf_tex_watch_armed, s_perf_tex_watch_published;
+static u64 s_perf_tex_watch_checks, s_perf_tex_watch_clean, s_perf_tex_watch_dirty;
+static u64 s_perf_tex_watch_agree, s_perf_tex_watch_raced, s_perf_tex_watch_bad;
+static double s_perf_tex_watch_seconds, s_perf_tex_watch_checksum_seconds;
 /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
  * frame but not for a scene: this title binds ~20 distinct textures per frame,
  * so every draw past the fourth got slot -1 from vp_upload_tex_slot ("out of
@@ -5435,6 +5442,41 @@ static int vp_tex_snapshot_readable(const u8* vm, u32 off, u32 face_bytes,
     return 1;
 }
 
+/* Opt-in shadow measurement only: do not change the cache decision. The
+ * runtime write-watch must also be explicitly enabled by the caller. */
+static int vp_tex_watch_shadow_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_D3D12_TEX_WATCH_SHADOW");
+        const char* w = getenv("PS3RECOMP_VM_WRITE_WATCH");
+        enabled = e && !strcmp(e, "1") && w && !strcmp(w, "1");
+    }
+    return enabled;
+}
+
+/* Conservatively arm only currently writable committed pages; don't claim
+ * read-only/executable/guard pages or another watch's protected range. */
+static int vp_tex_watch_writable(const u8* vm, u32 ea, u32 bytes)
+{
+    if (!vm || !rsx_tex_watch_eligible(ea, bytes, 1)) return 0;
+    const uintptr_t base = (uintptr_t)vm;
+    if (base > UINTPTR_MAX - ea || base + ea > UINTPTR_MAX - bytes) return 0;
+    uintptr_t p = base + ea;
+    const uintptr_t end = p + bytes;
+    while (p < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((const void*)p, &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE) return 0;
+        const uintptr_t start = (uintptr_t)mbi.BaseAddress;
+        if (start > UINTPTR_MAX - mbi.RegionSize) return 0;
+        const uintptr_t next = start + mbi.RegionSize;
+        if (next <= p) return 0;
+        p = next;
+    }
+    return 1;
+}
+
 static inline int vp_tex_cache_match(rsx_tex_cache_mode mode, u32 slot,
     const u8* vm, u32 nb, u32 face_bytes, u32 stride, u32 faces,
     u32* checked_off, u32* checked_size, u32* checked_csum, int* checked_valid)
@@ -5459,7 +5501,41 @@ static inline int vp_tex_cache_match(rsx_tex_cache_mode mode, u32 slot,
         return 0;
     }
     if (!*checked_valid || *checked_off != c->off || *checked_size != nb) {
+        rsx_tex_watch_observation observation = RSX_TEX_WATCH_UNTRACKED;
+        const int shadow = vp_tex_watch_shadow_enabled() &&
+            rsx_tex_watch_eligible(c->off, nb, faces);
+        const int profile = shadow && perf_on();
+        double start = profile ? perf_now() : 0.0;
+        if (shadow) {
+            ++s_perf_tex_watch_checks;
+            observation = rsx_tex_watch_observe(&s_vp_tex_watch[slot], c->off, nb,
+                vm_clean_since);
+            if (observation == RSX_TEX_WATCH_CLEAN) ++s_perf_tex_watch_clean;
+            else if (observation == RSX_TEX_WATCH_DIRTY) ++s_perf_tex_watch_dirty;
+        }
+        if (profile) {
+            s_perf_tex_watch_seconds += perf_now() - start;
+            start = perf_now();
+        }
         *checked_csum = tex_csum(vm + c->off, nb);
+        if (profile) s_perf_tex_watch_checksum_seconds += perf_now() - start;
+        if (observation == RSX_TEX_WATCH_CLEAN) {
+            /* Even a matching sparse checksum remains the original decision.
+             * A dirty epoch during comparison is not evidence of watch failure. */
+            if (!rsx_tex_watch_clean(&s_vp_tex_watch[slot], c->off, nb, vm_clean_since)) {
+                ++s_perf_tex_watch_raced;
+                rsx_tex_watch_clear(&s_vp_tex_watch[slot]);
+            } else if (*checked_csum == c->csum) {
+                ++s_perf_tex_watch_agree;
+            } else {
+                ++s_perf_tex_watch_bad;
+                rsx_tex_watch_clear(&s_vp_tex_watch[slot]);
+                static int n;
+                if (PS3_LOG_FIRST(n, 16))
+                    fprintf(stderr, "[TEXWATCH] clean epoch disagrees with checksum ea=0x%08X bytes=%u slot=%u\n",
+                            c->off, nb, slot);
+            }
+        }
         *checked_off = c->off; *checked_size = nb; *checked_valid = 1;
     }
     return *checked_csum == c->csum;
@@ -5802,6 +5878,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     s_vp_tex_picker_index_valid = 0;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     rsx_tex_snapshot* snapshot = &s_vp_tex_snapshots[slot];
+    rsx_tex_watch_clear(&s_vp_tex_watch[slot]);
+    rsx_tex_watch_stamp watch_pending = {0, 0, 0};
     /* A slot may switch between mipmapped (exact) and base-only (sparse)
      * contents. Never retain a snapshot from its previous texture. */
     if (snapshot->bytes)
@@ -5921,6 +5999,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     const u32 _face_bytes = face_stride;
     const u32 _nfaces = faces;
     const u32 _off0 = off; u8* const _map0 = (u8*)mapped;
+    /* Arm before the decoder sees any source bytes. The stamp is not
+     * published if the guest writes during the upload or checksum. */
+    if (mode == RSX_TEX_CACHE_SPARSE && vp_tex_watch_shadow_enabled() &&
+        rsx_tex_watch_eligible(off, nb, faces)) {
+        ++s_perf_tex_watch_eligible;
+        if (vp_tex_watch_writable(vm_base, off, nb) && vm_watch_enable()) {
+            watch_pending = rsx_tex_watch_begin(off, nb, faces, vm_watch);
+            if (watch_pending.epoch) ++s_perf_tex_watch_armed;
+        }
+    }
     if (mode == RSX_TEX_CACHE_EXACT &&
         (!vp_tex_snapshot_readable(vm_base, off, exact_face_bytes, face_stride, faces) ||
          !rsx_tex_snapshot_capture(snapshot, &s_vp_tex_snapshot_bytes,
@@ -6275,6 +6363,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
         t->csum = tex_csum(snapshot->bytes, nb);
     else
         t->csum = 0;
+    if (watch_pending.epoch &&
+        rsx_tex_watch_publish(&s_vp_tex_watch[slot], &watch_pending, off, nb, vm_clean_since))
+        ++s_perf_tex_watch_published;
     if (d3d12_index_cache_enabled()) vp_tex_index_insert((u32)slot, hint_key);
     s_vp_tex_picker_index_valid = picker_valid_before_upload;
     slot_hint[hint_key][slot_hint_next[hint_key]++ & 3u] = (u32)slot + 1u;
@@ -9795,6 +9886,23 @@ static void render_frame(void)
                 (unsigned long long)s_perf_tex_picker_builds,
                 (unsigned long long)s_perf_tex_picker_rebuilds);
         s_perf_tex_picker_misses = s_perf_tex_picker_builds = s_perf_tex_picker_rebuilds = 0;
+        if (vp_tex_watch_shadow_enabled()) {
+            fprintf(stderr, "[PERF-TEXWATCH] uploads %llu eligible/%llu armed/%llu published | checks %llu/%llu clean | %llu dirty | %llu agree/%llu raced/%llu mismatch | probe %.6fs checksum %.6fs\n",
+                    (unsigned long long)s_perf_tex_watch_eligible,
+                    (unsigned long long)s_perf_tex_watch_armed,
+                    (unsigned long long)s_perf_tex_watch_published,
+                    (unsigned long long)s_perf_tex_watch_clean,
+                    (unsigned long long)s_perf_tex_watch_checks,
+                    (unsigned long long)s_perf_tex_watch_dirty,
+                    (unsigned long long)s_perf_tex_watch_agree,
+                    (unsigned long long)s_perf_tex_watch_raced,
+                    (unsigned long long)s_perf_tex_watch_bad,
+                    s_perf_tex_watch_seconds, s_perf_tex_watch_checksum_seconds);
+            s_perf_tex_watch_eligible = s_perf_tex_watch_armed = s_perf_tex_watch_published = 0;
+            s_perf_tex_watch_checks = s_perf_tex_watch_clean = s_perf_tex_watch_dirty = 0;
+            s_perf_tex_watch_agree = s_perf_tex_watch_raced = s_perf_tex_watch_bad = 0;
+            s_perf_tex_watch_seconds = s_perf_tex_watch_checksum_seconds = 0.0;
+        }
         fprintf(stderr, "[PERF-SAMPLERINDEX] %llu queries | %llu probes | %llu hits\n",
                 (unsigned long long)s_perf_sampler_index_queries,
                 (unsigned long long)s_perf_sampler_index_probes,
@@ -12445,6 +12553,7 @@ static rsx_backend s_d3d12_backend = {0};
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
+    memset(s_vp_tex_watch, 0, sizeof(s_vp_tex_watch));
     const char* raw_cache_slots = getenv("RSX_RAW_UPLOAD_CACHE_SLOTS");
     rsx_raw_upload_configure(&s_raw_upload_cache,
         raw_cache_slots && !strcmp(raw_cache_slots, "64") ? 64u :

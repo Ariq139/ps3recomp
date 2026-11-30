@@ -141,6 +141,31 @@ The two switches are independent and default off. Compare `PERF-SRV`,
 capacity. The larger table cache can retain up to 640 references during
 the descriptor prepass; these are released at the existing prepass reset.
 
+## Texture write-watch shadow measurement (not checksum skipping)
+
+Set `PS3RECOMP_VM_WRITE_WATCH=1`, `RSX_D3D12_TEX_WATCH_SHADOW=1`,
+`PERF=1` to measure a potential clean-epoch fast path for sparse-mode
+single-face textures from 4 KiB to 1 MiB. Only currently committed
+PAGE_READWRITE ranges are armed; existing read-only, executable, or guard
+ranges are skipped conservatively. The watch is armed before decode and
+published only if clean after the upload and checksum. Reuse still executes
+the original sparse checksum, and a clean claim is compared with the
+result; dirty, raced, or disagreeing stamps are discarded and never
+rearmed on a mere checksum hit. Exact-snapshot and bypass modes are
+unchanged. No fast reuse is enabled by this experiment.
+
+`PERF-TEXWATCH` reports eligible/armed/published uploads, clean/total
+checksum queries, dirty/raced/mismatch counts and aggregate probe/checksum
+time (probe excludes the final shadow recheck). The denominator includes
+untracked eligible checksum queries. A clean candidate must remain clean
+through its checksum before counting as agreement. For a useful experiment
+measure stable scenes and streaming/animated textures, watch fault/OS-write
+behavior, visual parity and native Windows integration. The existing
+write-watch page-protection machinery is itself opt-in and can interfere
+with unannounced OS writers; do not enable either switch by default. Use
+`PS3RECOMP_VM_WRITE_WATCH_STRICT=1` only for diagnostic runs (fatal on
+reported missed OS-write hooks).
+
 ## Opt-in SRV batch pinned-slot bitmap
 
 `RSX_D3D12_SRV_BATCH_PINSET=1` (with the SRV batch path enabled) uses a
