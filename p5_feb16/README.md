@@ -52,3 +52,17 @@ directory the guest filesystem should resolve against:
 
 Graphics come up on Direct3D 12 on Windows and Metal on macOS with no extra
 configuration; see [docs/BUILDING.md](../../docs/BUILDING.md#graphics-backends).
+
+### Job queue service capacity (XRD664)
+
+With `P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS=ON` (the existing default), this
+runner defaults to `SPURS_JQ_WORKERS=2` instead of the SDK's single worker.
+Explicit environment settings win: use `SPURS_JQ_WORKERS=1` to restore the
+serial async lane or `0` for synchronous compatibility. The retail P5 runner
+and standalone SDK are unchanged. A second worker can overlap independent
+jobs, including jobs in the same queue; barrier, exclusive-job and tag
+snapshot predicates are unchanged. The reported single-worker capture was
+nearly saturated during queue-0 target dispatch delays. Earlier two-worker
+audio observations motivate this limited experiment; there is no verified
+FPS improvement or title-wide concurrency proof. Compare representative
+scenes for correctness, audio holes and frame times before release.

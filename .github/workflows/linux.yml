@@ -702,6 +702,12 @@ jobs:
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread "tests/$test.c" -o "/tmp/$test"
             "/tmp/$test"
           done
+          for mode in 0 1; do
+            defs=()
+            if [ "$mode" = 1 ]; then defs=(-DPS3RECOMP_P5_HOST_OPTIMIZATION_DEFAULTS=1); fi
+            "$CC" -std=gnu17 -O2 -UNDEBUG -Wall -Wextra -Werror "${defs[@]}" tests/test_xrd664_jq_defaults.c -o /tmp/test_xrd664_jq_defaults
+            /tmp/test_xrd664_jq_defaults
+          done
           python3 tools/test_jq_trace_report.py
           python3 tools/test_sys_memory_container.py
           python3 tools/test_spu_interpreter_handoff.py
