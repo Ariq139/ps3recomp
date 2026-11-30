@@ -38,7 +38,7 @@ Both P5 runners default the following switches on (unless explicitly overridden)
 - `RSX_RAW_RESTART=1`: use GPU attribute fetch for eligible indexed restart draws. Snapshot raw indices, compare the marker before base-index wrapping, expand each segment separately, and keep the CPU path for unsupported layouts, insufficient capacity, and strip/fan draws with nonzero base or out-of-range indices (the legacy CPU strip/fan base-index behavior differs). `PERF-RAWFALLBACK` reports successful restart GPU draws and rejection reasons.
 - `RSX_RAW_COALESCE=1`: combine contiguous, triangle-aligned index ranges within one non-incrementing FIFO packet into one raw GPU-fetch draw (at most 12,288 elements). Only the D3D12 backend opts in; no cross-header/state merging, restart/conditional/ZPASS draws, incomplete predecessor, non-contiguous index mapping, known active color/depth feedback, enabled vertex textures, alternative renderer or draw-boundary diagnostics. If the raw plan fails, consume none of the candidate words and dispatch the original callbacks. `PERF-RAWCOALESCE` reports attempted groups, combined draws and avoided callbacks. Compare captures with the flag disabled before release.
 - `RSX_RAW_FREQUENCY_RANGE=1`: snapshot only the referenced modulo interval when vertex IDs do not cross a frequency wrap. Permit based-index triangle/quad lists with modulo frequency only when the divisor is a power of two dividing the 20-bit wrap and the base is a multiple of that divisor; modulo-one always selects zero. Other based-frequency combinations and legacy strip/fan differences retain their CPU fallback. Explicit 0 restores the previous range and eligibility rules.
-- `RSX_RAW_UPLOAD_ASSOC=1`: two-way raw packet cache with the original 16-entry budget. Probe the most recently used way first, retain exact plan, ID, index and guest-byte validation, and report second-way hits in `PERF-RAWREUSE`.
+- `RSX_RAW_UPLOAD_ASSOC=1`: two-way raw packet cache; the configured P5 budget is 64 entries. Probe the most recently used way first, retain exact plan, ID, index and guest-byte validation, and report second-way hits in `PERF-RAWREUSE`.
 - `RSX_RAW_SHARED_BOUNDS=1`: compute vertex ID bounds once for both native-indexed and expanded raw packet preparation. Do not populate or rebase dense IDs until the indexed plan fits. Both raw switches can be disabled individually to compare against the previous path.
 - `RSX_LD_PARALLEL_TEXTURE_HASH=1`, `RSX_LD_TEXTURE_LRU=1`: optional live-draw texture hash and eviction paths. These do not select the live-draw renderer.
 
@@ -46,7 +46,7 @@ Both P5 runners default the following switches on (unless explicitly overridden)
 
 These switches are enabled per the requested performance configuration, not a claim of measured gameplay improvement. Use `PERF=1` and compare identical warmed scenes with individual flags set to 0 (FIFO history set to 1); record `PERF-DRAW-STATE`, `PERF-SRV`, `PERF-GPUFETCH`, `PERF-GCM` and visual parity. The descriptor and PSO changes never skip a draw, barrier or feedback copy. Additional raw-fetch frequency/layout coverage and cross-stage shader-memory coherency require separate correctness validation. Compare restart-enabled and disabled gameplay captures before merging.
 
-## Additional opt-in surface lookup experiment
+## Additional P5 default-enabled scene-complexity paths
 
 Set `RSX_D3D12_SURFACE_MEMBERSHIP=1` to avoid repeated color/depth
 pool scans for ordinary textures. Build an exact resident-address set
@@ -56,8 +56,8 @@ selection, including layout-aware depth aliases. The snapshot is local to
 the prepass and is never reused across allocations or submissions. Overflow
 fails open. `PERF-SURFACE` reports negative scans avoided / eligible queries
 (color and depth separately); compare warmed scenes with the switch set to
-0 and 1. The switch defaults off until Windows integration and gameplay A/B
-measurements are available.
+0 and 1. P5 defaults to 1; other runners remain opt-in. Windows integration
+and gameplay A/B measurements are still required.
 
 Set `RSX_D3D12_TEXTURE_PICKER=1` (requires
 `RSX_D3D12_INDEX_CACHE=1`) to use the sorted resident index as the authority
@@ -69,7 +69,7 @@ disables this path until the next submission rebuilds the resident index.
 Exact snapshot and bypass modes retain the original full-scan miss
 selection. No checksum, upload, retirement or texture identity is skipped.
 `PERF-TEXPICKER` reports full miss scans avoided, heap builds, and index
-rebuilds. Defaults off; compare 0/1 in a warmed texture-heavy scene.
+rebuilds. P5 defaults to 1; compare 0/1 in a warmed texture-heavy scene.
 
 Set `RSX_D3D12_SAMPLER_TABLE_INDEX=1` to index the existing per-submission
 sampler descriptor tables with a 256-bucket open-addressed index. Descriptor
@@ -77,12 +77,12 @@ bytes and the full hash still determine identity; slot ordering, the 128
 table limit, shader-visible heap capacity, and the existing last-key
 fast paths are unchanged. The index resets alongside the table count and
 falls back to the original scan if disabled or inconsistent.
-`PERF-SAMPLERINDEX` counts indexed lookups, probes and hits. Defaults off
-pending D3D12 builds and warmed-scene A/B measurements.
+`PERF-SAMPLERINDEX` counts indexed lookups, probes and hits. P5 defaults to 1;
+D3D12 builds and warmed-scene A/B measurements remain pending.
 
 Set `RSX_RAW_UPLOAD_CACHE_SLOTS=32` or `64` to test larger raw packet
-working sets in D3D12. Unset, 16 and invalid values retain the 16-slot
-mapping. Both direct and associative modes support these sizes; exact
+working sets in D3D12. Both P5 runners default to 64. Explicit 16, invalid
+values, and unset outside the P5 defaults retain the original 16-slot mapping. Both direct and associative modes support these sizes; exact
 packet/guest-byte comparisons, submission resets and immutable published
 upload offsets remain unchanged. Allocated CPU snapshots are bounded by
 8/16/32 MiB respectively (lazy allocation, 512 KiB per slot; excluding
@@ -100,8 +100,14 @@ ordering, and the dirty slot interval. The existing scalar path handles
 unsupported or wrapping ranges, and runs when TCONST_DBG or SEQ_DBG
 diagnostics are present; RSX_TRACE and the original LOAD handler remain
 unchanged. No changes to optional live-draw/draw-engine dispatch or
-non-incrementing packets. Defaults off; compare `PERF-GCM` walker time and
+non-incrementing packets. P5 defaults to 1; compare `PERF-GCM` walker time and
 gameplay parity with the flag off/on.
+
+All five settings above are applied by the shared P5 startup default list
+when `P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS` is enabled. Explicit overrides
+win; use 0 for each Boolean switch and 16 for the original raw-cache size.
+Other title and standalone SDK defaults are unchanged. The 64-entry choice
+is a requested performance configuration, not a measured optimal size.
 
 ## SPU registry cache
 

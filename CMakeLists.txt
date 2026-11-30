@@ -530,6 +530,10 @@ if(PS3RECOMP_BUILD_TESTS)
     target_compile_definitions(test_p5_host_optimization_defaults PRIVATE
         PS3RECOMP_P5_HOST_OPTIMIZATION_DEFAULTS=1)
     add_test(NAME p5_host_optimization_defaults COMMAND test_p5_host_optimization_defaults)
+    add_executable(test_p5_host_optimization_defaults_disabled
+        tests/test_p5_host_optimization_defaults.cpp)
+    add_test(NAME p5_host_optimization_defaults_disabled
+        COMMAND test_p5_host_optimization_defaults_disabled)
     foreach(_victim_mode IN ITEMS 0 1)
         add_executable(test_spu_lookup_victim_cache_${_victim_mode}
             runtime/spu/tests/test_spu_lookup_victim_cache.c)
