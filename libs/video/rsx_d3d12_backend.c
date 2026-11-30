@@ -832,7 +832,16 @@ static rsx_raw_upload_cache s_raw_upload_cache;
 static u32 s_perf_raw_reused, s_perf_raw_indexed;
 static u32* s_raw_vertex_ids;
 static u32 s_raw_vertex_id_capacity;
-static u32 s_perf_raw_draws;
+static u32* s_raw_restart_indices;
+static u32 s_raw_restart_capacity;
+static u32 s_perf_raw_draws, s_perf_raw_restart_draws;
+enum {
+    RAW_REJECT_DISABLED, RAW_REJECT_STATE, RAW_REJECT_RESTART,
+    RAW_REJECT_SHADER, RAW_REJECT_CAPACITY, RAW_REJECT_SMALL,
+    RAW_REJECT_FREQUENCY, RAW_REJECT_MERGE, RAW_REJECT_ALLOC,
+    RAW_REJECT_PLAN, RAW_REJECT_COUNT
+};
+static u32 s_perf_raw_reject[RAW_REJECT_COUNT];
 static u64 s_perf_raw_bytes, s_perf_raw_saved;
 static u32    s_perf_vtx_pool_calls = 0, s_perf_vtx_expanded_draws = 0;
 static u64    s_perf_texbytes = 0;
@@ -9518,6 +9527,15 @@ static void render_frame(void)
                 (unsigned long long)s_perf_raw_saved);
         fprintf(stderr, "[PERF-RAWREUSE] %u reused packets | %u indexed draws\n",
                 s_perf_raw_reused, s_perf_raw_indexed);
+        fprintf(stderr, "[PERF-RAWFALLBACK] restart GPU %u | disabled %u state %u restart %u shader %u capacity %u small %u frequency %u merge %u alloc %u plan %u\n",
+                s_perf_raw_restart_draws,
+                s_perf_raw_reject[RAW_REJECT_DISABLED], s_perf_raw_reject[RAW_REJECT_STATE],
+                s_perf_raw_reject[RAW_REJECT_RESTART], s_perf_raw_reject[RAW_REJECT_SHADER],
+                s_perf_raw_reject[RAW_REJECT_CAPACITY], s_perf_raw_reject[RAW_REJECT_SMALL],
+                s_perf_raw_reject[RAW_REJECT_FREQUENCY], s_perf_raw_reject[RAW_REJECT_MERGE],
+                s_perf_raw_reject[RAW_REJECT_ALLOC], s_perf_raw_reject[RAW_REJECT_PLAN]);
+        memset(s_perf_raw_reject, 0, sizeof(s_perf_raw_reject));
+        s_perf_raw_restart_draws = 0;
         s_perf_raw_reused = s_perf_raw_indexed = 0;
         s_perf_raw_draws = 0; s_perf_raw_bytes = s_perf_raw_saved = 0;
         s_perf_vtx_pool_calls = s_perf_vtx_expanded_draws = 0;
@@ -11102,41 +11120,116 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     }
     *raw_bytes = 0;
     *index_offset = 0;
-    const u32 output_count = rsx_raw_vertex_count(primitive, count);
-    if (!enabled || !state || !vm_base || !output_count ||
-        state->restart_index_enable ||
-        !state->shader_program || !state->vertex_attribs[0].enabled ||
+    if (!enabled) { ++s_perf_raw_reject[RAW_REJECT_DISABLED]; return 0; }
+    if (!state || !vm_base) { ++s_perf_raw_reject[RAW_REJECT_STATE]; return 0; }
+    if (!state->shader_program || !state->vertex_attribs[0].enabled ||
         vs_idx < 0 || vs_idx >= s_d3d.vp_vs_n ||
-        !s_d3d.vp_vs[vs_idx].raw_vs || s_d3d.vp_upload_stride == VP_VERT_STRIDE ||
-        output_count > MAX_VERTICES - s_d3d.vp_vb_vertex_count) return 0;
-    if ((u64)output_count * s_d3d.vp_upload_stride <=
-        RSX_RAW_VERTEX_HEADER_BYTES + (u64)output_count * 4 + 16) return 0;
+        !s_d3d.vp_vs[vs_idx].raw_vs || s_d3d.vp_upload_stride == VP_VERT_STRIDE) {
+        ++s_perf_raw_reject[RAW_REJECT_SHADER]; return 0;
+    }
     if (indexed && state->vertex_data_base_index) {
         for (u32 a = 0; a < 16; ++a) {
             const rsx_vertex_attrib* attr = &state->vertex_attribs[a];
             if ((s_d3d.vp_upload_mask & (1u << a)) && attr->enabled &&
                 (attr->frequency > 1 ||
-                 (attr->frequency == 1 && (state->frequency_divider_op & (1u << a)))))
-                return 0;
+                 (attr->frequency == 1 && (state->frequency_divider_op & (1u << a))))) {
+                ++s_perf_raw_reject[RAW_REJECT_FREQUENCY]; return 0;
+            }
         }
     }
     if (primitive == RSX_PRIMITIVE_TRIANGLES && s_d3d.merge_prev_draw && s_d3d.draw_count && s_d3d.merge_first_end == first) {
         const D3D12DrawRecord* previous = &s_d3d.draws[s_d3d.draw_count - 1];
-        if (previous->begin_epoch == state->begin_epoch && previous->vertex_count % 3)
-            return 0;
+        if (previous->begin_epoch == state->begin_epoch && previous->vertex_count % 3) {
+            ++s_perf_raw_reject[RAW_REJECT_MERGE]; return 0;
+        }
+    }
+    const double start = perf_on() ? perf_now() : 0.0;
+    u32 output_count = rsx_raw_vertex_count(primitive, count);
+    const int restart = state->restart_index_enable;
+    u32 marker = state->restart_index;
+    const u32 index_size = ((state->index_array_dma >> 4) & 0xFu) == 1 ? 2u : 4u;
+    if (restart) {
+        static int restart_enabled = -1;
+        if (restart_enabled < 0) {
+            const char* e = getenv("RSX_RAW_RESTART");
+            restart_enabled = e && !strcmp(e, "1");
+        }
+        if (!restart_enabled || !indexed || !count ||
+            (u64)first + count > 0x100000000ull) {
+            ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+        }
+        /* The legacy CPU strip/fan expansion reads unbased indices directly.
+         * Preserve that behavior rather than silently changing these draws
+         * while the separate CPU/GPU base-index discrepancy is unresolved. */
+        const int legacy_strip = primitive == RSX_PRIMITIVE_TRIANGLE_STRIP ||
+                                 primitive == RSX_PRIMITIVE_TRIANGLE_FAN;
+        if ((legacy_strip && state->vertex_data_base_index) ||
+            (!legacy_strip && primitive != RSX_PRIMITIVE_TRIANGLES &&
+             primitive != RSX_PRIMITIVE_QUADS)) {
+            ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+        }
+        const u32 upper_count = primitive == RSX_PRIMITIVE_TRIANGLES ? count / 3u * 3u
+            : primitive == RSX_PRIMITIVE_QUADS ? count / 4u * 6u
+            : count >= 3u ? (count - 2u) * 3u : 0u;
+        if ((u64)upper_count * s_d3d.vp_upload_stride <=
+            RSX_RAW_VERTEX_HEADER_BYTES + (u64)upper_count * 4u + 16u) {
+            ++s_perf_raw_reject[RAW_REJECT_SMALL]; return 0;
+        }
+        const u8* source = NULL;
+        if (!immediate) {
+            const u32 ea = cellGcmResolveLocated(
+                (state->index_array_dma & 0xFu) == 0, state->index_array_offset);
+            if (ea == 0xFFFFFFFFu ||
+                (u64)ea + ((u64)first + count) * index_size > 0x100000000ull) {
+                ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+            }
+            source = vm_base + ea + (u64)first * index_size;
+            if (index_size == 2) marker &= 0xFFFFu;
+        }
+        if (count > s_raw_restart_capacity) {
+            u32 capacity = s_raw_restart_capacity ? s_raw_restart_capacity : 256u;
+            while (capacity < count) capacity *= 2u;
+            u32* grown = (u32*)realloc(s_raw_restart_indices, (size_t)capacity * sizeof(u32));
+            if (!grown) { ++s_perf_raw_reject[RAW_REJECT_ALLOC]; return 0; }
+            s_raw_restart_indices = grown;
+            s_raw_restart_capacity = capacity;
+        }
+        if (immediate)
+            memcpy(s_raw_restart_indices, immediate + first, (size_t)count * sizeof(u32));
+        else
+            for (u32 i = 0; i < count; ++i)
+                s_raw_restart_indices[i] = rsx_raw_restart_index_be(
+                    source + (u64)i * index_size, index_size);
+        if (legacy_strip) {
+            for (u32 i = 0; i < count; ++i)
+                if (s_raw_restart_indices[i] != marker &&
+                    s_raw_restart_indices[i] > 0x000FFFFFu) {
+                    ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+                }
+        }
+        if (!rsx_raw_restart_expand(s_raw_restart_indices, count, marker, primitive,
+                state->vertex_data_base_index, state->shade_mode == CELL_GCM_FLAT,
+                NULL, MAX_VERTICES - s_d3d.vp_vb_vertex_count, &output_count)) {
+            ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+        }
+    }
+    if (!output_count || output_count > MAX_VERTICES - s_d3d.vp_vb_vertex_count) {
+        ++s_perf_raw_reject[RAW_REJECT_CAPACITY]; return 0;
+    }
+    if ((u64)output_count * s_d3d.vp_upload_stride <=
+        RSX_RAW_VERTEX_HEADER_BYTES + (u64)output_count * 4 + 16) {
+        ++s_perf_raw_reject[RAW_REJECT_SMALL]; return 0;
     }
     if (output_count * 2u > s_raw_vertex_id_capacity) {
         u32 capacity = s_raw_vertex_id_capacity ? s_raw_vertex_id_capacity : 256;
         while (capacity < output_count * 2u) capacity *= 2;
         u32* ids = (u32*)realloc(s_raw_vertex_ids, (size_t)capacity * sizeof(u32));
-        if (!ids) return 0;
+        if (!ids) { ++s_perf_raw_reject[RAW_REJECT_ALLOC]; return 0; }
         s_raw_vertex_ids = ids;
         s_raw_vertex_id_capacity = capacity;
     }
-    const double start = perf_on() ? perf_now() : 0.0;
     const u8* index_data = NULL;
-    const u32 index_size = ((state->index_array_dma >> 4) & 0xFu) == 1 ? 2u : 4u;
-    if (indexed && !immediate)
+    if (!restart && indexed && !immediate)
         index_data = vm_base + cellGcmResolveLocated(
             (state->index_array_dma & 0xFu) == 0, state->index_array_offset);
     static int index_simd = -1;
@@ -11149,7 +11242,14 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         const char* e = getenv("RSX_RAW_PRIMITIVE_SIMD");
         primitive_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
     }
-    if (primitive_simd && output_count >= 24 && !indexed) {
+    if (restart) {
+        u32 emitted;
+        if (!rsx_raw_restart_expand(s_raw_restart_indices, count, marker, primitive,
+                state->vertex_data_base_index, state->shade_mode == CELL_GCM_FLAT,
+                s_raw_vertex_ids, output_count, &emitted) || emitted != output_count) {
+            ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+        }
+    } else if (primitive_simd && output_count >= 24 && !indexed) {
         rsx_expand_sources(s_raw_vertex_ids, output_count, first, primitive,
             state->shade_mode == CELL_GCM_FLAT, 1);
     } else if (primitive_simd && output_count >= 24 && indexed && !immediate &&
@@ -11208,7 +11308,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     } else if (!rsx_raw_vertex_prepare(state, s_d3d.vp_upload_mask, s_raw_vertex_ids,
             output_count, capacity, cellGcmResolveLocated, &plan)) {
         if (perf_on()) s_perf_vtx += perf_now() - start;
-        return 0;
+        ++s_perf_raw_reject[RAW_REJECT_PLAN]; return 0;
     }
     const u32 packet_bytes = plan.bytes + (native_indexed ? ((output_count * 4u + 15u) & ~15u) : 0u);
     u8* destination = (u8*)s_d3d.vp_vb_mapped +
@@ -11231,6 +11331,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     s_d3d.vp_vb_vertex_count += output_count;
     *raw_bytes = packet_bytes;
     ++s_perf_raw_draws;
+    if (restart) ++s_perf_raw_restart_draws;
     s_perf_raw_bytes += reused ? 0 : packet_bytes;
     s_perf_raw_saved += converted_bytes - (reused ? 0 : packet_bytes);
     if (perf_on()) { s_perf_vtx += perf_now() - start; s_perf_nverts += output_count; }
@@ -12033,6 +12134,8 @@ void rsx_d3d12_backend_shutdown(void)
     rsx_raw_upload_destroy(&s_raw_upload_cache);
     free(s_raw_vertex_ids);
     s_raw_vertex_ids = NULL; s_raw_vertex_id_capacity = 0;
+    free(s_raw_restart_indices);
+    s_raw_restart_indices = NULL; s_raw_restart_capacity = 0;
     for (int i = 0; i < s_d3d.vp_vs_n; ++i) {
         if (s_d3d.vp_vs[i].vs) s_d3d.vp_vs[i].vs->lpVtbl->Release(s_d3d.vp_vs[i].vs);
         if (s_d3d.vp_vs[i].raw_vs) s_d3d.vp_vs[i].raw_vs->lpVtbl->Release(s_d3d.vp_vs[i].raw_vs);

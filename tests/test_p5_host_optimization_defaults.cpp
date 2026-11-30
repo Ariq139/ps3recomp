@@ -24,6 +24,7 @@ int main()
         {"RSX_FP_METADATA_ASSOC", "1"},
         {"RSX_RAW_INDEX_SIMD", "1"},
         {"RSX_RAW_PRIMITIVE_SIMD", "1"},
+        {"RSX_RAW_RESTART", "1"},
         {"GCM_FIFO_HISTORY", "0"},
         {"RSX_LIVE_INDEX_CACHE", "1"},
         {"RSX_LIVE_FP_CONSTANT_REUSE", "1"},

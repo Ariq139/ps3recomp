@@ -32,11 +32,12 @@ Both P5 runners default the following switches on (unless explicitly overridden)
 - `RSX_D3D12_SRV_BATCH=1`: batched SRV copies and exact reuse of four recently materialized descriptor tables within the same submission. Resource references are retained while indexed; every slot and descriptor is compared. Transitions and feedback copies are unchanged.
 - `RSX_D3D12_LAST_PSO=1`, `RSX_FP_METADATA_ASSOC=1`: last PSO lookup and two-way shader metadata cache.
 - `RSX_RAW_INDEX_SIMD=1`, `RSX_RAW_PRIMITIVE_SIMD=1`: SSE2 index decoding and primitive expansion on supported inputs.
+- `RSX_RAW_RESTART=1`: use GPU attribute fetch for eligible indexed restart draws. Snapshot raw indices, compare the marker before base-index wrapping, expand each segment separately, and keep the CPU path for unsupported layouts, insufficient capacity, and strip/fan draws with nonzero base or out-of-range indices (the legacy CPU strip/fan base-index behavior differs). `PERF-RAWFALLBACK` reports successful restart GPU draws and rejection reasons.
 - `RSX_LD_PARALLEL_TEXTURE_HASH=1`, `RSX_LD_TEXTURE_LRU=1`: optional live-draw texture hash and eviction paths. These do not select the live-draw renderer.
 
 `GCM_FIFO_HISTORY=0` disables the default per-word diagnostic history ring for the P5 runners; set it to 1 for fault investigations. Other explicit environment settings still win. Standalone SDK and other title runners retain their previous defaults. `P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS=OFF` suppresses the P5 environment defaults.
 
-These switches are enabled per the requested performance configuration, not a claim of measured gameplay improvement. Use `PERF=1` and compare identical warmed scenes with individual flags set to 0 (FIFO history set to 1); record `PERF-DRAW-STATE`, `PERF-SRV`, `PERF-GPUFETCH`, `PERF-GCM` and visual parity. The descriptor and PSO changes never skip a draw, barrier or feedback copy. Raw-fetch fallback coverage and cross-stage shader-memory coherency require separate correctness validation.
+These switches are enabled per the requested performance configuration, not a claim of measured gameplay improvement. Use `PERF=1` and compare identical warmed scenes with individual flags set to 0 (FIFO history set to 1); record `PERF-DRAW-STATE`, `PERF-SRV`, `PERF-GPUFETCH`, `PERF-GCM` and visual parity. The descriptor and PSO changes never skip a draw, barrier or feedback copy. Additional raw-fetch frequency/layout coverage and cross-stage shader-memory coherency require separate correctness validation. Compare restart-enabled and disabled gameplay captures before merging.
 
 ## SPU registry cache
 

@@ -36,6 +36,7 @@ static const struct {
     {"RSX_FP_METADATA_ASSOC", "1"},
     {"RSX_RAW_INDEX_SIMD", "1"},
     {"RSX_RAW_PRIMITIVE_SIMD", "1"},
+    {"RSX_RAW_RESTART", "1"},
     {"GCM_FIFO_HISTORY", "0"},
     /* Optional live-draw renderer only; never selects the renderer. */
     {"RSX_LIVE_INDEX_CACHE", "1"},

@@ -36,6 +36,48 @@ static u32 rsx_raw_vertex_source(u32 primitive, u32 output, int flat)
 
 #include "rsx_primitive_expand.h"
 
+/* The restart marker is compared against the original index, BEFORE the
+ * 20-bit base-index wrap. Snapshot the unbased values once, then count and
+ * expand each independent segment using the existing raw primitive ordering.
+ * Count-only and emission passes must see the same immutable source. */
+static inline u32 rsx_raw_restart_index_be(const u8* p, unsigned width)
+{
+    return width == 2 ? ((u32)p[0] << 8) | p[1]
+        : ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+
+static inline int rsx_raw_restart_expand(const u32* raw, u32 count,
+    u32 marker, u32 primitive, u32 base, int flat, u32* out, u32 capacity,
+    u32* output_count)
+{
+    if (primitive != RSX_PRIMITIVE_TRIANGLES && primitive != RSX_PRIMITIVE_QUADS &&
+        primitive != RSX_PRIMITIVE_TRIANGLE_STRIP &&
+        primitive != RSX_PRIMITIVE_TRIANGLE_FAN) return 0;
+    u32 total = 0, first = 0;
+    for (u32 i = 0;; ++i) {
+        if (i != count && raw[i] != marker) continue;
+        const u32 length = i - first;
+        /* Match the CPU fallback: drop incomplete lists and restart strip
+         * winding / fan anchor at every marker, including consecutive cuts. */
+        const u64 expanded = primitive == RSX_PRIMITIVE_TRIANGLES
+            ? length / 3u * 3u : primitive == RSX_PRIMITIVE_QUADS
+            ? (u64)(length / 4u) * 6u : length >= 3u
+            ? (u64)(length - 2u) * 3u : 0u;
+        if (expanded > capacity - total) return 0;
+        if (out) {
+            for (u32 j = 0; j < (u32)expanded; ++j) {
+                const u32 source = first + rsx_raw_vertex_source(primitive, j, flat);
+                out[total + j] = (raw[source] + base) & 0x000FFFFFu;
+            }
+        }
+        total += (u32)expanded;
+        if (i == count) break;
+        first = i + 1u;
+    }
+    *output_count = total;
+    return 1;
+}
+
 typedef struct {
     u32 source, size, destination;
 } rsx_raw_vertex_range;
