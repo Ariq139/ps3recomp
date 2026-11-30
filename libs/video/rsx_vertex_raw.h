@@ -4,6 +4,8 @@
 #include "rsx_commands.h"
 #include "rsx_primitives.h"
 #include "rsx_index_prepare.h"
+#include "rsx_raw_frequency.h"
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -89,6 +91,16 @@ typedef struct {
     u32 range_count, bytes;
 } rsx_raw_vertex_plan;
 
+static inline int rsx_raw_frequency_range_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_RAW_FREQUENCY_RANGE");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled;
+}
+
 /* Snapshot the union of referenced guest ranges. Interleaved attributes share
  * one copy; descriptors retain their own stride, frequency and byte offset. */
 static int rsx_raw_vertex_prepare_range(const rsx_state* state, u32 mask,
@@ -97,6 +109,7 @@ static int rsx_raw_vertex_prepare_range(const rsx_state* state, u32 mask,
 {
     if (!state || !count || !resolve || !plan) return 0;
     u32 sources[16] = {0};
+    const int tight_frequency = rsx_raw_frequency_range_enabled();
     memset(plan, 0, sizeof(*plan));
     plan->header[0] = RSX_RAW_VERTEX_HEADER_BYTES;
     plan->header[1] = count;
@@ -112,16 +125,9 @@ static int rsx_raw_vertex_prepare_range(const rsx_state* state, u32 mask,
             : (a->type == 4 || a->type == 7) ? 1 : 2;
         const u32 element_bytes = a->type == 6 ? 4 : component * n;
         const u32 modulo = (state->frequency_divider_op >> i) & 1u;
-        u32 first = lo, last = hi;
-        if (a->frequency && (a->frequency != 1 || modulo)) {
-            if (modulo) {
-                first = 0;
-                last = hi < a->frequency ? hi : a->frequency - 1;
-            } else {
-                first /= a->frequency;
-                last /= a->frequency;
-            }
-        }
+        u32 first, last;
+        rsx_raw_frequency_range(lo, hi, a->frequency, modulo,
+            tight_frequency, &first, &last);
         const u32 base = (state->vertex_data_base_offset +
             (a->offset & 0x7FFFFFFFu)) & 0x0FFFFFFFu;
         const u64 begin = (u64)base + (u64)first * a->stride;

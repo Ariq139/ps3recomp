@@ -29,6 +29,7 @@ int main()
         {"RSX_RAW_PRIMITIVE_SIMD", "1"},
         {"RSX_RAW_RESTART", "1"},
         {"RSX_RAW_COALESCE", "1"},
+        {"RSX_RAW_FREQUENCY_RANGE", "1"},
         {"RSX_RAW_UPLOAD_ASSOC", "1"},
         {"RSX_RAW_SHARED_BOUNDS", "1"},
         {"GCM_FIFO_HISTORY", "0"},

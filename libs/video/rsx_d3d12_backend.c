@@ -840,7 +840,7 @@ static u32 s_raw_vertex_id_capacity;
 static u32* s_raw_restart_indices;
 static u32 s_raw_restart_capacity;
 static u32 s_perf_raw_draws, s_perf_raw_restart_draws;
-static u64 s_perf_raw_run_draws, s_perf_raw_run_saved;
+static u64 s_perf_raw_run_attempts, s_perf_raw_run_draws, s_perf_raw_run_saved;
 enum {
     RAW_REJECT_DISABLED, RAW_REJECT_STATE, RAW_REJECT_RESTART,
     RAW_REJECT_SHADER, RAW_REJECT_CAPACITY, RAW_REJECT_SMALL,
@@ -9568,10 +9568,11 @@ static void render_frame(void)
                 s_perf_raw_reject[RAW_REJECT_ALLOC], s_perf_raw_reject[RAW_REJECT_PLAN]);
         memset(s_perf_raw_reject, 0, sizeof(s_perf_raw_reject));
         s_perf_raw_restart_draws = 0;
-        fprintf(stderr, "[PERF-RAWCOALESCE] %llu combined draws | %llu FIFO draw callbacks avoided\n",
+        fprintf(stderr, "[PERF-RAWCOALESCE] %llu attempts | %llu combined draws | %llu FIFO draw callbacks avoided\n",
+                (unsigned long long)s_perf_raw_run_attempts,
                 (unsigned long long)s_perf_raw_run_draws,
                 (unsigned long long)s_perf_raw_run_saved);
-        s_perf_raw_run_draws = s_perf_raw_run_saved = 0;
+        s_perf_raw_run_attempts = s_perf_raw_run_draws = s_perf_raw_run_saved = 0;
         s_perf_raw_reused = s_perf_raw_indexed = 0;
         s_perf_raw_draws = 0; s_perf_raw_bytes = s_perf_raw_saved = 0;
         s_perf_vtx_pool_calls = s_perf_vtx_expanded_draws = 0;
@@ -11177,7 +11178,15 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
             if ((s_d3d.vp_upload_mask & (1u << a)) && attr->enabled &&
                 (attr->frequency > 1 ||
                  (attr->frequency == 1 && (state->frequency_divider_op & (1u << a))))) {
-                ++s_perf_raw_reject[RAW_REJECT_FREQUENCY]; return 0;
+                /* The legacy strip/fan path has different base-index
+                 * behavior. Do not extend it here. For triangle/quad
+                 * lists permit only mathematically invariant modulo. */
+                if (!rsx_raw_frequency_range_enabled() ||
+                    (primitive != RSX_PRIMITIVE_TRIANGLES && primitive != RSX_PRIMITIVE_QUADS) ||
+                    !rsx_raw_based_modulo_compatible(state->vertex_data_base_index,
+                        attr->frequency, (state->frequency_divider_op >> a) & 1u)) {
+                    ++s_perf_raw_reject[RAW_REJECT_FREQUENCY]; return 0;
+                }
             }
         }
     }
@@ -11880,15 +11889,44 @@ static void d3d12_draw_indexed_immediate(void* ud, u32 primitive,
     d3d12_draw_indexed_source(ud, primitive, 0, count, indices, NULL);
 }
 
+/* Preserve draw boundaries for feedback. Use the same canonical color
+ * keys and resolved depth identity as the descriptor prepass. Reject
+ * enabled vertex textures conservatively (their alias rules differ).
+ * Render-target feedback resources are not allocated until prepass. */
+static int d3d12_raw_run_has_feedback(const rsx_state* state)
+{
+    u32 targets[4] = {0};
+    targets[0] = current_rt_off(NULL, NULL, targets + 1);
+    for (unsigned t = 0; t < 4; ++t)
+        if (targets[t]) targets[t] = canonical_rt_key(targets[t]);
+    extern u32 cellGcmResolveLocated(int, u32);
+    u32 zeta = 0xFFFFFFFFu;
+    if (state->surface_zeta_pitch && rsx_zeta_format_supported((state->surface_format >> 5) & 7u))
+        zeta = cellGcmResolveLocated(state->dma_context[6] != 0xFEED0001u,
+                                     state->surface_zeta_offset);
+    for (unsigned u = 0; u < RSX_MAX_VERTEX_TEXTURES; ++u)
+        if (state->vertex_textures[u].control0 >> 31) return 1;
+    for (unsigned u = 0; u < RSX_TEXTURE_UNITS; ++u) {
+        if (!s_d3d.cur_texs[u].set) continue;
+        const u32 key = canonical_rt_key(s_d3d.cur_texs[u].raw);
+        for (unsigned t = 0; t < 4; ++t)
+            if (targets[t] && key == targets[t]) return 1;
+        if (zeta != 0xFFFFFFFFu && s_d3d.cur_texs[u].off == zeta) return 1;
+    }
+    return 0;
+}
+
 /* The raw path snapshots the combined range before publishing one immutable
  * packet. Do not coalesce across an unfinished CPU primitive, or if the
  * original index addressing cannot be proved contiguous. */
 static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
                                       u32 first, u32 count, u32 words)
 {
+    ++s_perf_raw_run_attempts;
     if (!state || s_d3d.current_rsx_state != state || words < 2 ||
-        state->primitive_type != RSX_PRIMITIVE_TRIANGLES ||
-        state->restart_index_enable || count % 3u) return 0;
+        !count || state->primitive_type != RSX_PRIMITIVE_TRIANGLES ||
+        state->restart_index_enable || state->zpass_pixel_count_enable ||
+        count % 3u || d3d12_raw_run_has_feedback(state)) return 0;
     if (s_d3d.merge_prev_draw && s_d3d.draw_count) {
         const D3D12DrawRecord* previous = &s_d3d.draws[s_d3d.draw_count - 1];
         if (previous->begin_epoch == state->begin_epoch && previous->vertex_count % 3u)
@@ -11933,7 +11971,9 @@ static int d3d12_raw_coalesce_enabled(void)
         "DRAW_SKIP_TEX", "DRAW_KEEP_TEX", "DRAW_KEEP_NOCLEAR",
         "DRAW_KEEP_BLEND", "DRAW_LAST_TEX", "VP_SUBMIT", "RTT_DUMP",
         "VTX_POS", "IDXDBG", "RSX_DBG_CB", "FP_OFF", "VP_BYPASS",
-        "RSX_DBG_VTX", "RSX_DBG_TRACK", "RSX_DBG_PICK", "RSX_DBG_SCALE"
+        "RSX_DBG_VTX", "RSX_DBG_TRACK", "RSX_DBG_PICK", "RSX_DBG_SCALE",
+        "RTT_VIEWRT", "SCREEN_AS_TEX", "RT_DISPLAY_BY_SIZE", "TEX_PROBE",
+        "RT_SEQDBG", "RT_OFFDBG", "SEQ_DBG"
     };
     for (unsigned i = 0; i < sizeof(diagnostics)/sizeof(diagnostics[0]); ++i)
         if (getenv(diagnostics[i])) return 0;
