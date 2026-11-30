@@ -9554,8 +9554,10 @@ static void render_frame(void)
         fprintf(stderr, "[PERF-GPUFETCH] %u draws | %llu raw bytes | %llu upload bytes saved\n",
                 s_perf_raw_draws, (unsigned long long)s_perf_raw_bytes,
                 (unsigned long long)s_perf_raw_saved);
-        fprintf(stderr, "[PERF-RAWREUSE] %u reused packets | %u indexed draws\n",
-                s_perf_raw_reused, s_perf_raw_indexed);
+        fprintf(stderr, "[PERF-RAWREUSE] %u reused packets | %u indexed draws | %llu second-way hits\n",
+                s_perf_raw_reused, s_perf_raw_indexed,
+                (unsigned long long)s_raw_upload_cache.secondary_hits);
+        s_raw_upload_cache.secondary_hits = 0;
         fprintf(stderr, "[PERF-RAWFALLBACK] restart GPU %u | disabled %u state %u restart %u shader %u capacity %u small %u frequency %u merge %u alloc %u plan %u\n",
                 s_perf_raw_restart_draws,
                 s_perf_raw_reject[RAW_REJECT_DISABLED], s_perf_raw_reject[RAW_REJECT_STATE],
@@ -11326,20 +11328,34 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     if (capacity > converted_bytes) capacity = converted_bytes;
     rsx_raw_vertex_plan plan;
     static int indexed_enabled = -1, reuse_enabled = -1;
+    static int shared_bounds = -1, associative_upload = -1;
     if (indexed_enabled < 0) {
         const char* setting = getenv("RSX_RAW_INDEXED");
         indexed_enabled = !setting || setting[0] != '0';
         setting = getenv("RSX_RAW_UPLOAD_REUSE");
         reuse_enabled = !setting || setting[0] != '0';
+        setting = getenv("RSX_RAW_SHARED_BOUNDS");
+        shared_bounds = setting && !strcmp(setting, "1");
+        setting = getenv("RSX_RAW_UPLOAD_ASSOC");
+        associative_upload = setting && !strcmp(setting, "1");
     }
     u32* dense = s_raw_vertex_ids + output_count;
-    const int native_indexed = indexed_enabled && rsx_raw_vertex_indexed_prepare_simd(state,
-        s_d3d.vp_upload_mask, s_raw_vertex_ids, output_count, dense,
-        capacity, cellGcmResolveLocated, &plan, index_simd);
-    if (native_indexed) {
-        *index_offset = plan.bytes;
-    } else if (!rsx_raw_vertex_prepare(state, s_d3d.vp_upload_mask, s_raw_vertex_ids,
-            output_count, capacity, cellGcmResolveLocated, &plan)) {
+    int prepared;
+    if (shared_bounds) {
+        prepared = rsx_raw_vertex_prepare_best(state, s_d3d.vp_upload_mask,
+            s_raw_vertex_ids, output_count, dense, capacity, cellGcmResolveLocated,
+            &plan, indexed_enabled, index_simd);
+    } else if (indexed_enabled && rsx_raw_vertex_indexed_prepare_simd(state,
+            s_d3d.vp_upload_mask, s_raw_vertex_ids, output_count, dense,
+            capacity, cellGcmResolveLocated, &plan, index_simd)) {
+        prepared = 2;
+    } else {
+        prepared = rsx_raw_vertex_prepare(state, s_d3d.vp_upload_mask, s_raw_vertex_ids,
+            output_count, capacity, cellGcmResolveLocated, &plan);
+    }
+    const int native_indexed = prepared == 2;
+    if (native_indexed) *index_offset = plan.bytes;
+    if (!prepared) {
         if (perf_on()) s_perf_vtx += perf_now() - start;
         ++s_perf_raw_reject[RAW_REJECT_PLAN]; return 0;
     }
@@ -11347,10 +11363,10 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     u8* destination = (u8*)s_d3d.vp_vb_mapped +
         (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset;
     int reused = 0;
-    if (reuse_enabled) reused = rsx_raw_upload_reuse(&s_raw_upload_cache, &plan,
+    if (reuse_enabled) reused = rsx_raw_upload_reuse_mode(&s_raw_upload_cache, &plan,
         native_indexed ? dense : s_raw_vertex_ids, s_raw_vertex_ids,
         native_indexed ? output_count : 0, vm_base, s_d3d.vp_vb_offset,
-        destination, packet_offset);
+        destination, packet_offset, associative_upload);
     else {
         rsx_raw_vertex_write(&plan, native_indexed ? dense : s_raw_vertex_ids, vm_base, destination);
         if (native_indexed) memcpy(destination + plan.bytes, s_raw_vertex_ids, output_count * 4u);

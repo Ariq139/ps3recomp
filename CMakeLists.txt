@@ -769,6 +769,20 @@ if(PS3RECOMP_BUILD_TESTS)
     endif()
     add_test(NAME rsx_raw_restart COMMAND test_rsx_raw_restart)
 
+    add_executable(test_rsx_raw_upload_assoc libs/video/tests/test_rsx_raw_upload_assoc.c)
+    target_include_directories(test_rsx_raw_upload_assoc PRIVATE include libs/video)
+    add_executable(test_rsx_raw_upload_cache libs/video/tests/test_raw_upload_cache.c)
+    target_include_directories(test_rsx_raw_upload_cache PRIVATE include libs/video)
+    if(MSVC)
+        target_compile_options(test_rsx_raw_upload_assoc PRIVATE /UNDEBUG)
+        target_compile_options(test_rsx_raw_upload_cache PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_raw_upload_assoc PRIVATE -UNDEBUG)
+        target_compile_options(test_rsx_raw_upload_cache PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_raw_upload_assoc COMMAND test_rsx_raw_upload_assoc)
+    add_test(NAME rsx_raw_upload_cache COMMAND test_rsx_raw_upload_cache)
+
     # Texture decoding has exact-byte host tests: exercise the active SIMD
     # dispatch, its forced-scalar fallback, and the standalone SSE2 helpers.
     add_executable(test_rsx_texture_layout

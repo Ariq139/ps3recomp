@@ -192,6 +192,23 @@ static int rsx_raw_vertex_prepare(const rsx_state* state, u32 mask,
                                         resolve, plan);
 }
 
+/* Bounds are shared with the non-indexed packet fallback. Only mutate
+ * indices or fill the dense ID array after the complete plan fits. */
+static inline int rsx_raw_vertex_indexed_prepare_bounds(const rsx_state* state, u32 mask,
+    u32* indices, u32 count, u32* dense, u32 capacity,
+    u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan, int simd, u32 lo, u32 hi)
+{
+    if (!count || count > capacity / 4u || (u64)hi - lo + 1u >= count) return 0;
+    const u32 dense_count = hi - lo + 1u;
+    const u32 index_bytes = (count * 4u + 15u) & ~15u;
+    if (index_bytes > capacity) return 0;
+    if (!rsx_raw_vertex_prepare_range(state, mask, lo, hi, dense_count,
+            capacity - index_bytes, resolve, plan)) return 0;
+    for (u32 i = 0; i < dense_count; ++i) dense[i] = lo + i;
+    rsx_index_rebase(indices, count, lo, simd);
+    return 1;
+}
+
 static int rsx_raw_vertex_indexed_prepare_simd(const rsx_state* state, u32 mask,
     u32* indices, u32 count, u32* dense, u32 capacity,
     u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan, int simd)
@@ -199,15 +216,24 @@ static int rsx_raw_vertex_indexed_prepare_simd(const rsx_state* state, u32 mask,
     if (!count || count > capacity / 4u) return 0;
     u32 lo, hi;
     rsx_index_bounds(indices, count, &lo, &hi, simd);
-    if ((u64)hi - lo + 1u >= count) return 0;
-    const u32 dense_count = hi - lo + 1u;
-    const u32 index_bytes = (count * 4u + 15u) & ~15u;
-    if (index_bytes > capacity) return 0;
-    for (u32 i = 0; i < dense_count; ++i) dense[i] = lo + i;
-    if (!rsx_raw_vertex_prepare_range(state, mask, lo, hi, dense_count,
-            capacity - index_bytes, resolve, plan)) return 0;
-    rsx_index_rebase(indices, count, lo, simd);
-    return 1;
+    return rsx_raw_vertex_indexed_prepare_bounds(state, mask, indices, count, dense,
+        capacity, resolve, plan, simd, lo, hi);
+}
+
+/* Return 2 for native indexed, 1 for expanded IDs, 0 for CPU fallback.
+ * The precomputed bounds refer to the original IDs; the indexed helper
+ * changes them only on success. */
+static inline int rsx_raw_vertex_prepare_best(const rsx_state* state, u32 mask,
+    u32* indices, u32 count, u32* dense, u32 capacity,
+    u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan, int indexed, int simd)
+{
+    if (!count || !indices || count > capacity / 4u) return 0;
+    u32 lo, hi;
+    rsx_index_bounds(indices, count, &lo, &hi, simd);
+    if (indexed && rsx_raw_vertex_indexed_prepare_bounds(state, mask, indices,
+            count, dense, capacity, resolve, plan, simd, lo, hi)) return 2;
+    return rsx_raw_vertex_prepare_range(state, mask, lo, hi, count, capacity,
+                                        resolve, plan);
 }
 
 static inline int rsx_raw_vertex_indexed_prepare(const rsx_state* state, u32 mask,
