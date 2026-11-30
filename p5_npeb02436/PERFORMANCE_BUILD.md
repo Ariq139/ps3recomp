@@ -91,6 +91,18 @@ snapshot bytes. Compare `PERF-RAWREUSE`, vertex time, memory and frame
 times before selecting a larger value; this is a capacity experiment,
 not automatic tuning or a cross-submission GPU buffer cache.
 
+Set `RSX_VP_BULK_UPLOAD=1` to batch big-endian vertex program and constant
+words in the existing contiguous incrementing FIFO run handler. SSE2
+converts four words per operation where supported; a scalar helper is
+available on other little-endian hosts. Keep cursor/high-water behavior,
+microcode dirty detection, exact float bit patterns, constant LOAD/lane
+ordering, and the dirty slot interval. The existing scalar path handles
+unsupported or wrapping ranges, and runs when TCONST_DBG or SEQ_DBG
+diagnostics are present; RSX_TRACE and the original LOAD handler remain
+unchanged. No changes to optional live-draw/draw-engine dispatch or
+non-incrementing packets. Defaults off; compare `PERF-GCM` walker time and
+gameplay parity with the flag off/on.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
