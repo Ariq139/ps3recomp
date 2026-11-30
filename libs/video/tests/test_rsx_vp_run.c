@@ -57,6 +57,26 @@ int main(void)
     long taken_ucode = 0, taken_const = 0, refused = 0, wrongly_taken = 0;
     u32 last_ucode[32] = {0};
 
+    /* Full 32-word upload, exact rewrite, changed last word and a store-end
+     * fallback. The real decoder must match the scalar state in every case. */
+    {
+        u32 words[32];
+        int took = 0;
+        for (u32 i = 0; i < 32; ++i) words[i] = rnd();
+        for (unsigned trial = 0; trial < 4; ++trial) {
+            if (trial == 2) words[31] ^= 1u;
+            const u32 load = trial == 3 ? 1023u : 16u;
+            rsx_process_method(&a, NV4097_SET_TRANSFORM_PROGRAM_LOAD, load);
+            rsx_process_method(&b, NV4097_SET_TRANSFORM_PROGRAM_LOAD, load);
+            a.vp_dirty = b.vp_dirty = 0;
+            run(NV4097_SET_TRANSFORM_PROGRAM, words, 32, &took);
+            if (!took || memcmp(&a, &b, sizeof a) || (trial == 1 && a.vp_dirty)) {
+                printf("[FAIL] full VP packet trial %u\n", trial);
+                return 1;
+            }
+        }
+    }
+
     for (int it = 0; it < 200000; it++) {
         u32 words[64];
         int took = 0;

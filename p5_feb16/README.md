@@ -88,6 +88,26 @@ preflight also checks mapped pages rather than each argument word; published
 PUT/ring bounds and command execution are unchanged. No changes are made to
 guest tag/barrier or image-dispatch ABI semantics.
 
+### Further dispatch and vertex-program fast paths
+
+- Untraced JQ synchronization snapshots only currently pending selected
+  tags and takes the newest outstanding serial under the queue lock.
+  Out-of-order retirements and later admissions retain the original
+  wait semantics. Traced waits keep the full submitted watermark.
+- `SPU_MFC_LOOKUP_CACHE=1` and `SPU_MFC_RECYCLE=1` select the existing
+  generation-checked engine lookup and bounded detached-slot reuse.
+  Both remain individually reversible with explicit zero overrides.
+- Full 32-word contiguous legacy VP uploads decode and compare the 128
+  bytes as a batch and update the cursor/high-water/dirty state once.
+  Short, out-of-range, mirrored and traced packets retain their existing
+  paths. No vertex-program or guest synchronization semantics change.
+
+The batch size was selected using an isolated local host microbenchmark:
+short changed packets regressed, whereas 32-word packets improved in the
+sampled GCC and Clang tests. This is not a measured title or renderer
+throughput improvement. Run the existing real registry and FIFO/VP
+integration tests before release.
+
 **Concurrency release gate:** captured GFD job registrations set a fixed
 Context2 worker-slot/tag value of zero, whereas the second JQ lane gets a
 distinct SPU ID. The slot is not assumed interchangeable with that ID.

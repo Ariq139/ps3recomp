@@ -256,6 +256,8 @@ static int jq_pending_tag_before(u32 slot, u32 mask, const uint64_t target[32])
     }
     return 0;
 }
+#include "jq_sync_snapshot.h"
+
 /* Both sync and async completions use this path under the lock. */
 static void jq_finish_locked(JqTask* t, s32 status)
 {
@@ -603,16 +605,24 @@ static void jq_wait_for_tag_mask(u32 slot, u32 mask)
     jq_lock();
     const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     const uint32_t host_tid = ft0 ? ps3_ft_host_tid() : 0;
-    for (u32 tag = 0; tag < 32; ++tag)
-        if (mask & (1u << tag)) {
-            target[tag] = atomic_load_explicit(&s_tag_submitted[slot][tag],
-                                                 memory_order_acquire);
-            if (ft0 && target[tag]) {
-                const uint64_t now = ps3_ft_now();
-                ps3_ft_span(PS3_FT_JQ_TARGET, host_tid, slot * 32u + tag,
-                            (u32)target[tag], now, now);
+    if (!ft0) {
+        /* Only currently pending tags can delay this snapshot. Later
+         * admissions have larger serials and cannot extend the wait. */
+        mask = jq_snapshot_pending(&s_queues[slot], mask, target);
+    } else {
+        /* Trace consumers need the submitted watermark, including tags
+         * whose last submitted job already retired. Keep it unchanged. */
+        for (u32 tag = 0; tag < 32; ++tag)
+            if (mask & (1u << tag)) {
+                target[tag] = atomic_load_explicit(&s_tag_submitted[slot][tag],
+                                                     memory_order_acquire);
+                if (target[tag]) {
+                    const uint64_t now = ps3_ft_now();
+                    ps3_ft_span(PS3_FT_JQ_TARGET, host_tid, slot * 32u + tag,
+                                (u32)target[tag], now, now);
+                }
             }
-        }
+    }
     while (jq_pending_tag_before(slot, mask, target)) jq_await();
     if (ft0) ps3_ft_span(PS3_FT_JQ_SYNC, host_tid, slot, mask, ft0, ps3_ft_now());
     jq_unlock();

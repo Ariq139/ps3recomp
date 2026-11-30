@@ -18,7 +18,8 @@ static void set_option(const char* name, const char* value)
 int main(void)
 {
     const char* names[] = {"SPURS_JQ_WORKERS", "SPURS_JQ_ALLOC_RECYCLE",
-        "SPURS_JQ_SHARED_FINGERPRINT", "SPURS_JQ_PERSIST_IMAGES", "SPU_JOB_RESET_RANGES"};
+        "SPURS_JQ_SHARED_FINGERPRINT", "SPURS_JQ_PERSIST_IMAGES", "SPU_JOB_RESET_RANGES",
+        "SPU_MFC_LOOKUP_CACHE", "SPU_MFC_RECYCLE"};
     const unsigned n = sizeof(names) / sizeof(names[0]);
     for (unsigned i = 0; i < n; ++i) set_option(names[i], NULL);
     p5_feb16_set_jq_worker_default();

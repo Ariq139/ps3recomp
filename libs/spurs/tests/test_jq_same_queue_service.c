@@ -65,7 +65,7 @@ int spu_workload_dispatch_job_snapshot_shared(const uint8_t* image, uint32_t siz
 static DWORD WINAPI sync_tag(void* unused)
 {
     (void)unused;
-    assert(cellSpursJobQueuePort2PushSync(0x1200, 1u << 7, 0, 0, 0, 0, 0, 0) == CELL_OK);
+    assert(cellSpursJobQueuePort2PushSync(0x1200, (1u << 7) | (1u << 4), 0, 0, 0, 0, 0, 0) == CELL_OK);
     SetEvent(sync_done);
     return 0;
 }
@@ -112,7 +112,8 @@ int main(int argc, char** argv)
     HANDLE waiter = CreateThread(NULL, 0, sync_tag, NULL, 0, NULL);
     assert(waiter);
     /* Observe the actual completion waiter under the pool lock, after it
-     * captured tag 7. A later admission of that tag must not extend it. */
+     * captured tag 7 and initially empty tag 4. Neither later admission
+     * may extend this snapshot. */
     int snapshot_taken = 0;
     for (unsigned i = 0; i < 3000 && !snapshot_taken; ++i) {
         jq_lock();

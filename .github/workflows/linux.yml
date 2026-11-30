@@ -655,6 +655,8 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spu_mfc_slots
+          SPU_MFC_LOOKUP_CACHE=1 SPU_MFC_RECYCLE=1 /tmp/test_spu_mfc_slots
+          CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} SPU_MFC_RECYCLE=1 python3 tools/test_spu_mfc_lookup_cache.py
 
       # A SPURS job's entry saves its link register at 16($sp), in the caller's
       # frame. The runner put $sp 16 bytes under the stack top, where the cache
@@ -698,7 +700,7 @@ jobs:
       - name: Run isolated speed regressions and actual memory/interpreter checks
         run: |
           export CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
-          for test in test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map; do
+          for test in test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload; do
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread "tests/$test.c" -o "/tmp/$test"
             "/tmp/$test"
           done
