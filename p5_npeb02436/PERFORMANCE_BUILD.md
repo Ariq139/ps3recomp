@@ -24,19 +24,66 @@ The release-specific native SPU loop is also left off until its exact retail
 source and real capture replay are validated. Record the exact compiler,
 linker, source/lift hashes and configuration with benchmark results.
 
+## P5 default configuration (all PR optimization paths)
+
+Both P5 runners now apply the full shared 44-setting list before runtime
+initialization when `P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS` is ON (the
+default). The following 16 additions supersede the earlier opt-in P5
+configuration:
+
+- `RSX_D3D12_SAMPLER_KEY_RECENT=1`
+- `RSX_D3D12_SRV_TABLE_INDEX=1`
+- `RSX_D3D12_SRV_SPARSE_RESET=1`
+- `RSX_D3D12_SRV_BATCH_PINSET=1`
+- `SPU_DISPATCH_CACHE_ASSOC=1`
+- `SPU_MT_OVERLAY_CACHE=1`
+- `RSX_FP_METADATA_DIRTY_MASK=1`
+- `PS3RECOMP_VM_WRITE_WATCH=1`
+- `RSX_D3D12_TEX_WATCH_SHADOW=1`
+- `RSX_D3D12_TEX_WATCH_REUSE=1`
+- `RSX_D3D12_TEX_LAYOUT_CACHE=1`
+- `PS3RECOMP_SPURS_STORE_WAKE=1`
+- `PS3RECOMP_SPU_WATCH_INDEX=1`
+- `RSX_RAW_UPLOAD_PERSISTENT=1`
+- `RSX_RAW_COALESCE_PREFLIGHT=1`
+- `RSX_RAW_COALESCE_PAIR=1`
+
+`PS3RECOMP_SPURS_STORE_WAKE` activates the request-line watches that the
+watch index optimizes. The ordinary lifted dispatch cache and raw upload
+reuse already default on; explicit disable settings remain authoritative.
+Profiling (`PERF`, `PERF_GCM`), strict write-watch failures, SPU shadow
+validation, optional renderer selection, and unrelated runtime experiments
+are not enabled by this list. Build-time AVX2/IPO/PGO/native-loop selection
+is unchanged. The standalone SDK and other runners retain their original
+defaults.
+
+**Experimental default configuration requested for the draft PR, not
+validated for release.** In particular write-watch page protection and
+qualified checksum skipping may affect guest-memory writers and graphical
+correctness, and persistent raw reuse needs actual fence validation.
+Set `PS3RECOMP_VM_WRITE_WATCH=0` to disable write watching entirely, or
+`RSX_D3D12_TEX_WATCH_REUSE=0` to retain checksum shadow comparison only.
+Set `RSX_RAW_UPLOAD_PERSISTENT=0` to restore submission-local raw packet
+reuse, `RSX_RAW_COALESCE_PAIR=0` to restore one-header coalescing, and
+`PS3RECOMP_SPURS_STORE_WAKE=0` to restore timed wake behavior. Each added
+flag accepts explicit 0. Rebuild either P5 target with
+`-DP5_ENABLE_HOST_OPTIMIZATION_DEFAULTS=OFF` to omit the entire shared
+environment default list; separately configured build options are unaffected.
+The effective values are printed in the startup `[host-opt]` line.
+
 ## Scene-complexity fast paths
 
 Both P5 runners default the following switches on (unless explicitly overridden):
 
 - `RSX_D3D12_STATE_CACHE=1`: skip redundant state, PSO and SRV table binds within the normal draw loop. PSO identity is guarded by the eviction epoch; all bindings are invalidated at alternate draw paths and target changes.
-- `RSX_D3D12_SRV_BATCH=1`: batched SRV copies and exact reuse of four recently materialized descriptor tables within the same submission. Resource references are retained while indexed; every slot and descriptor is compared. Transitions and feedback copies are unchanged.
+- `RSX_D3D12_SRV_BATCH=1`: batched SRV copies and exact reuse of recently materialized descriptor tables within the same submission. Resource references are retained while indexed; every slot and descriptor is compared. Transitions and feedback copies are unchanged.
 - `RSX_D3D12_LAST_PSO=1`, `RSX_FP_METADATA_ASSOC=1`: last PSO lookup and two-way shader metadata cache.
 - `RSX_FP_METADATA_PARTIAL_REFRESH=1`: after exact instruction validation, re-decode only the inline CONST vec4s whose guest bytes changed. Unchanged nonfinite constants are not counted again by the decode diagnostic.
 - `RSX_FP_METADATA_LAZY_CONSTANTS=1`: PSO and texture-prepass consumers validate program bytes and obtain code identity without decoding changed CONST payloads until a recording consumer needs their values. Dirty vectors accumulate across validated captures, and code mutation rebuilds the layout. Cache storage is bounded to 128 vec4s per 4 KiB program; the cold hash/texture/layout scan is shared. `PERF-FP-METADATA` reports actual vector decodes and code-only deferred refreshes; nonfinite diagnostics may be deferred until consumption. Explicit 0 restores eager decoding.
 - `RSX_D3D12_FP_CONSTANT_REUSE=1`: exact per-submission reuse of identical known buffered FP constants and alpha state for the same program/code key. Unknown layouts and literal-constant mode retain their original per-draw upload. `PERF-FP-CB` reports reuse and bytes saved.
 - `RSX_RAW_INDEX_SIMD=1`, `RSX_RAW_PRIMITIVE_SIMD=1`: SSE2 index decoding and primitive expansion on supported inputs.
 - `RSX_RAW_RESTART=1`: use GPU attribute fetch for eligible indexed restart draws. Snapshot raw indices, compare the marker before base-index wrapping, expand each segment separately, and keep the CPU path for unsupported layouts, insufficient capacity, and strip/fan draws with nonzero base or out-of-range indices (the legacy CPU strip/fan base-index behavior differs). `PERF-RAWFALLBACK` reports successful restart GPU draws and rejection reasons.
-- `RSX_RAW_COALESCE=1`: combine contiguous, triangle-aligned index ranges within one non-incrementing FIFO packet into one raw GPU-fetch draw (at most 12,288 elements). Only the D3D12 backend opts in; no cross-header/state merging, restart/conditional/ZPASS draws, incomplete predecessor, non-contiguous index mapping, known active color/depth feedback, enabled vertex textures, alternative renderer or draw-boundary diagnostics. If the raw plan fails, consume none of the candidate words and dispatch the original callbacks. `PERF-RAWCOALESCE` reports attempted groups, combined draws and avoided callbacks. Compare captures with the flag disabled before release.
+- `RSX_RAW_COALESCE=1`: combine contiguous, triangle-aligned index ranges within one non-incrementing FIFO packet into one raw GPU-fetch draw (at most 12,288 elements). Only the D3D12 backend opts in; the pair extension below permits two adjacent headers, never state merging; restart/conditional/ZPASS draws, incomplete predecessor, non-contiguous index mapping, known active color/depth feedback, enabled vertex textures, alternative renderer or draw-boundary diagnostics. If the raw plan fails, consume none of the candidate words and dispatch the original callbacks. `PERF-RAWCOALESCE` reports attempted groups, combined draws and avoided callbacks. Compare captures with the flag disabled before release.
 - `RSX_RAW_FREQUENCY_RANGE=1`: snapshot only the referenced modulo interval when vertex IDs do not cross a frequency wrap. Permit based-index triangle/quad lists with modulo frequency only when the divisor is a power of two dividing the 20-bit wrap and the base is a multiple of that divisor; modulo-one always selects zero. Other based-frequency combinations and legacy strip/fan differences retain their CPU fallback. Explicit 0 restores the previous range and eligibility rules.
 - `RSX_RAW_UPLOAD_ASSOC=1`: two-way raw packet cache; the configured P5 budget is 64 entries. Probe the most recently used way first, retain exact plan, ID, index and guest-byte validation, and report second-way hits in `PERF-RAWREUSE`.
 - `RSX_RAW_SHARED_BOUNDS=1`: compute vertex ID bounds once for both native-indexed and expanded raw packet preparation. Do not populate or rebase dense IDs until the indexed plan fits. Both raw switches can be disabled individually to compare against the previous path.
@@ -83,13 +130,13 @@ D3D12 builds and warmed-scene A/B measurements remain pending.
 Set `RSX_RAW_UPLOAD_CACHE_SLOTS=32` or `64` to test larger raw packet
 working sets in D3D12. Both P5 runners default to 64. Explicit 16, invalid
 values, and unset outside the P5 defaults retain the original 16-slot mapping. Both direct and associative modes support these sizes; exact
-packet/guest-byte comparisons, submission resets and immutable published
-upload offsets remain unchanged. Allocated CPU snapshots are bounded by
+packet/guest-byte comparisons, submission-local reuse and immutable published
+upload offsets remain unchanged unless the persistent extension below is active. Allocated CPU snapshots are bounded by
 8/16/32 MiB respectively (lazy allocation, 512 KiB per slot; excluding
 fixed metadata). `PERF-RAW-CAPACITY` reports configured slots and retained
 snapshot bytes. Compare `PERF-RAWREUSE`, vertex time, memory and frame
 times before selecting a larger value; this is a capacity experiment,
-not automatic tuning or a cross-submission GPU buffer cache.
+not automatic tuning; the persistent extension below is separate.
 
 Set `RSX_VP_BULK_UPLOAD=1` to batch big-endian vertex program and constant
 words in the existing contiguous incrementing FIFO run handler. SSE2
@@ -109,7 +156,7 @@ win; use 0 for each Boolean switch and 16 for the original raw-cache size.
 Other title and standalone SDK defaults are unchanged. The 64-entry choice
 is a requested performance configuration, not a measured optimal size.
 
-## New opt-in sampler translation reuse
+## Sampler translation reuse
 
 `RSX_D3D12_SAMPLER_KEY_RECENT=1` extends the existing
 `RSX_D3D12_SAMPLER_KEY_CACHE=1` from one exact translated key to eight recent
@@ -118,10 +165,9 @@ and sampler table lookup; cache only successful owners in the current
 submission. Full key equality includes all original shadow and sampler
 register inputs, and the cache is cleared with the table count. The visible
 128-table sampler budget is unchanged. `PERF-SAMPLERKEY` counts queries and
-translations avoided with both cache capacities. Defaults to the original
-one-entry behavior until this experiment is explicitly enabled.
+translations avoided with both cache capacities. P5 defaults to 1; other runners retain the original one-entry behavior unless enabled.
 
-## New opt-in SRV reuse and reset experiments
+## SRV reuse and reset experiments
 
 - `RSX_D3D12_SRV_TABLE_INDEX=1` (with `RSX_D3D12_SRV_BATCH=1`) replaces the
   four-entry recent table cache with 32 entries across 16 two-way sets.
@@ -135,7 +181,7 @@ one-entry behavior until this experiment is explicitly enabled.
   entries rather than scanning all 2,048 slots. Replacing a valid slot
   neither duplicates the list nor changes resource reference ownership.
 
-The two switches are independent and default off. Compare `PERF-SRV`,
+The two switches are independent and now default on for P5; other runners remain opt-in. Compare `PERF-SRV`,
 `PERF-DRAW-STATE` and `PERF-SRV-RESET` in warmed material-heavy scenes.
 `PERF-SRV-RESET` reports visited descriptor-cache slots and table-cache
 capacity. The larger table cache can retain up to 640 references during
@@ -148,11 +194,11 @@ Set `PS3RECOMP_VM_WRITE_WATCH=1`, `RSX_D3D12_TEX_WATCH_SHADOW=1`,
 single-face textures from 4 KiB to 1 MiB. Only currently committed
 PAGE_READWRITE ranges are armed; existing read-only, executable, or guard
 ranges are skipped conservatively. The watch is armed before decode and
-published only if clean after the upload and checksum. Reuse still executes
+published only if clean after the upload and checksum. With `RSX_D3D12_TEX_WATCH_REUSE=0`, reuse still executes
 the original sparse checksum, and a clean claim is compared with the
 result; dirty, raced, or disagreeing stamps are discarded and never
 rearmed on a mere checksum hit. Exact-snapshot and bypass modes are
-unchanged. No fast reuse is enabled by this experiment.
+unchanged. The separately controlled qualified reuse mode below now defaults on for P5.
 
 `PERF-TEXWATCH` reports eligible/armed/published uploads, clean/total
 checksum queries, dirty/raced/mismatch counts and aggregate probe/checksum
@@ -161,12 +207,13 @@ untracked eligible checksum queries. A clean candidate must remain clean
 through its checksum before counting as agreement. For a useful experiment
 measure stable scenes and streaming/animated textures, watch fault/OS-write
 behavior, visual parity and native Windows integration. The existing
-write-watch page-protection machinery is itself opt-in and can interfere
-with unannounced OS writers; do not enable either switch by default. Use
+write-watch page-protection machinery can interfere with unannounced OS
+writers. Both watch switches now default on for P5 as requested, but
+native validation is still required; disable them for baseline runs. Use
 `PS3RECOMP_VM_WRITE_WATCH_STRICT=1` only for diagnostic runs (fatal on
 reported missed OS-write hooks).
 
-## Opt-in SRV batch pinned-slot bitmap
+## SRV batch pinned-slot bitmap
 
 `RSX_D3D12_SRV_BATCH_PINSET=1` (with the SRV batch path enabled) uses a
 256-byte batch-local bitmap in place of the previous scan of earlier source
@@ -175,9 +222,9 @@ pinned CPU-only slot still spills to its dedicated request slot, and
 replacing an unpinned slot uses the same COM reference ownership. Single
 writes, oversized batches, and the unavailable-heap fallback keep their
 original paths. Compare `PERF-SRV` counts and preparation time with 0/1:
-descriptor output and create/copy counts should agree. Defaults off.
+descriptor output and create/copy counts should agree. P5 defaults on; other runners remain opt-in.
 
-## Opt-in SPU lifted dispatch associativity
+## SPU lifted dispatch associativity
 
 `SPU_DISPATCH_CACHE_ASSOC=1` changes the existing 512-entry per-thread
 lifted-dispatch cache to 256 two-way sets. Fold upper PC bits into the set
@@ -189,13 +236,13 @@ negative store does not change the replacement state. The cache retains its
 512-entry budget and adds 256 bytes of per-thread replacement metadata.
 
 This is separate from the SPU registry victim cache and does not modify the
-musttail dispatcher or bypass its registry diagnostics. Defaults off; use
+musttail dispatcher or bypass its registry diagnostics. P5 defaults on; use
 `SPU_DISPATCH_CACHE=shadow` with assoc 0/1 to compare the existing
 `[spu-dcache]` hit/miss/mismatch counters. Do not benchmark FPS in shadow
 mode, which deliberately re-resolves hits. Compare normal-mode gameplay
 with the same title, build and scene after shadow validation.
 
-## Opt-in musttail overlay-first registry cache
+## Musttail overlay-first registry cache
 
 `SPU_MT_OVERLAY_CACHE=1` memoizes the existing ordinary musttail dispatcher's
 overlay-first/base-image registry result in 256 per-thread entries keyed
@@ -206,10 +253,10 @@ base lookup; both diagnostic calls retain their original order. This
 does not change the separate full residency-aware resolver, special
 branch intercepts, or the Clang musttail call. Base-only branches use
 the original lookup. The new runtime and game dispatcher must be built
-together. Default off; evaluate actual overlay-active dispatch frequency
-and normal-mode frame times before enabling it by default.
+together. P5 defaults on; evaluate actual overlay-active dispatch frequency
+and normal-mode frame times against explicit 0 before release.
 
-## Opt-in fragment constant dirty mask
+## Fragment constant dirty mask
 
 `RSX_FP_METADATA_DIRTY_MASK=1` adds a 16-byte index to the original dirty
 bytes. For a bank of at least 16 inline constants with at most 16 dirty
@@ -218,11 +265,11 @@ ascending order. Small or dense banks retain the original scan; code-only
 deferred refreshes, constant decode order, exact program-byte validation,
 nonfinite sanitization and code-layout rebuilds are unchanged.
 `PERF-FP-DIRTY` reports sparse decodes and clean constant slots skipped.
-Defaults off. The synthetic mark/visit benchmark does not include the
+P5 defaults on. The synthetic mark/visit benchmark does not include the
 program validation or actual floating-point decode; use real frame-time
-measurements before adopting a new default.
+measurements before release.
 
-## Further opt-in texture and SPU watch experiments
+## Further texture and SPU watch experiments
 
 - `RSX_D3D12_TEX_WATCH_REUSE=1` additionally requires both original
   write-watch/shadow flags. Eight clean checksum agreements qualify each
@@ -245,9 +292,9 @@ measurements before adopting a new default.
   order. This affects the store-wake path only when watches exist. It
   does not change guest reservations or notification conditions.
 
-All switches default off, including the experimental checksum-skipping path.
+All these switches now default on for P5, including the experimental checksum-skipping path and its watch prerequisites. Other runners remain opt-in.
 
-## Opt-in persistent raw upload packet reuse
+## Persistent raw upload packet reuse
 
 `RSX_RAW_UPLOAD_PERSISTENT=1` (with existing raw upload reuse enabled)
 keeps a separate CPU identity cache for each of the two VP upload halves.
@@ -265,10 +312,10 @@ because its debug writes bypass the cursor.
 per half (at 64 entries, up to 64 MiB total instead of 32 MiB); normal
 nonpersistent mode still allocates only one cache. This is deliberately
 limited to stable draw ordering and exact offsets, not a general persistent
-GPU geometry allocator. Defaults off; native fence/graphics integration and
+GPU geometry allocator. P5 defaults on; native fence/graphics integration and
 warm-scene measurements remain required.
 
-## Opt-in cheaper rejection and adjacent-packet coalescing
+## Cheaper rejection and adjacent-packet coalescing
 
 - `RSX_RAW_COALESCE_PREFLIGHT=1` rejects speculative complete triangle
   runs before feedback/address scans or shader/slot preparation when
@@ -289,7 +336,7 @@ warm-scene measurements remain required.
   pair leaves both headers for the original per-packet processing.
   `PERF-GCM-PAIR` counts candidates, complete attempts and accepted pairs.
 
-Both switches default off, and the existing coalescer must be enabled.
+Both switches now default on for P5, and the existing coalescer must be enabled.
 The pair path deliberately does not cross jumps, wraps, state writes,
 other subchannels, diagnostics or arbitrary numbers of headers. Native
 FIFO traces, framebuffer parity and gameplay benchmarks remain required.

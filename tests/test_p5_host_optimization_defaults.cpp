@@ -43,11 +43,35 @@ int main()
         {"RSX_RAW_UPLOAD_ASSOC", "1"},
         {"RSX_RAW_SHARED_BOUNDS", "1"},
         {"GCM_FIFO_HISTORY", "0"},
+        {"RSX_D3D12_SAMPLER_KEY_RECENT", "1"},
+        {"RSX_D3D12_SRV_TABLE_INDEX", "1"},
+        {"RSX_D3D12_SRV_SPARSE_RESET", "1"},
+        {"RSX_D3D12_SRV_BATCH_PINSET", "1"},
+        {"SPU_DISPATCH_CACHE_ASSOC", "1"},
+        {"SPU_MT_OVERLAY_CACHE", "1"},
+        {"RSX_FP_METADATA_DIRTY_MASK", "1"},
+        {"PS3RECOMP_VM_WRITE_WATCH", "1"},
+        {"RSX_D3D12_TEX_WATCH_SHADOW", "1"},
+        {"RSX_D3D12_TEX_WATCH_REUSE", "1"},
+        {"RSX_D3D12_TEX_LAYOUT_CACHE", "1"},
+        {"PS3RECOMP_SPURS_STORE_WAKE", "1"},
+        {"PS3RECOMP_SPU_WATCH_INDEX", "1"},
+        {"RSX_RAW_UPLOAD_PERSISTENT", "1"},
+        {"RSX_RAW_COALESCE_PREFLIGHT", "1"},
+        {"RSX_RAW_COALESCE_PAIR", "1"},
         {"RSX_LIVE_INDEX_CACHE", "1"},
         {"RSX_LIVE_FP_CONSTANT_REUSE", "1"},
         {"RSX_LD_PARALLEL_TEXTURE_HASH", "1"},
         {"RSX_LD_TEXTURE_LRU", "1"},
     };
+    static_assert(sizeof(expected) / sizeof(expected[0]) == 44,
+                  "expected P5 default count");
+    static_assert(sizeof(expected) == sizeof(p5_host_optimization_defaults),
+                  "all configured defaults must have independent expectations");
+    const char* untouched[] = {"RSX_LIVE_DRAW", "PERF", "PERF_GCM",
+        "PS3RECOMP_VM_WRITE_WATCH_STRICT", "SPU_DISPATCH_CACHE", "SPU_DISPATCH_CACHE_MISSES"};
+    for (const auto* name : untouched)
+        if (set_value(name, nullptr)) return 1;
     for (const auto& e : expected)
         if (set_value(e.name, nullptr)) return 1;
     if (set_value("RSX_LIVE_DRAW", nullptr)) return 1;
@@ -58,7 +82,8 @@ int main()
 #else
         if (getenv(e.name)) return 2;
 #endif
-    if (getenv("RSX_LIVE_DRAW")) return 3;
+    for (const auto* name : untouched)
+        if (getenv(name)) return 3;
     for (const auto& e : expected)
         if (set_value(e.name, override_value(e.value))) return 4;
     if (set_value("RSX_LIVE_DRAW", "0")) return 4;
