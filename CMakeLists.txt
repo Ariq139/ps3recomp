@@ -753,10 +753,12 @@ if(PS3RECOMP_BUILD_TESTS)
     add_test(NAME rsx_fp_snapshot COMMAND test_rsx_fp_snapshot)
     foreach(_assoc IN ITEMS 0 1)
         foreach(_partial IN ITEMS 0 1)
-            add_test(NAME rsx_fp_metadata_${_assoc}_${_partial}
-                COMMAND test_rsx_fp_metadata_assoc)
-            set_tests_properties(rsx_fp_metadata_${_assoc}_${_partial} PROPERTIES
-                ENVIRONMENT "RSX_FP_METADATA_ASSOC=${_assoc};RSX_FP_METADATA_PARTIAL_REFRESH=${_partial}")
+            foreach(_lazy IN ITEMS 0 1)
+                add_test(NAME rsx_fp_metadata_${_assoc}_${_partial}_${_lazy}
+                    COMMAND test_rsx_fp_metadata_assoc)
+                set_tests_properties(rsx_fp_metadata_${_assoc}_${_partial}_${_lazy} PROPERTIES
+                    ENVIRONMENT "RSX_FP_METADATA_ASSOC=${_assoc};RSX_FP_METADATA_PARTIAL_REFRESH=${_partial};RSX_FP_METADATA_LAZY_CONSTANTS=${_lazy}")
+            endforeach()
         endforeach()
     endforeach()
 

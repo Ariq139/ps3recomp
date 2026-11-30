@@ -4603,10 +4603,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             for (u32 i = 0; i < usz; i++) { uhash ^= up[i]; uhash *= 16777619u; }
             sampled_units = rsx_fp_texture_units(vm_base + off, 4096);
         } else {
-            const rsx_fp_metadata* metadata = rsx_fp_metadata_get(&s_fp_metadata, vm_base + off);
-            if (metadata) {
-                uhash = metadata->hash; usz = metadata->bytes; sampled_units = metadata->units;
-            } else uhash = rsx_fp_code_hash_ex(vm_base + off, 4096, &usz, &sampled_units);
+            if (!rsx_fp_metadata_get_code(&s_fp_metadata, vm_base + off,
+                    &uhash, &usz, &sampled_units))
+                uhash = rsx_fp_code_hash_ex(vm_base + off, 4096, &usz, &sampled_units);
         }
         s_perf_pso_hashbytes += (int)(usz ? usz : 64u);
     }
@@ -8083,9 +8082,10 @@ static void render_frame_impl(void)
         if (allow_texture_pruning && dr->fp_addr) {
             extern u8* vm_base;
             const u32 ea = cellGcmResolveLocated((dr->fp_addr & 3u)==1,dr->fp_addr & ~3u);
-            const rsx_fp_metadata* metadata = ea != 0xFFFFFFFFu && vm_base
-                ? rsx_fp_metadata_get(&s_fp_metadata,vm_base+ea) : NULL;
-            if (metadata) sampled_mask = metadata->units | 1u;
+            u32 units;
+            if (ea != 0xFFFFFFFFu && vm_base &&
+                rsx_fp_metadata_get_code(&s_fp_metadata, vm_base + ea, NULL, NULL, &units))
+                sampled_mask = units | 1u;
         }
         /* Select aliased color/depth surfaces using the writes that precede
          * this draw in guest command order. */
@@ -9585,6 +9585,10 @@ static void render_frame(void)
                 (unsigned long long)s_perf_fp_cb_reuses,
                 (unsigned long long)s_perf_fp_cb_saved);
         s_perf_fp_cb_reuses = s_perf_fp_cb_saved = 0;
+        fprintf(stderr, "[PERF-FP-METADATA] %llu constant vectors decoded | %llu code-only deferred refreshes\n",
+                (unsigned long long)s_fp_metadata.decoded_vectors,
+                (unsigned long long)s_fp_metadata.deferred_refreshes);
+        s_fp_metadata.decoded_vectors = s_fp_metadata.deferred_refreshes = 0;
         s_perf_fence_wait = 0.0;
         s_perf_fence_calls = s_perf_rt_recreates = s_perf_rt_evicts = 0;
         s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;

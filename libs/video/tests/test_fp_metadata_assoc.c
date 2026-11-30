@@ -75,6 +75,65 @@ int main(void)
     m=rsx_fp_metadata_get(&cache,pair);
     assert(m && m->hash==pair_hash && m->constants.values[0][0]==0x80000000u &&
            m->constants.values[1][0]==0x3f800000u);
-    puts("FP metadata cache validation, collisions and partial refresh passed");
+    /* Code-only PSO / texture readers must validate mutated code and
+     * accumulate dirty payloads without returning stale constant values. */
+    const char* lazy_env = getenv("RSX_FP_METADATA_LAZY_CONSTANTS");
+    const int lazy = lazy_env && !strcmp(lazy_env, "1");
+    u32 code_hash = 0, bytes = 0, units = ~0u;
+    const unsigned long long nonfinite_before = g_rsx_fp_nonfinite_constants;
+    const u64 decoded_before = cache.decoded_vectors;
+    put_word(pair+16, 0x7fc00001u);
+    assert(rsx_fp_metadata_get_code(&cache,pair,&code_hash,&bytes,&units));
+    assert(code_hash == pair_hash && bytes == 64 && units == 0);
+    if (lazy) {
+        assert(g_rsx_fp_nonfinite_constants == nonfinite_before);
+        assert(cache.decoded_vectors == decoded_before);
+    } else assert(g_rsx_fp_nonfinite_constants == nonfinite_before + 1);
+    put_word(pair+48, 0x3f400000u);
+    assert(rsx_fp_metadata_get_code(&cache,pair,&code_hash,&bytes,&units));
+    assert(code_hash == pair_hash && bytes == 64);
+    m = rsx_fp_metadata_get(&cache,pair);
+    assert(m && m->hash == pair_hash && m->constants.values[0][0] == 0 &&
+           m->constants.values[1][0] == 0x3f400000u && m->dirty_count == 0);
+    if (lazy) assert(g_rsx_fp_nonfinite_constants == nonfinite_before + 1);
+    const u64 decoded_after = cache.decoded_vectors;
+    assert(rsx_fp_metadata_get(&cache,pair)->constants.values[1][0] == 0x3f400000u);
+    assert(cache.decoded_vectors == decoded_after);
+
+    /* Cold code-only lookup at the largest supported layout. Check the new
+     * structural scanner against the full decoder and old hash entry point. */
+    static _Alignas(16) u8 maximum[RSX_FP_METADATA_BYTES];
+    static rsx_fp_constant_block reference;
+    u32 old_offsets[RSX_FP_METADATA_OFFSETS], new_offsets[RSX_FP_METADATA_OFFSETS];
+    for (u32 k=0;k<RSX_FP_METADATA_OFFSETS;++k) {
+        program(maximum+k*32u, 0x3f000000u+k);
+        if (k+1u < RSX_FP_METADATA_OFFSETS)
+            put_word(maximum+k*32u, (4u<<24)|(15u<<9));
+    }
+    assert(rsx_fp_collect_constants_layout(maximum, sizeof(maximum), &reference,
+        old_offsets, RSX_FP_METADATA_OFFSETS) == RSX_FP_METADATA_OFFSETS);
+    u32 scanned_count=0, scanned_bytes=0, scanned_units=0;
+    const u32 scanned_hash=rsx_fp_code_hash_layout(maximum,sizeof(maximum),
+        &scanned_bytes,&scanned_units,new_offsets,RSX_FP_METADATA_OFFSETS,&scanned_count);
+    assert(scanned_bytes==sizeof(maximum) && scanned_count==RSX_FP_METADATA_OFFSETS);
+    assert(scanned_hash==rsx_fp_code_hash_ex(maximum,sizeof(maximum),NULL,NULL));
+    assert(!memcmp(old_offsets,new_offsets,sizeof(old_offsets)));
+    assert(!rsx_fp_code_hash_layout(maximum,sizeof(maximum),&scanned_bytes,
+        &scanned_units,new_offsets,RSX_FP_METADATA_OFFSETS-1u,&scanned_count));
+    assert(scanned_bytes==0 && scanned_count==0);
+    const u64 cold_before=cache.decoded_vectors;
+    assert(rsx_fp_metadata_get_code(&cache,maximum,&code_hash,&bytes,&units));
+    if (lazy) assert(cache.decoded_vectors==cold_before);
+    m=rsx_fp_metadata_get(&cache,maximum);
+    assert(m && m->constants.count==RSX_FP_METADATA_OFFSETS &&
+           !memcmp(m->constants.values,reference.values,sizeof(m->constants.values)));
+    /* Code mutation changes the key despite any deferred old payloads. */
+    put_word(maximum+16,0x3e800000u);
+    assert(rsx_fp_metadata_get_code(&cache,maximum,&code_hash,&bytes,&units));
+    put_word(maximum,(2u<<24)|(15u<<9));
+    m=rsx_fp_metadata_get(&cache,maximum);
+    assert(m && m->hash!=code_hash && m->constants.values[0][0]==0x3e800000u);
+    printf("FP metadata: collisions, deferred refresh, max layout passed (%zu-byte entries)\n",
+           sizeof(rsx_fp_metadata));
     return 0;
 }

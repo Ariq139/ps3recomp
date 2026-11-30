@@ -2146,11 +2146,13 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
     return rsx_fp_code_hash_ex(ucode, max_bytes, NULL, NULL);
 }
 
-u32 rsx_fp_code_hash_ex(const u8* ucode, u32 max_bytes,
-                       u32* out_bytes, u32* out_texture_units)
+u32 rsx_fp_code_hash_layout(const u8* ucode, u32 max_bytes,
+    u32* out_bytes, u32* out_texture_units,
+    u32* offsets, u32 offset_capacity, u32* out_count)
 {
     u32 h = 2166136261u;
-    u32 texture_units = 0;
+    u32 texture_units = 0, count = 0;
+    if (out_count) *out_count = 0;
     if (out_bytes) *out_bytes = 0;
     if (out_texture_units) *out_texture_units = ~0u;
     if (!ucode) return h;
@@ -2171,15 +2173,28 @@ u32 rsx_fp_code_hash_ex(const u8* ucode, u32 max_bytes,
         int has_k = fp_instruction_has_constant(w1, w2, w3);
         if (has_k) {
             if (off + 16 > max_bytes) return 0;
+            if (offsets) {
+                if (count >= offset_capacity) return 0;
+                offsets[count] = off;
+            }
+            ++count;
             off += 16;                    /* skip the constant, do not hash it */
         }
         if (w0 & FP_END) {
             if (out_bytes) *out_bytes = off;
             if (out_texture_units) *out_texture_units = texture_units;
+            if (out_count) *out_count = count;
             break;
         }
     }
     return h;
+}
+
+u32 rsx_fp_code_hash_ex(const u8* ucode, u32 max_bytes,
+                       u32* out_bytes, u32* out_texture_units)
+{
+    return rsx_fp_code_hash_layout(ucode, max_bytes, out_bytes,
+        out_texture_units, NULL, 0, NULL);
 }
 
 /* Scale texel-space coordinates to the 0..1 range HLSL sampling expects.

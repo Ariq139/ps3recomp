@@ -35,6 +35,7 @@ static const struct {
     {"RSX_D3D12_LAST_PSO", "1"},
     {"RSX_FP_METADATA_ASSOC", "1"},
     {"RSX_FP_METADATA_PARTIAL_REFRESH", "1"},
+    {"RSX_FP_METADATA_LAZY_CONSTANTS", "1"},
     {"RSX_D3D12_FP_CONSTANT_REUSE", "1"},
     {"RSX_RAW_INDEX_SIMD", "1"},
     {"RSX_RAW_PRIMITIVE_SIMD", "1"},

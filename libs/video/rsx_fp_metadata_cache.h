@@ -14,11 +14,20 @@ typedef struct {
     u32 bytes, hash, units;
     u8 snapshot[RSX_FP_METADATA_BYTES];
     u32 offsets[RSX_FP_METADATA_OFFSETS];
-    rsx_fp_constant_block constants;
+    /* A bounded 4 KiB program cannot contain 2048 vec4s. Keeping only
+     * the maximum possible 128 cuts the working set without changing
+     * the unrestricted decompiler's public constant block. */
+    struct {
+        u32 count;
+        u32 values[RSX_FP_METADATA_OFFSETS][4];
+    } constants;
+    u8 dirty[RSX_FP_METADATA_OFFSETS];
+    u32 dirty_count;
 } rsx_fp_metadata;
 typedef struct {
     rsx_fp_metadata entries[64];
     unsigned char next[32];
+    u64 decoded_vectors, deferred_refreshes;
 } rsx_fp_metadata_cache;
 
 static inline rsx_fp_metadata* rsx_fp_metadata_slot(rsx_fp_metadata_cache* cache,
@@ -37,23 +46,54 @@ static inline rsx_fp_metadata* rsx_fp_metadata_slot(rsx_fp_metadata_cache* cache
     return &a[way];
 }
 
-static const rsx_fp_metadata* rsx_fp_metadata_get(rsx_fp_metadata_cache* cache, const u8* code)
+static inline void rsx_fp_metadata_mark_all(rsx_fp_metadata* e)
+{
+    memset(e->dirty, 1, e->constants.count);
+    e->dirty_count = e->constants.count;
+}
+
+/* Dirty payloads belong to the exact captured program bytes. Code-only
+ * readers never access the potentially stale values. Decode on the next
+ * constant consumer, including a full-snapshot cache hit. */
+static inline void rsx_fp_metadata_decode_dirty(rsx_fp_metadata_cache* cache,
+    rsx_fp_metadata* e)
+{
+    if (!e->dirty_count) return;
+    for (u32 i = 0; i < e->constants.count; ++i) {
+        if (!e->dirty[i]) continue;
+        for (u32 component = 0; component < 4; ++component)
+            e->constants.values[i][component] = rsx_fp_sanitize_constant_word(
+                rsx_fp_read_word(e->snapshot + e->offsets[i] + component * 4u));
+        e->dirty[i] = 0;
+    }
+    cache->decoded_vectors += e->dirty_count;
+    e->dirty_count = 0;
+}
+
+static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* cache,
+    const u8* code, int need_constants)
 {
     if (!code) return NULL;
-    static int associative = -1;
+    static int associative = -1, partial_refresh = -1, lazy_constants = -1;
     if (associative < 0) {
         const char* mode = getenv("RSX_FP_METADATA_ASSOC");
         associative = mode && !strcmp(mode, "1");
+        mode = getenv("RSX_FP_METADATA_PARTIAL_REFRESH");
+        partial_refresh = mode && !strcmp(mode, "1");
+        mode = getenv("RSX_FP_METADATA_LAZY_CONSTANTS");
+        lazy_constants = mode && !strcmp(mode, "1");
     }
+    const int decode_now = need_constants || !lazy_constants;
     rsx_fp_metadata* e = rsx_fp_metadata_slot(cache, code, associative);
     if (e->bytes && e->source == code) {
-        if (!memcmp(e->snapshot, code, e->bytes)) return e;
+        if (!memcmp(e->snapshot, code, e->bytes)) {
+            if (decode_now) rsx_fp_metadata_decode_dirty(cache, e);
+            return e;
+        }
 
         /* Validate ALL instruction bytes, including END and CONST operand
-         * encoding, using offsets from the same decoder as a cold miss.
-         * Constant payload bytes alone may differ. */
-        /* Validate and refresh from the same captured bytes, rather than
-         * repeating a live instruction scan and risking inconsistent data. */
+         * encoding. Refresh from the same captured bytes, never from a
+         * second live read. Payload bytes alone may differ. */
         u8 captured[RSX_FP_METADATA_BYTES];
         memcpy(captured, code, e->bytes);
         u32 start = 0, i;
@@ -64,42 +104,59 @@ static const rsx_fp_metadata* rsx_fp_metadata_get(rsx_fp_metadata_cache* cache, 
         }
         if (i == e->constants.count &&
             !memcmp(e->snapshot + start, captured + start, e->bytes - start)) {
-            static int partial_refresh = -1;
-            if (partial_refresh < 0) {
-                const char* mode = getenv("RSX_FP_METADATA_PARTIAL_REFRESH");
-                partial_refresh = mode && !strcmp(mode, "1");
-            }
-            for (i = 0; i < e->constants.count; ++i) {
+            if (!partial_refresh) rsx_fp_metadata_mark_all(e);
+            else for (i = 0; i < e->constants.count; ++i) {
                 const u32 off = e->offsets[i];
-                if (partial_refresh && !memcmp(e->snapshot + off, captured + off, 16u))
-                    continue;
-                for (u32 component = 0; component < 4; ++component)
-                    e->constants.values[i][component] = rsx_fp_sanitize_constant_word(
-                        rsx_fp_read_word(captured + off + component * 4u));
+                if (!e->dirty[i] && memcmp(e->snapshot + off, captured + off, 16u)) {
+                    e->dirty[i] = 1;
+                    ++e->dirty_count;
+                }
             }
             memcpy(e->snapshot, captured, e->bytes);
+            if (decode_now) rsx_fp_metadata_decode_dirty(cache, e);
+            else if (e->dirty_count) ++cache->deferred_refreshes;
             return e;
         }
     }
     const u32 bytes = rsx_fp_program_size(code, RSX_FP_METADATA_BYTES);
-    u32 units = 0;
     if (!bytes || bytes > RSX_FP_METADATA_BYTES) return NULL;
     /* Capture only the validated extent; never blindly read 4096 guest bytes.
-     * Derive the key, layout and constants from this same immutable copy. */
+     * A single structural walk computes hash, sampler mask and CONST layout
+     * from that immutable copy. A malformed or raced capture cannot publish
+     * partial cache metadata. */
     u8 captured[RSX_FP_METADATA_BYTES];
     memcpy(captured, code, bytes);
-    u32 captured_bytes = 0;
-    const u32 hash = rsx_fp_code_hash_ex(captured, bytes, &captured_bytes, &units);
-    if (captured_bytes != bytes) return NULL;
+    u32 captured_bytes = 0, units = 0, count = 0;
     u32 offsets[RSX_FP_METADATA_OFFSETS];
-    rsx_fp_constant_block constants;
-    if (rsx_fp_collect_constants_layout(captured, bytes, &constants,
-            offsets, RSX_FP_METADATA_OFFSETS) < 0) return NULL;
+    const u32 hash = rsx_fp_code_hash_layout(captured, bytes, &captured_bytes,
+        &units, offsets, RSX_FP_METADATA_OFFSETS, &count);
+    if (captured_bytes != bytes || count > RSX_FP_METADATA_OFFSETS) return NULL;
     e->source = code; e->bytes = bytes; e->hash = hash; e->units = units;
-    e->constants.count = constants.count;
-    memcpy(e->constants.values, constants.values, constants.count * 16u);
-    memcpy(e->offsets, offsets, constants.count * sizeof(offsets[0]));
+    e->constants.count = count;
+    memcpy(e->offsets, offsets, count * sizeof(offsets[0]));
     memcpy(e->snapshot, captured, bytes);
+    rsx_fp_metadata_mark_all(e);
+    if (decode_now) rsx_fp_metadata_decode_dirty(cache, e);
+    else if (count) ++cache->deferred_refreshes;
     return e;
+}
+
+static inline const rsx_fp_metadata* rsx_fp_metadata_get(rsx_fp_metadata_cache* cache,
+    const u8* code)
+{
+    return rsx_fp_metadata_get_impl(cache, code, 1);
+}
+
+/* Code-only consumers get values, not a pointer to possibly stale constants.
+ * Validate the guest program on every call, just like the recording path. */
+static inline int rsx_fp_metadata_get_code(rsx_fp_metadata_cache* cache, const u8* code,
+    u32* hash, u32* bytes, u32* units)
+{
+    const rsx_fp_metadata* e = rsx_fp_metadata_get_impl(cache, code, 0);
+    if (!e) return 0;
+    if (hash) *hash = e->hash;
+    if (bytes) *bytes = e->bytes;
+    if (units) *units = e->units;
+    return 1;
 }
 #endif
