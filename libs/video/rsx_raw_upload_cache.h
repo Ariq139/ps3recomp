@@ -7,6 +7,8 @@
 #define RSX_RAW_UPLOAD_CACHE_SETS (RSX_RAW_UPLOAD_CACHE_SLOTS / 2u)
 #define RSX_RAW_UPLOAD_CACHE_MAX_SLOTS 64u
 #define RSX_RAW_UPLOAD_CACHE_MAX_BYTES (512u * 1024u)
+#define RSX_RAW_UPLOAD_CURRENT 1
+#define RSX_RAW_UPLOAD_PRIOR 2
 typedef struct {
     rsx_raw_vertex_plan plan;
     u8* snapshot;
@@ -29,6 +31,15 @@ static void rsx_raw_upload_reset(rsx_raw_upload_cache* cache)
 {
     for (u32 i = 0; i < rsx_raw_upload_slots(cache); ++i) cache->entries[i].valid = 0;
     memset(cache->next, 0, sizeof(cache->next));
+}
+/* Call only after acquiring the same buffer half and waiting for its fence.
+ * Prior entries not consumed in the last submission are discarded. */
+static inline void rsx_raw_upload_rollover(rsx_raw_upload_cache* cache)
+{
+    for (u32 i = 0; i < rsx_raw_upload_slots(cache); ++i) {
+        rsx_raw_upload_entry* e = &cache->entries[i];
+        e->valid = e->valid == RSX_RAW_UPLOAD_CURRENT ? RSX_RAW_UPLOAD_PRIOR : 0;
+    }
 }
 static void rsx_raw_upload_destroy(rsx_raw_upload_cache* cache)
 {
@@ -80,6 +91,22 @@ static inline int rsx_raw_upload_match(const rsx_raw_upload_entry* entry,
     return 1;
 }
 
+/* A prior packet may be retained only at the current monotonic allocation
+ * cursor: earlier writes cannot overlap it and the caller will reserve its
+ * entire range just as for a fresh upload. No gaps, new GPU buffers or reads
+ * from write-combined upload memory. Current hits consume no new space. */
+static inline int rsx_raw_upload_try_hit(rsx_raw_upload_entry* e,
+    const rsx_raw_vertex_plan* plan, const u32* vertices, const u32* indices,
+    u32 index_count, const u8* guest, u32 offset, u32* reused_offset)
+{
+    if (e->valid == RSX_RAW_UPLOAD_PRIOR && e->offset != offset) return 0;
+    if (!rsx_raw_upload_match(e, plan, vertices, indices, index_count, guest)) return 0;
+    const int hit = e->valid;
+    e->valid = RSX_RAW_UPLOAD_CURRENT;
+    *reused_offset = e->offset;
+    return hit;
+}
+
 static inline u32 rsx_raw_upload_hash(const rsx_raw_vertex_plan* plan, u32 index_count)
 {
     u32 hash = plan->header[1] ^ index_count;
@@ -125,20 +152,21 @@ static inline int rsx_raw_upload_reuse_mode(rsx_raw_upload_cache* cache,
         set = rsx_raw_upload_set_count(hash, slots);
         const u32 lru = set * 2u + cache->next[set];
         const u32 mru = lru ^ 1u;
-        if (rsx_raw_upload_match(&cache->entries[mru], plan, vertices, indices, index_count, guest)) {
-            *reused_offset = cache->entries[mru].offset;
-            return 1;
-        }
-        if (rsx_raw_upload_match(&cache->entries[lru], plan, vertices, indices, index_count, guest)) {
+        int hit = rsx_raw_upload_try_hit(&cache->entries[mru], plan, vertices, indices,
+            index_count, guest, offset, reused_offset);
+        if (hit) return hit;
+        hit = rsx_raw_upload_try_hit(&cache->entries[lru], plan, vertices, indices,
+            index_count, guest, offset, reused_offset);
+        if (hit) {
             cache->next[set] ^= 1u;
             ++cache->secondary_hits;
-            *reused_offset = cache->entries[lru].offset;
-            return 1;
+            return hit;
         }
         slot = !cache->entries[mru].valid ? mru : lru;
-    } else if (rsx_raw_upload_match(&cache->entries[slot], plan, vertices, indices, index_count, guest)) {
-        *reused_offset = cache->entries[slot].offset;
-        return 1;
+    } else {
+        const int hit = rsx_raw_upload_try_hit(&cache->entries[slot], plan, vertices, indices,
+            index_count, guest, offset, reused_offset);
+        if (hit) return hit;
     }
 
     rsx_raw_upload_entry* entry = &cache->entries[slot];
@@ -155,7 +183,7 @@ static inline int rsx_raw_upload_reuse_mode(rsx_raw_upload_cache* cache,
     rsx_raw_upload_write_packet(plan, vertices, indices, index_count, guest, entry->snapshot, bytes);
     memcpy(destination, entry->snapshot, bytes);
     entry->plan = *plan; entry->offset = offset;
-    entry->index_count = index_count; entry->valid = 1;
+    entry->index_count = index_count; entry->valid = RSX_RAW_UPLOAD_CURRENT;
     if (associative) cache->next[set] = (u8)((slot & 1u) ^ 1u);
     *reused_offset = offset;
     return 0;

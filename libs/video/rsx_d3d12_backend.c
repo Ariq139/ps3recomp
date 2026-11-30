@@ -849,7 +849,13 @@ static int s_perf_disk_shader_hits = 0, s_perf_disk_shader_misses = 0;
 static int s_perf_disk_pso_hits = 0, s_perf_disk_pso_misses = 0;
 static u64    s_perf_nverts = 0;
 static u64    s_perf_vtx_pool_items = 0, s_perf_vtx_expanded_primitives = 0;
-static rsx_raw_upload_cache s_raw_upload_cache;
+static rsx_raw_upload_cache s_raw_upload_cache[2];
+static int s_raw_upload_persistent;
+static u64 s_perf_raw_prior_hits;
+static rsx_raw_upload_cache* d3d12_raw_cache(void)
+{
+    return &s_raw_upload_cache[s_raw_upload_persistent ? (u32)s_d3d.vp_parity : 0u];
+}
 static u32 s_perf_raw_reused, s_perf_raw_indexed;
 static u32* s_raw_vertex_ids;
 static u32 s_raw_vertex_id_capacity;
@@ -2091,7 +2097,10 @@ static int d3d12_acquire_submission_slot(void)
     if (target >= s_d3d.last_fence_value) s_gpu_work_pending = 0;
     s_vp_cb_cache.valid = 0;
     s_fp_cb_cache.valid = 0;
-    rsx_raw_upload_reset(&s_raw_upload_cache);
+    if (s_raw_upload_persistent && target)
+        rsx_raw_upload_rollover(d3d12_raw_cache());
+    else
+        rsx_raw_upload_reset(d3d12_raw_cache());
     s_batch_slot_acquired = 1;
     return 1;
 }
@@ -9406,7 +9415,7 @@ static void render_frame_impl(void)
     s_dbg_last_draws = s_d3d.draw_count;
     s_d3d.vb_offset  = 0; /* reset for next frame */
     s_d3d.vp_vb_offset = 0;
-    rsx_raw_upload_reset(&s_raw_upload_cache);
+    if (!s_raw_upload_persistent) rsx_raw_upload_reset(d3d12_raw_cache());
     s_d3d.vp_vb_vertex_count = 0;
     s_d3d.draw_count = 0;
     s_d3d.vp_parity ^= 1;  /* next frame's records go to the other half */
@@ -9868,11 +9877,15 @@ static void render_frame(void)
                 (unsigned long long)s_perf_raw_saved);
         fprintf(stderr, "[PERF-RAWREUSE] %u reused packets | %u indexed draws | %llu second-way hits\n",
                 s_perf_raw_reused, s_perf_raw_indexed,
-                (unsigned long long)s_raw_upload_cache.secondary_hits);
-        s_raw_upload_cache.secondary_hits = 0;
-        fprintf(stderr, "[PERF-RAW-CAPACITY] %u slots | %llu allocated snapshot bytes\n",
-                rsx_raw_upload_slots(&s_raw_upload_cache),
-                (unsigned long long)rsx_raw_upload_snapshot_bytes(&s_raw_upload_cache));
+                (unsigned long long)(s_raw_upload_cache[0].secondary_hits + s_raw_upload_cache[1].secondary_hits));
+        s_raw_upload_cache[0].secondary_hits = s_raw_upload_cache[1].secondary_hits = 0;
+        fprintf(stderr, "[PERF-RAW-CAPACITY] %u slots per cache | %llu allocated snapshot bytes\n",
+                rsx_raw_upload_slots(&s_raw_upload_cache[0]),
+                (unsigned long long)(rsx_raw_upload_snapshot_bytes(&s_raw_upload_cache[0]) +
+                                     rsx_raw_upload_snapshot_bytes(&s_raw_upload_cache[1])));
+        fprintf(stderr, "[PERF-RAW-PERSISTENT] %llu prior-submission hits | enabled %d\n",
+                (unsigned long long)s_perf_raw_prior_hits, s_raw_upload_persistent);
+        s_perf_raw_prior_hits = 0;
         fprintf(stderr, "[PERF-RAWFALLBACK] restart GPU %u | disabled %u state %u restart %u shader %u capacity %u small %u frequency %u merge %u alloc %u plan %u\n",
                 s_perf_raw_restart_draws,
                 s_perf_raw_reject[RAW_REJECT_DISABLED], s_perf_raw_reject[RAW_REJECT_STATE],
@@ -10232,7 +10245,11 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
     s_d3d.draw_count   = 0;
     s_d3d.vb_offset    = 0;
     s_d3d.vp_vb_offset = 0;
-    rsx_raw_upload_reset(&s_raw_upload_cache);
+    /* A clear may reset the cursor without finishing the current half.
+     * Never retain identities across such an ambiguous reset. If render_frame
+     * advanced to the other half, leave that half for fence-time rollover. */
+    if (!s_raw_upload_persistent || s_batch_slot_acquired)
+        rsx_raw_upload_reset(d3d12_raw_cache());
     s_d3d.vp_vb_vertex_count = 0;
 }
 
@@ -11748,7 +11765,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     u8* destination = (u8*)s_d3d.vp_vb_mapped +
         (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset;
     int reused = 0;
-    if (reuse_enabled) reused = rsx_raw_upload_reuse_mode(&s_raw_upload_cache, &plan,
+    if (reuse_enabled) reused = rsx_raw_upload_reuse_mode(d3d12_raw_cache(), &plan,
         native_indexed ? dense : s_raw_vertex_ids, s_raw_vertex_ids,
         native_indexed ? output_count : 0, vm_base, s_d3d.vp_vb_offset,
         destination, packet_offset, associative_upload);
@@ -11759,8 +11776,9 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
             memset(destination + plan.bytes + output_count * 4u, 0, packet_bytes - plan.bytes - output_count * 4u);
         *packet_offset = s_d3d.vp_vb_offset;
     }
-    if (!reused) s_d3d.vp_vb_offset += packet_bytes;
-    else ++s_perf_raw_reused;
+    if (!reused || reused == RSX_RAW_UPLOAD_PRIOR) s_d3d.vp_vb_offset += packet_bytes;
+    if (reused) ++s_perf_raw_reused;
+    if (reused == RSX_RAW_UPLOAD_PRIOR) ++s_perf_raw_prior_hits;
     if (native_indexed) ++s_perf_raw_indexed;
     s_d3d.vp_vb_vertex_count += output_count;
     *raw_bytes = packet_bytes;
@@ -12599,9 +12617,14 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_tex_watch_failed = 0;
     memset(&s_tex_layout_cache, 0, sizeof(s_tex_layout_cache));
     const char* raw_cache_slots = getenv("RSX_RAW_UPLOAD_CACHE_SLOTS");
-    rsx_raw_upload_configure(&s_raw_upload_cache,
-        raw_cache_slots && !strcmp(raw_cache_slots, "64") ? 64u :
-        raw_cache_slots && !strcmp(raw_cache_slots, "32") ? 32u : 16u);
+    const u32 raw_slots = raw_cache_slots && !strcmp(raw_cache_slots, "64") ? 64u :
+        raw_cache_slots && !strcmp(raw_cache_slots, "32") ? 32u : 16u;
+    const char* persistent = getenv("RSX_RAW_UPLOAD_PERSISTENT");
+    /* The diagnostic triangle writes outside the ordinary upload cursor. */
+    s_raw_upload_persistent = persistent && !strcmp(persistent, "1") && !getenv("VP_TESTTRI");
+    rsx_raw_upload_configure(&s_raw_upload_cache[0], raw_slots);
+    if (s_raw_upload_persistent) rsx_raw_upload_configure(&s_raw_upload_cache[1], raw_slots);
+    else rsx_raw_upload_destroy(&s_raw_upload_cache[1]);
     const char* srv_sparse_reset = getenv("RSX_D3D12_SRV_SPARSE_RESET");
     const char* srv_table_index = getenv("RSX_D3D12_SRV_TABLE_INDEX");
     const char* srv_batch_pinset = getenv("RSX_D3D12_SRV_BATCH_PINSET");
@@ -12687,7 +12710,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 void rsx_d3d12_backend_shutdown(void)
 {
     rsx_vertex_workers_stop();
-    rsx_raw_upload_destroy(&s_raw_upload_cache);
+    rsx_raw_upload_destroy(&s_raw_upload_cache[0]);
+    rsx_raw_upload_destroy(&s_raw_upload_cache[1]);
     free(s_raw_vertex_ids);
     s_raw_vertex_ids = NULL; s_raw_vertex_id_capacity = 0;
     free(s_raw_restart_indices);

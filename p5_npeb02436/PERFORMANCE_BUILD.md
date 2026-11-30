@@ -247,6 +247,27 @@ measurements before adopting a new default.
 
 All switches default off, including the experimental checksum-skipping path.
 
+## Opt-in persistent raw upload packet reuse
+
+`RSX_RAW_UPLOAD_PERSISTENT=1` (with existing raw upload reuse enabled)
+keeps a separate CPU identity cache for each of the two VP upload halves.
+Only after the existing submission-fence wait can current entries from that
+same half become prior entries. A prior entry is reusable only with exact
+plan, vertex IDs, indices and guest range bytes AND the identical current
+monotonic allocation cursor. Advance the cursor by the complete packet
+size on a prior hit, without copying the packet again; no gaps or new GPU
+allocations. Current-submission hits retain the original no-allocation
+behavior. Unused prior entries expire on the next rollover, ambiguous
+cursor resets invalidate entries, and VP_TESTTRI disables the experiment
+because its debug writes bypass the cursor.
+
+`PERF-RAW-PERSISTENT` reports prior hits. The configured snapshot limit is
+per half (at 64 entries, up to 64 MiB total instead of 32 MiB); normal
+nonpersistent mode still allocates only one cache. This is deliberately
+limited to stable draw ordering and exact offsets, not a general persistent
+GPU geometry allocator. Defaults off; native fence/graphics integration and
+warm-scene measurements remain required.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
