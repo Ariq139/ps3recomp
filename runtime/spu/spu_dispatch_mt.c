@@ -19,6 +19,7 @@
 
 typedef void (*spu_dispatch_fn)(spu_context*);
 spu_dispatch_fn spu_lookup(uint32_t addr, int image_id);  /* spu_channels.c (exported) */
+spu_dispatch_fn spu_lookup_overlay_first(uint32_t addr, int overlay, int base);
 void spu_indirect_branch(spu_context* ctx);               /* full resolver in the lib */
 
 void spu_indirect_branch_mt(spu_context* ctx)
@@ -58,8 +59,9 @@ void spu_indirect_branch_mt(spu_context* ctx)
         /* Resident overlay first (mirrors the full resolver): streamed plugin
          * code owns its LS range; base-image entries at the same address are
          * stale bytes and must lose. */
-        spu_dispatch_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
-        if (!fn) fn = spu_lookup(pc, ctx->image_id);
+        spu_dispatch_fn fn = ctx->resident_ovl
+            ? spu_lookup_overlay_first(pc, ctx->resident_ovl, ctx->image_id)
+            : spu_lookup(pc, ctx->image_id);
         if (fn) {
             ctx->pc = pc;
             __attribute__((musttail)) return fn(ctx);

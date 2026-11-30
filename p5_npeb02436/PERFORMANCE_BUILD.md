@@ -195,6 +195,20 @@ musttail dispatcher or bypass its registry diagnostics. Defaults off; use
 mode, which deliberately re-resolves hits. Compare normal-mode gameplay
 with the same title, build and scene after shadow validation.
 
+## Opt-in musttail overlay-first registry cache
+
+`SPU_MT_OVERLAY_CACHE=1` memoizes the existing ordinary musttail dispatcher's
+overlay-first/base-image registry result in 256 per-thread entries keyed
+by PC, overlay, base image and append-only registry generation. Even
+negative entries expire on registration. Cross-image diagnostics are
+never memoized, including a wildcard NULL registration followed by a
+base lookup; both diagnostic calls retain their original order. This
+does not change the separate full residency-aware resolver, special
+branch intercepts, or the Clang musttail call. Base-only branches use
+the original lookup. The new runtime and game dispatcher must be built
+together. Default off; evaluate actual overlay-active dispatch frequency
+and normal-mode frame times before enabling it by default.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary

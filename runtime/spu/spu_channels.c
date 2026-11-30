@@ -1802,7 +1802,7 @@ static SPU_TLS spu_lookup_cache_entry
 #endif
 #endif
 
-spu_fn spu_lookup(uint32_t addr, int image_id)
+static inline const spu_reg_entry* spu_lookup_entry(uint32_t addr, int image_id)
 {
     const spu_reg_entry* match = NULL;
 #if PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS > 0
@@ -1842,9 +1842,38 @@ spu_fn spu_lookup(uint32_t addr, int image_id)
     cache->epoch = epoch;
 found:
 #endif
+    return match;
+}
+
+spu_fn spu_lookup(uint32_t addr, int image_id)
+{
+    const spu_reg_entry* match = spu_lookup_entry(addr, image_id);
     if (match && match->image_id != image_id)
         spu_report_cross_image(addr, image_id, match->image_id);
     return match ? match->fn : NULL;
+}
+
+#include "spu_overlay_lookup_cache.h"
+static SPU_TLS spu_overlay_lookup_entry t_overlay_lookup[SPU_OVERLAY_CACHE_SLOTS];
+
+/* Only the musttail dispatcher's existing ordinary registry fast path
+ * calls this. Never substitute it for the full residency-aware resolver. */
+spu_fn spu_lookup_overlay_first(uint32_t addr, int overlay, int base)
+{
+    static int enabled = -1;
+    int mode = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+    if (mode < 0) {
+        const char* e = getenv("SPU_MT_OVERLAY_CACHE");
+        mode = e && !strcmp(e, "1");
+        __atomic_store_n(&enabled, mode, __ATOMIC_RELAXED);
+    }
+    if (!mode || !overlay) {
+        spu_fn fn = overlay ? spu_lookup(addr, overlay) : NULL;
+        return fn ? fn : spu_lookup(addr, base);
+    }
+    const uint32_t epoch = atomic_load_explicit(&s_registry_count, memory_order_acquire) + 1u;
+    return spu_overlay_lookup_cached(t_overlay_lookup, epoch, addr, overlay, base,
+        spu_lookup_entry, spu_report_cross_image);
 }
 
 /* Indirect dispatch resolves the same (address, image) pairs on every guest
