@@ -222,6 +222,31 @@ Defaults off. The synthetic mark/visit benchmark does not include the
 program validation or actual floating-point decode; use real frame-time
 measurements before adopting a new default.
 
+## Further opt-in texture and SPU watch experiments
+
+- `RSX_D3D12_TEX_WATCH_REUSE=1` additionally requires both original
+  write-watch/shadow flags. Eight clean checksum agreements qualify each
+  resident stamp. Skip at most 15 successive checks, then audit with the
+  original checksum. Any clean-epoch mismatch trips a backend-wide circuit
+  breaker until reinitialization. Dirty/untracked/refused ranges and
+  exact/bypass modes keep the original decision. Never use a synthetic
+  checksum to validate another slot. `PERF-TEXWATCH-REUSE` reports skips
+  and breaker state. **Experimental**: no native hook or gameplay validation
+  has been completed; audits are not a proof of coherence or an exact-byte
+  comparison. Do not use this as a correctness guarantee.
+- `RSX_D3D12_TEX_LAYOUT_CACHE=1` caches 64 exact format/dimension/pitch/mip
+  layouts, without caching guest data or bypassing span validation.
+  `PERF-TEXLAYOUT` reports hits/misses. Cache entries contain only immutable
+  geometry metadata. The decoded DXGI format is derived from the existing
+  base-level classification rather than recomputed.
+- `PS3RECOMP_SPU_WATCH_INDEX=1` distributes caller-owned reservation watches
+  among 256 buckets using their aligned line address. Add/remove/notify
+  remain under the same lock; matching callbacks retain reverse registration
+  order. This affects the store-wake path only when watches exist. It
+  does not change guest reservations or notification conditions.
+
+All switches default off, including the experimental checksum-skipping path.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary

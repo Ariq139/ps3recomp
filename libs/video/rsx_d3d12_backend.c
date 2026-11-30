@@ -27,6 +27,7 @@
 #include "rsx_fp_decompiler.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_texture_layout.h"
+#include "rsx_tex_layout_cache.h"
 #include "rsx_texture_snapshot.h"
 #include "rsx_texture_watch_shadow.h"
 #include "../../runtime/memory/vm_watch.h"
@@ -354,6 +355,9 @@ static u64 s_perf_tex_watch_eligible, s_perf_tex_watch_armed, s_perf_tex_watch_p
 static u64 s_perf_tex_watch_checks, s_perf_tex_watch_clean, s_perf_tex_watch_dirty;
 static u64 s_perf_tex_watch_agree, s_perf_tex_watch_raced, s_perf_tex_watch_bad;
 static double s_perf_tex_watch_seconds, s_perf_tex_watch_checksum_seconds;
+static u64 s_perf_tex_watch_skipped;
+static int s_tex_watch_failed;
+static rsx_tex_layout_cache s_tex_layout_cache;
 /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
  * frame but not for a scene: this title binds ~20 distinct textures per frame,
  * so every draw past the fourth got slot -1 from vp_upload_tex_slot ("out of
@@ -5455,6 +5459,16 @@ static int vp_tex_watch_shadow_enabled(void)
     return enabled;
 }
 
+static int vp_tex_watch_reuse_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_D3D12_TEX_WATCH_REUSE");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled;
+}
+
 /* Conservatively arm only currently writable committed pages; don't claim
  * read-only/executable/guard pages or another watch's protected range. */
 static int vp_tex_watch_writable(const u8* vm, u32 ea, u32 bytes)
@@ -5517,6 +5531,13 @@ static inline int vp_tex_cache_match(rsx_tex_cache_mode mode, u32 slot,
             s_perf_tex_watch_seconds += perf_now() - start;
             start = perf_now();
         }
+        /* Do not publish a synthetic checksum into the per-query memo.
+         * Only this exact resident slot has a qualified clean epoch. */
+        if (shadow && rsx_tex_watch_try_skip(&s_vp_tex_watch[slot],
+                vp_tex_watch_reuse_enabled(), s_tex_watch_failed, observation)) {
+            ++s_perf_tex_watch_skipped;
+            return 1;
+        }
         *checked_csum = tex_csum(vm + c->off, nb);
         if (profile) s_perf_tex_watch_checksum_seconds += perf_now() - start;
         if (observation == RSX_TEX_WATCH_CLEAN) {
@@ -5527,8 +5548,10 @@ static inline int vp_tex_cache_match(rsx_tex_cache_mode mode, u32 slot,
                 rsx_tex_watch_clear(&s_vp_tex_watch[slot]);
             } else if (*checked_csum == c->csum) {
                 ++s_perf_tex_watch_agree;
+                rsx_tex_watch_agree(&s_vp_tex_watch[slot]);
             } else {
                 ++s_perf_tex_watch_bad;
+                s_tex_watch_failed = 1;
                 rsx_tex_watch_clear(&s_vp_tex_watch[slot]);
                 static int n;
                 if (PS3_LOG_FIRST(n, 16))
@@ -5565,11 +5588,9 @@ static void vp_tex_upload_fail(const char* reason, u32 off, u32 w, u32 h,
  * is not always the guest's: the packed 16-bit colour formats arrive unpacked
  * to RGBA8, and DEPTH24_D8 as a float. rsx_texture_layout.h says which class
  * each format byte lands in. The SRV over the upload must name the same one. */
-static DXGI_FORMAT vp_tex_dxgi(u32 fmt)
+static DXGI_FORMAT vp_tex_dxgi(rsx_texfmt fmt)
 {
-    rsx_tex_layout tl;
-    rsx_texture_layout(fmt, 4, 4, &tl);
-    switch (tl.fmt) {
+    switch (fmt) {
     case RSX_TEXFMT_R8G8B8A8:      return DXGI_FORMAT_R8G8B8A8_UNORM;
     case RSX_TEXFMT_R8G8:          return DXGI_FORMAT_R8G8_UNORM;
     case RSX_TEXFMT_BC1:           return DXGI_FORMAT_BC1_UNORM;
@@ -5620,18 +5641,6 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
         vp_tex_upload_fail("dimensions", off, w, h, fmt, 0);
         return -1;
     }
-    rsx_tex_layout tl;
-    rsx_texture_layout_pitched(fmt, w, h, row_pitch, &tl);
-    u32 basef = fmt & 0x9F;              /* still needed for the SRV remap */
-    int argb = (tl.fmt == RSX_TEXFMT_R8G8B8A8);
-    int dxt  = tl.compressed;
-    /* Compressed rows are counted in blocks, so keep bpp at 1 for the byte
-     * arithmetic the diagnostics below do. */
-    u32 bpp = tl.compressed ? 1u : tl.bytes_per_texel;
-    /* The DECODED image's format, which is not always the guest's: the packed
-     * 16-bit colour formats arrive here unpacked to RGBA8, and DEPTH24_D8 as a
-     * float. rsx_texture_layout.h says which class each format byte lands in. */
-    DXGI_FORMAT dxfmt = vp_tex_dxgi(fmt);
     const u32 key_off = off;         /* lookup key: the offset as bound */
     static int cache_mode = -1;
     if (cache_mode < 0) {
@@ -5648,10 +5657,32 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
         mipmaps = e && !strcmp(e, "1");
         if (mipmaps) fprintf(stderr, "[TEXMIP] full guest mip-chain uploads enabled\n");
     }
-    rsx_tex_level levels[RSX_MAX_TEXTURE_LEVELS];
-    const u32 chain_levels = (cube || mipmaps)
-        ? rsx_texture_mip_chain(fmt, w, h, mips, row_pitch, levels) : 1u;
-    if (!cube && !mipmaps) levels[0] = (rsx_tex_level){w, h, 0, tl};
+    static int layout_cache = -1;
+    if (layout_cache < 0) {
+        const char* e = getenv("RSX_D3D12_TEX_LAYOUT_CACHE");
+        layout_cache = e && !strcmp(e, "1");
+    }
+    rsx_tex_level scratch_levels[RSX_MAX_TEXTURE_LEVELS];
+    const rsx_tex_layout_key layout_key = {fmt, w, h, row_pitch,
+        (cube || mipmaps) ? mips : 0u, !!(cube || mipmaps)};
+    u32 chain_levels;
+    const rsx_tex_level* levels = rsx_tex_layout_get(&s_tex_layout_cache,
+        layout_key, scratch_levels, &chain_levels, layout_cache);
+    if (!chain_levels) {
+        vp_tex_upload_fail("mip-chain-overflow", off, w, h, fmt, 0);
+        return -1;
+    }
+    rsx_tex_layout tl = levels[0].tl;
+    u32 basef = fmt & 0x9F;              /* still needed for the SRV remap */
+    int argb = (tl.fmt == RSX_TEXFMT_R8G8B8A8);
+    int dxt  = tl.compressed;
+    /* Compressed rows are counted in blocks, so keep bpp at 1 for the byte
+     * arithmetic the diagnostics below do. */
+    u32 bpp = tl.compressed ? 1u : tl.bytes_per_texel;
+    /* The DECODED image's format, which is not always the guest's: the packed
+     * 16-bit colour formats arrive here unpacked to RGBA8, and DEPTH24_D8 as a
+     * float. rsx_texture_layout.h says which class each format byte lands in. */
+    DXGI_FORMAT dxfmt = vp_tex_dxgi(tl.fmt);
     const u32 upload_levels = mipmaps ? chain_levels : 1u;
     const u32 faces = cube ? 6u : 1u;
     u64 total = 0;
@@ -5879,7 +5910,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     rsx_tex_snapshot* snapshot = &s_vp_tex_snapshots[slot];
     rsx_tex_watch_clear(&s_vp_tex_watch[slot]);
-    rsx_tex_watch_stamp watch_pending = {0, 0, 0};
+    rsx_tex_watch_stamp watch_pending = {0};
     /* A slot may switch between mipmapped (exact) and base-only (sparse)
      * contents. Never retain a snapshot from its previous texture. */
     if (snapshot->bytes)
@@ -9901,8 +9932,15 @@ static void render_frame(void)
             s_perf_tex_watch_eligible = s_perf_tex_watch_armed = s_perf_tex_watch_published = 0;
             s_perf_tex_watch_checks = s_perf_tex_watch_clean = s_perf_tex_watch_dirty = 0;
             s_perf_tex_watch_agree = s_perf_tex_watch_raced = s_perf_tex_watch_bad = 0;
+            fprintf(stderr, "[PERF-TEXWATCH-REUSE] %llu skipped checksums | circuit breaker %d\n",
+                    (unsigned long long)s_perf_tex_watch_skipped, s_tex_watch_failed);
+            s_perf_tex_watch_skipped = 0;
             s_perf_tex_watch_seconds = s_perf_tex_watch_checksum_seconds = 0.0;
         }
+        fprintf(stderr, "[PERF-TEXLAYOUT] %llu hits | %llu misses\n",
+                (unsigned long long)s_tex_layout_cache.hits,
+                (unsigned long long)s_tex_layout_cache.misses);
+        s_tex_layout_cache.hits = s_tex_layout_cache.misses = 0;
         fprintf(stderr, "[PERF-SAMPLERINDEX] %llu queries | %llu probes | %llu hits\n",
                 (unsigned long long)s_perf_sampler_index_queries,
                 (unsigned long long)s_perf_sampler_index_probes,
@@ -12558,6 +12596,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
     memset(s_vp_tex_watch, 0, sizeof(s_vp_tex_watch));
+    s_tex_watch_failed = 0;
+    memset(&s_tex_layout_cache, 0, sizeof(s_tex_layout_cache));
     const char* raw_cache_slots = getenv("RSX_RAW_UPLOAD_CACHE_SLOTS");
     rsx_raw_upload_configure(&s_raw_upload_cache,
         raw_cache_slots && !strcmp(raw_cache_slots, "64") ? 64u :
