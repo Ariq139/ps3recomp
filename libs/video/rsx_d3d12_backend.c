@@ -9920,6 +9920,10 @@ static void render_frame(void)
                 (unsigned long long)s_fp_metadata.decoded_vectors,
                 (unsigned long long)s_fp_metadata.deferred_refreshes);
         s_fp_metadata.decoded_vectors = s_fp_metadata.deferred_refreshes = 0;
+        fprintf(stderr, "[PERF-FP-DIRTY] %llu sparse decodes | %llu clean constant slots skipped\n",
+                (unsigned long long)s_fp_metadata.sparse_decodes,
+                (unsigned long long)s_fp_metadata.dirty_slots_skipped);
+        s_fp_metadata.sparse_decodes = s_fp_metadata.dirty_slots_skipped = 0;
         s_perf_fence_wait = 0.0;
         s_perf_fence_calls = s_perf_rt_recreates = s_perf_rt_evicts = 0;
         s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;

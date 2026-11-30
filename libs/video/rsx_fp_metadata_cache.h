@@ -1,6 +1,7 @@
 #ifndef PS3RECOMP_RSX_FP_METADATA_CACHE_H
 #define PS3RECOMP_RSX_FP_METADATA_CACHE_H
 #include "rsx_fp_decompiler.h"
+#include "rsx_fp_dirty_mask.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -9,6 +10,9 @@
 /* Every constant follows a 16-byte instruction, so at most 128 payloads
  * fit in the bounded metadata scan. */
 #define RSX_FP_METADATA_OFFSETS (RSX_FP_METADATA_BYTES / 32u)
+#if RSX_FP_METADATA_OFFSETS != RSX_FP_DIRTY_MASK_CAPACITY
+#error FP dirty mask capacity mismatch
+#endif
 typedef struct {
     const u8* source;
     u32 bytes, hash, units;
@@ -23,11 +27,13 @@ typedef struct {
     } constants;
     u8 dirty[RSX_FP_METADATA_OFFSETS];
     u32 dirty_count;
+    rsx_fp_dirty_mask dirty_mask;
 } rsx_fp_metadata;
 typedef struct {
     rsx_fp_metadata entries[64];
     unsigned char next[32];
     u64 decoded_vectors, deferred_refreshes;
+    u64 sparse_decodes, dirty_slots_skipped;
 } rsx_fp_metadata_cache;
 
 static inline rsx_fp_metadata* rsx_fp_metadata_slot(rsx_fp_metadata_cache* cache,
@@ -46,26 +52,48 @@ static inline rsx_fp_metadata* rsx_fp_metadata_slot(rsx_fp_metadata_cache* cache
     return &a[way];
 }
 
-static inline void rsx_fp_metadata_mark_all(rsx_fp_metadata* e)
+static inline void rsx_fp_metadata_mark_all(rsx_fp_metadata* e, int indexed)
 {
     memset(e->dirty, 1, e->constants.count);
     e->dirty_count = e->constants.count;
+    if (indexed) rsx_fp_dirty_mask_mark_all(&e->dirty_mask, e->dirty_count);
+}
+
+static inline void rsx_fp_metadata_decode_one(rsx_fp_metadata* e, u32 i)
+{
+    for (u32 component = 0; component < 4; ++component)
+        e->constants.values[i][component] = rsx_fp_sanitize_constant_word(
+            rsx_fp_read_word(e->snapshot + e->offsets[i] + component * 4u));
+    e->dirty[i] = 0;
 }
 
 /* Dirty payloads belong to the exact captured program bytes. Code-only
  * readers never access the potentially stale values. Decode on the next
  * constant consumer, including a full-snapshot cache hit. */
 static inline void rsx_fp_metadata_decode_dirty(rsx_fp_metadata_cache* cache,
-    rsx_fp_metadata* e)
+    rsx_fp_metadata* e, int indexed)
 {
     if (!e->dirty_count) return;
-    for (u32 i = 0; i < e->constants.count; ++i) {
-        if (!e->dirty[i]) continue;
-        for (u32 component = 0; component < 4; ++component)
-            e->constants.values[i][component] = rsx_fp_sanitize_constant_word(
-                rsx_fp_read_word(e->snapshot + e->offsets[i] + component * 4u));
-        e->dirty[i] = 0;
+    /* Dense/cold refreshes retain the original ascending byte scan. */
+    if (indexed && e->dirty_count <= 16u && e->constants.count >= 16u &&
+        e->dirty_count * 2u <= e->constants.count) {
+        ++cache->sparse_decodes;
+        cache->dirty_slots_skipped += e->constants.count - e->dirty_count;
+        for (unsigned w = 0; w < RSX_FP_DIRTY_MASK_WORDS; ++w) {
+            uint32_t bits = e->dirty_mask.words[w];
+            while (bits) {
+                const u32 i = w * 32u + rsx_fp_dirty_mask_first(bits);
+                rsx_fp_metadata_decode_one(e, i);
+                bits &= bits - 1u;
+            }
+        }
+    } else {
+        for (u32 i = 0; i < e->constants.count; ++i) {
+            if (!e->dirty[i]) continue;
+            rsx_fp_metadata_decode_one(e, i);
+        }
     }
+    if (indexed) memset(&e->dirty_mask, 0, sizeof(e->dirty_mask));
     cache->decoded_vectors += e->dirty_count;
     e->dirty_count = 0;
 }
@@ -74,7 +102,7 @@ static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* ca
     const u8* code, int need_constants)
 {
     if (!code) return NULL;
-    static int associative = -1, partial_refresh = -1, lazy_constants = -1;
+    static int associative = -1, partial_refresh = -1, lazy_constants = -1, indexed_dirty = -1;
     if (associative < 0) {
         const char* mode = getenv("RSX_FP_METADATA_ASSOC");
         associative = mode && !strcmp(mode, "1");
@@ -82,12 +110,14 @@ static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* ca
         partial_refresh = mode && !strcmp(mode, "1");
         mode = getenv("RSX_FP_METADATA_LAZY_CONSTANTS");
         lazy_constants = mode && !strcmp(mode, "1");
+        mode = getenv("RSX_FP_METADATA_DIRTY_MASK");
+        indexed_dirty = mode && !strcmp(mode, "1");
     }
     const int decode_now = need_constants || !lazy_constants;
     rsx_fp_metadata* e = rsx_fp_metadata_slot(cache, code, associative);
     if (e->bytes && e->source == code) {
         if (!memcmp(e->snapshot, code, e->bytes)) {
-            if (decode_now) rsx_fp_metadata_decode_dirty(cache, e);
+            if (decode_now) rsx_fp_metadata_decode_dirty(cache, e, indexed_dirty);
             return e;
         }
 
@@ -104,16 +134,17 @@ static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* ca
         }
         if (i == e->constants.count &&
             !memcmp(e->snapshot + start, captured + start, e->bytes - start)) {
-            if (!partial_refresh) rsx_fp_metadata_mark_all(e);
+            if (!partial_refresh) rsx_fp_metadata_mark_all(e, indexed_dirty);
             else for (i = 0; i < e->constants.count; ++i) {
                 const u32 off = e->offsets[i];
                 if (!e->dirty[i] && memcmp(e->snapshot + off, captured + off, 16u)) {
                     e->dirty[i] = 1;
                     ++e->dirty_count;
+                    if (indexed_dirty) rsx_fp_dirty_mask_mark(&e->dirty_mask, i);
                 }
             }
             memcpy(e->snapshot, captured, e->bytes);
-            if (decode_now) rsx_fp_metadata_decode_dirty(cache, e);
+            if (decode_now) rsx_fp_metadata_decode_dirty(cache, e, indexed_dirty);
             else if (e->dirty_count) ++cache->deferred_refreshes;
             return e;
         }
@@ -135,8 +166,8 @@ static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* ca
     e->constants.count = count;
     memcpy(e->offsets, offsets, count * sizeof(offsets[0]));
     memcpy(e->snapshot, captured, bytes);
-    rsx_fp_metadata_mark_all(e);
-    if (decode_now) rsx_fp_metadata_decode_dirty(cache, e);
+    rsx_fp_metadata_mark_all(e, indexed_dirty);
+    if (decode_now) rsx_fp_metadata_decode_dirty(cache, e, indexed_dirty);
     else if (count) ++cache->deferred_refreshes;
     return e;
 }

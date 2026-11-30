@@ -777,10 +777,23 @@ if(PS3RECOMP_BUILD_TESTS)
                 add_test(NAME rsx_fp_metadata_${_assoc}_${_partial}_${_lazy}
                     COMMAND test_rsx_fp_metadata_assoc)
                 set_tests_properties(rsx_fp_metadata_${_assoc}_${_partial}_${_lazy} PROPERTIES
-                    ENVIRONMENT "RSX_FP_METADATA_ASSOC=${_assoc};RSX_FP_METADATA_PARTIAL_REFRESH=${_partial};RSX_FP_METADATA_LAZY_CONSTANTS=${_lazy}")
+                    ENVIRONMENT "RSX_FP_METADATA_ASSOC=${_assoc};RSX_FP_METADATA_PARTIAL_REFRESH=${_partial};RSX_FP_METADATA_LAZY_CONSTANTS=${_lazy};RSX_FP_METADATA_DIRTY_MASK=0")
+                add_test(NAME rsx_fp_metadata_${_assoc}_${_partial}_${_lazy}_indexed
+                    COMMAND test_rsx_fp_metadata_assoc)
+                set_tests_properties(rsx_fp_metadata_${_assoc}_${_partial}_${_lazy}_indexed PROPERTIES
+                    ENVIRONMENT "RSX_FP_METADATA_ASSOC=${_assoc};RSX_FP_METADATA_PARTIAL_REFRESH=${_partial};RSX_FP_METADATA_LAZY_CONSTANTS=${_lazy};RSX_FP_METADATA_DIRTY_MASK=1")
             endforeach()
         endforeach()
     endforeach()
+
+    add_executable(test_rsx_fp_dirty_mask libs/video/tests/test_rsx_fp_dirty_mask.c)
+    target_include_directories(test_rsx_fp_dirty_mask PRIVATE libs/video)
+    if(MSVC)
+        target_compile_options(test_rsx_fp_dirty_mask PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_fp_dirty_mask PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_fp_dirty_mask COMMAND test_rsx_fp_dirty_mask)
 
     add_executable(test_rsx_raw_frequency libs/video/tests/test_rsx_raw_frequency.c)
     target_include_directories(test_rsx_raw_frequency PRIVATE libs/video)

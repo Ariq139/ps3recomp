@@ -209,6 +209,19 @@ the original lookup. The new runtime and game dispatcher must be built
 together. Default off; evaluate actual overlay-active dispatch frequency
 and normal-mode frame times before enabling it by default.
 
+## Opt-in fragment constant dirty mask
+
+`RSX_FP_METADATA_DIRTY_MASK=1` adds a 16-byte index to the original dirty
+bytes. For a bank of at least 16 inline constants with at most 16 dirty
+vectors and at least half the slots clean, visit only the set bits in
+ascending order. Small or dense banks retain the original scan; code-only
+deferred refreshes, constant decode order, exact program-byte validation,
+nonfinite sanitization and code-layout rebuilds are unchanged.
+`PERF-FP-DIRTY` reports sparse decodes and clean constant slots skipped.
+Defaults off. The synthetic mark/visit benchmark does not include the
+program validation or actual floating-point decode; use real frame-time
+measurements before adopting a new default.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
