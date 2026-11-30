@@ -28,17 +28,20 @@ static inline void p5_set_host_optimization_defaults(void)
     p5_set_env_default("SPURS_JQ_SHARE_IMAGES", "1");
     p5_set_env_default("RSX_D3D12_SAMPLER_KEY_CACHE", "1");
     p5_set_env_default("RSX_D3D12_INDEX_CACHE", "1");
+    p5_set_env_default("RSX_SPLIT_VP_SNAPSHOT", "1");
     /* These only take effect if the optional live-draw renderer is selected. */
     p5_set_env_default("RSX_LIVE_INDEX_CACHE", "1");
     p5_set_env_default("RSX_LIVE_FP_CONSTANT_REUSE", "1");
 #endif
     fprintf(stderr,
         "[host-opt] SPURS_JQ_SHARE_IMAGES=%s RSX_D3D12_SAMPLER_KEY_CACHE=%s "
-        "RSX_D3D12_INDEX_CACHE=%s RSX_LIVE_DRAW=%s RSX_LIVE_INDEX_CACHE=%s "
+        "RSX_D3D12_INDEX_CACHE=%s RSX_SPLIT_VP_SNAPSHOT=%s "
+        "RSX_LIVE_DRAW=%s RSX_LIVE_INDEX_CACHE=%s "
         "RSX_LIVE_FP_CONSTANT_REUSE=%s\n",
         p5_env_value("SPURS_JQ_SHARE_IMAGES"),
         p5_env_value("RSX_D3D12_SAMPLER_KEY_CACHE"),
         p5_env_value("RSX_D3D12_INDEX_CACHE"),
+        p5_env_value("RSX_SPLIT_VP_SNAPSHOT"),
         p5_env_value("RSX_LIVE_DRAW"),
         p5_env_value("RSX_LIVE_INDEX_CACHE"),
         p5_env_value("RSX_LIVE_FP_CONSTANT_REUSE"));

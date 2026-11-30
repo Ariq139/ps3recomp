@@ -6217,8 +6217,8 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     enum { bank_bytes = RSX_MAX_VERTEX_CONSTANTS * 16 };
     _Static_assert(bank_bytes == RSX_CONSTANT_BANK_BYTES, "constant bank size");
     /* The FIFO serializes its state and draw callback under s_gcm_fifo_lock.
-     * Keep the early contiguous capture as a default-off A/B fallback for
-     * other callers until runtime equivalence has been established. */
+     * The P5 runners enable split recording; other callers retain the early
+     * contiguous capture unless they explicitly enable the split path. */
     static int split_mode = -1;
     if (split_mode < 0) {
         const char* e = getenv("RSX_SPLIT_VP_SNAPSHOT");
@@ -6338,7 +6338,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     memcpy(tail + 2u * 16u, &st->transform_branch_bits, sizeof(st->transform_branch_bits));
     u8* upload = (u8*)s_d3d.vp_cb_mapped + (u64)s_d3d.vp_parity * MAX_DRAWS * VP_CB_STRIDE;
     dr->vp_cb_slot = split_mode
-        ? rsx_constant_snapshot_record_parts(&s_vp_cb_cache, bank, tail, slot, upload)
+        ? rsx_constant_snapshot_record_split(&s_vp_cb_cache, bank, snapshot, slot, upload)
         : rsx_constant_snapshot_record(&s_vp_cb_cache, snapshot, slot, upload);
 
 }

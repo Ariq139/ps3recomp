@@ -5,8 +5,11 @@ writes `xrd664.exe` and uses `XRD664` as its default window title. Its guest
 PS3 title ID remains `TEST00000`.
 
 The P5 runners enable the reviewed SPURS shared-image path and D3D12 sampler
-and resident-cache indexes by default. Explicit environment values still win,
-including `0`. The live-draw cache flags default to `1`, but only take effect
+and resident-cache indexes by default. Split vertex-constant snapshot recording
+(`RSX_SPLIT_VP_SNAPSHOT=1`) also defaults on for both P5 targets: reuse avoids
+copying the 8 KiB bank, and changed snapshots retain the contiguous upload.
+Explicit environment values still win, including `RSX_SPLIT_VP_SNAPSHOT=0`
+for the original early contiguous capture. The live-draw cache flags default to `1`, but only take effect
 when the optional `RSX_LIVE_DRAW` renderer is explicitly enabled; the P5 helper
 does not enable that renderer. SSE2 texture decoding is selected automatically
 on x64. IPO and PGO remain opt-in, independent of `P5_SPU_AVX2` and the

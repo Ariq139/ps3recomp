@@ -521,6 +521,11 @@ endif()
 # ---------------------------------------------------------------------------
 if(PS3RECOMP_BUILD_TESTS)
     include(CTest)
+    add_executable(test_p5_host_optimization_defaults
+        tests/test_p5_host_optimization_defaults.cpp)
+    target_compile_definitions(test_p5_host_optimization_defaults PRIVATE
+        PS3RECOMP_P5_HOST_OPTIMIZATION_DEFAULTS=1)
+    add_test(NAME p5_host_optimization_defaults COMMAND test_p5_host_optimization_defaults)
     if(WIN32)
         add_executable(test_spu_lockline_srw runtime/spu/tests/test_spu_lockline_srw.c)
         target_include_directories(test_spu_lockline_srw PRIVATE include)
