@@ -73,3 +73,31 @@ existing depth attachments needed by the frame before allocating new ones,
 and suppress stencil clears on D16 targets. The portable depth fixture
 checks grouping, format/pitch separation, max dimensions, serial selection,
 capacity and D16 clear masks. It does not execute D3D12 command lists.
+
+## Mipmap uploads and aligned texture footprints
+
+The default still uploads only the base level, but now uses D3D12
+GetCopyableFootprints for valid subresource placement (including small cube
+faces), allocates sufficient staging space and does not reuse an uninitialized
+texture after a failed allocation/map.
+
+Test separately in a fresh PowerShell session:
+
+    $env:RSX_D3D12_MIPMAPS = "1"
+    .\Persona5.exe
+
+The experimental mode uploads the declared mip chain up to the actual
+texture dimensions, including every cube face. The existing texture layout
+and decoder handle compressed, packed, pitched and swizzled formats. SRVs
+expose all uploaded levels. Multi-level uploads use exact source snapshots
+automatically so a rewrite of a lower mip cannot hit an unchanged base-level
+checksum; the existing 128 MiB cap applies. An unavailable snapshot means
+no reuse. An unreadable source chain is rejected, not read beyond its mapped
+pages. Use TEX_UPLOAD_FAILDBG=32 to diagnose missing textures. More than one
+level increases upload, memory and validation costs; measure independently.
+This does not implement mip generation for render-target aliases or additional
+sampler/LOD semantics. No GPU gameplay validation yet.
+
+Portable mip-plan tests cover pitched source spans, cube alignment, overflow,
+tiny BC copy placements, overlap, and row-pitch bounds. Windows integration
+still needs a successful build and scene comparison.

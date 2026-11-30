@@ -406,6 +406,8 @@ jobs:
           /tmp/test_texture_snapshot
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=c17 -O2 -UNDEBUG -Wall -Wextra -Werror -o /tmp/test_d3d12_depth_layout libs/video/tests/test_d3d12_depth_layout.c
           /tmp/test_d3d12_depth_layout
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=c17 -O2 -UNDEBUG -Wall -Wextra -Werror -o /tmp/test_d3d12_mip_plan libs/video/tests/test_d3d12_mip_plan.c
+          /tmp/test_d3d12_mip_plan
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_primitives libs/video/tests/test_rsx_primitives.c
           /tmp/test_rsx_primitives
           # The fragment-program decoder on its own: the word swap, source

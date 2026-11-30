@@ -28,6 +28,7 @@
 #include "rsx_vp_decompiler.h"
 #include "rsx_texture_layout.h"
 #include "rsx_texture_snapshot.h"
+#include "rsx_d3d12_mip_plan.h"
 #include "rsx_d3d12_depth_layout.h"
 #include "../input/cellKb.h"
 #include "../input/cellMouse.h"
@@ -323,6 +324,9 @@ typedef struct {
 typedef struct {
     ID3D12Resource* res;
     ID3D12Resource* up[FRAME_COUNT]; /* upload buffers are submission-slot local */
+    u64 up_bytes[FRAME_COUNT];
+    u32 resource_mips;
+    int uploaded; /* valid contents in shader-read state */
     u32 off, w, h, fmt, pitch, mips; /* current contents (resource reused when dims match) */
     DXGI_FORMAT dxgi; /* decoded host format used by both pixel and vertex SRVs */
     u32 csum;           /* sparse checksum of the source bytes last uploaded */
@@ -5315,7 +5319,7 @@ static inline int vp_tex_cache_match(rsx_tex_cache_mode mode, u32 slot,
     u32* checked_off, u32* checked_size, u32* checked_csum, int* checked_valid)
 {
     const VPTexSlot* c = &s_d3d.vp_tex[slot];
-    if (mode == RSX_TEX_CACHE_BYPASS) return 0;
+    if (!c->uploaded || mode == RSX_TEX_CACHE_BYPASS) return 0;
     if (mode == RSX_TEX_CACHE_EXACT) {
         const rsx_tex_snapshot* snapshot = &s_vp_tex_snapshots[slot];
         if (!snapshot->bytes || snapshot->face_bytes != face_bytes ||
@@ -5325,7 +5329,7 @@ static inline int vp_tex_cache_match(rsx_tex_cache_mode mode, u32 slot,
             return 1;
         /* For 2D textures, report disagreement with the legacy sparse
          * checksum; a cube's old checksum also covers mip gaps. */
-        if (faces == 1u && tex_csum(vm + c->off, face_bytes) == c->csum) {
+        if (faces == 1u && nb == face_bytes && tex_csum(vm + c->off, nb) == c->csum) {
             static int n;
             if (PS3_LOG_FIRST(n, 32))
                 fprintf(stderr, "[TEXEXACT] rejected sparse hit key=0x%08X source=0x%08X bytes=%u slot=%u\n",
@@ -5415,6 +5419,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     /* Format class, row sizes and swizzling are RSX semantics: rsx_texture_
      * layout.c owns them so the Metal backend can read a guest texture without
      * re-deriving any of it. Only the DXGI mapping below is ours. */
+    if (w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+        vp_tex_upload_fail("dimensions", off, w, h, fmt, 0);
+        return -1;
+    }
     rsx_tex_layout tl;
     rsx_texture_layout_pitched(fmt, w, h, row_pitch, &tl);
     u32 basef = fmt & 0x9F;              /* still needed for the SRV remap */
@@ -5427,10 +5435,6 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
      * 16-bit colour formats arrive here unpacked to RGBA8, and DEPTH24_D8 as a
      * float. rsx_texture_layout.h says which class each format byte lands in. */
     DXGI_FORMAT dxfmt = vp_tex_dxgi(fmt);
-    /* DXT data is stored as linear 4x4 block rows (compressed formats are
-     * never Morton-swizzled on RSX). Row of blocks = (w/4)*blocksize. */
-    u32 blkrow  = dxt ? tl.row_bytes : 0;
-    u32 blkrows = dxt ? tl.rows      : 0;
     const u32 key_off = off;         /* lookup key: the offset as bound */
     static int cache_mode = -1;
     if (cache_mode < 0) {
@@ -5441,13 +5445,38 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
             fprintf(stderr, "[TEXCACHE] %s diagnostic mode\n",
                     cache_mode == RSX_TEX_CACHE_EXACT ? "exact snapshot" : "no reuse");
     }
-    const rsx_tex_cache_mode mode = (rsx_tex_cache_mode)cache_mode;
-    const u32 face_stride = cube
-        ? rsx_texture_cube_face_stride(fmt, w, h, mips, row_pitch) : tl.face_bytes;
+    static int mipmaps = -1;
+    if (mipmaps < 0) {
+        const char* e = getenv("RSX_D3D12_MIPMAPS");
+        mipmaps = e && !strcmp(e, "1");
+        if (mipmaps) fprintf(stderr, "[TEXMIP] full guest mip-chain uploads enabled\n");
+    }
+    rsx_tex_level levels[RSX_MAX_TEXTURE_LEVELS];
+    const u32 chain_levels = (cube || mipmaps)
+        ? rsx_texture_mip_chain(fmt, w, h, mips, row_pitch, levels) : 1u;
+    if (!cube && !mipmaps) levels[0] = (rsx_tex_level){w, h, 0, tl};
+    const u32 upload_levels = mipmaps ? chain_levels : 1u;
     const u32 faces = cube ? 6u : 1u;
-    const u32 nb = face_stride * faces;
-    const u32 exact_face_bytes = (u64)tl.row_bytes * tl.rows == tl.face_bytes
-        ? tl.face_bytes : 0;
+    u64 total = 0;
+    u32 exact_face_bytes = 0, face_stride = 0, nb = 0;
+    for (u32 level = 0; level < chain_levels; ++level) {
+        const rsx_tex_level* lv = &levels[level];
+        if (!rsx_d3d12_mip_span_add(&total, lv->offset, lv->tl.row_bytes,
+                                   lv->tl.rows, lv->tl.face_bytes)) {
+            vp_tex_upload_fail("mip-source-overflow", off, w, h, fmt, level);
+            return -1;
+        }
+        if (level + 1u == upload_levels) exact_face_bytes = (u32)total;
+    }
+    if (!chain_levels || !upload_levels || !rsx_d3d12_mip_span_finish(total, faces, &face_stride, &nb)) {
+        vp_tex_upload_fail("mip-chain-overflow", off, w, h, fmt, chain_levels);
+        return -1;
+    }
+    /* The legacy checksum is blind to lower 2D mips. Use exact snapshots
+     * for multi-level uploads even without TEX_VALIDATE_EXACT. */
+    const rsx_tex_cache_mode mode = upload_levels > 1u && cache_mode != RSX_TEX_CACHE_BYPASS
+        ? RSX_TEX_CACHE_EXACT : (rsx_tex_cache_mode)cache_mode;
+    if (!cube) nb = tl.face_bytes;
     /* A hint avoids a linear resident-slot search on repeated binds. It never
      * establishes validity: eviction, guest writes, and hash collisions still
      * go through the complete key and source checksum checks below. Store
@@ -5632,36 +5661,67 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
           }
           fprintf(stderr, "[TEXSRC]    data starts at off%+ld (level0=%u bytes)%c",
                   start_delta, w * h * bpp, 10); } } }
+    if (upload_levels > 1u &&
+        !vp_tex_snapshot_readable(vm_base, off, exact_face_bytes, face_stride, faces)) {
+        vp_tex_upload_fail("mip-source-unreadable", off, w, h, fmt, upload_levels);
+        return -1;
+    }
     if (slot < 0) slot = freeslot;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     rsx_tex_snapshot* snapshot = &s_vp_tex_snapshots[slot];
-    /* Invalidate before any possible resource replacement or upload failure. */
-    if (mode == RSX_TEX_CACHE_EXACT)
+    /* A slot may switch between mipmapped (exact) and base-only (sparse)
+     * contents. Never retain a snapshot from its previous texture. */
+    if (snapshot->bytes)
         rsx_tex_snapshot_release(snapshot, &s_vp_tex_snapshot_bytes);
-    /* The upload buffer's rows hold the DECODED image, so they are sized from
-     * dst_row_bytes -- w * bpp is the source row, which is narrower for any
-     * format rsx_texture_decode unpacks. */
-    u32 pitch = (tl.dst_row_bytes + 255) & ~255u;
-    int fresh = 0;
 
-    /* Also recreate when the CUBE-ness changes: a slot holding a 2D texture of
-     * the same dimensions would otherwise be reused with 1 array slice while the
-     * cube path copies 6 subresources and writes a 6x upload buffer -- which
-     * crashes. */
-    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube)) {
-        if (!d3d12_retire_resource(&t->res)) return -1;
-        for (u32 i = 0; i < FRAME_COUNT; i++)
+    D3D12_RESOURCE_DESC td = {0};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = w; td.Height = h;
+    td.DepthOrArraySize = (UINT16)faces;
+    td.MipLevels = (UINT16)upload_levels;
+    td.Format = dxfmt; td.SampleDesc.Count = 1;
+    td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+    /* Ask D3D12 for format-correct footprints, including 512-byte placed
+     * offsets between small cube faces/mips and BC block row dimensions. */
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[6 * RSX_MAX_TEXTURE_LEVELS];
+    UINT rows[6 * RSX_MAX_TEXTURE_LEVELS];
+    UINT64 row_sizes[6 * RSX_MAX_TEXTURE_LEVELS], native_bytes = 0;
+    const u32 subresources = faces * upload_levels;
+    s_d3d.device->lpVtbl->GetCopyableFootprints(s_d3d.device, &td, 0,
+        subresources, 0, footprints, rows, row_sizes, &native_bytes);
+    u64 upload_bytes = 0;
+    if (!native_bytes || native_bytes == UINT64_MAX) {
+        vp_tex_upload_fail("copy-footprints", off, w, h, fmt, upload_levels);
+        return -1;
+    }
+    for (u32 i = 0; i < subresources; ++i) {
+        const rsx_tex_layout* layout = &levels[i % upload_levels].tl;
+        if (rows[i] != layout->rows || row_sizes[i] != layout->dst_row_bytes ||
+            !rsx_d3d12_upload_range(footprints[i].Offset,
+                footprints[i].Footprint.RowPitch, rows[i], row_sizes[i], &upload_bytes)) {
+            vp_tex_upload_fail("copy-footprint-layout", off, w, h, fmt, i);
+            return -1;
+        }
+    }
+    if (native_bytes > upload_bytes) upload_bytes = native_bytes;
+    if (upload_bytes > SIZE_MAX) return -1;
+    const u32 pitch = footprints[0].Footprint.RowPitch;
+
+    if (t->res && (t->w != w || t->h != h || t->fmt != fmt ||
+                   t->cube != cube || t->resource_mips != upload_levels)) {
+        /* Retire old staging before the resource so a partially failed
+         * retirement never leaves a new texture with undersized buffers.
+         * Preserve the original memory policy on shape changes. */
+        for (u32 i = 0; i < FRAME_COUNT; ++i) {
             if (!d3d12_retire_resource(&t->up[i])) return -1;
+            t->up_bytes[i] = 0;
+        }
+        if (!d3d12_retire_resource(&t->res)) return -1;
+        t->uploaded = 0;
     }
     if (!t->res) {
         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC td = {0};
-        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        td.Width = w; td.Height = h;
-        td.DepthOrArraySize = cube ? 6 : 1;   /* cube = 6 array slices */
-        td.MipLevels = 1;
-        td.Format = dxfmt; td.SampleDesc.Count = 1;
-        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         HRESULT hr = s_d3d.device->lpVtbl->CreateCommittedResource(
                 s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
                 D3D12_RESOURCE_STATE_COPY_DEST, NULL,
@@ -5671,30 +5731,37 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
             return -1;
         }
         s_perf_tex_allocs++;
-        fresh = 1;
+        t->uploaded = 0;
+        t->w = w; t->h = h; t->fmt = fmt; t->cube = cube;
+        t->resource_mips = upload_levels;
     }
-
     const u32 upload_slot = (u32)s_d3d.vp_parity;
+    if (t->up[upload_slot] && t->up_bytes[upload_slot] < upload_bytes) {
+        if (!d3d12_retire_resource(&t->up[upload_slot])) return -1;
+        t->up_bytes[upload_slot] = 0;
+    }
     if (!t->up[upload_slot]) {
         D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC bd = {0};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = (u64)pitch * (dxt ? blkrows : h) * (cube ? 6 : 1);
+        bd.Width = upload_bytes;
         bd.Height = 1; bd.DepthOrArraySize = 1;
         bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         HRESULT hr = s_d3d.device->lpVtbl->CreateCommittedResource(
-            s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
-            D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-            &IID_ID3D12Resource, (void**)&t->up[upload_slot]);
+                s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                &IID_ID3D12Resource, (void**)&t->up[upload_slot]);
         if (FAILED(hr)) {
             vp_tex_upload_fail("upload-buffer-create", off, w, h, fmt, (u32)hr);
-            if (fresh) { t->res->lpVtbl->Release(t->res); t->res = NULL; }
             return -1;
         }
+        t->up_bytes[upload_slot] = upload_bytes;
     }
-
     void* mapped = NULL; D3D12_RANGE nr = {0,0};
-    if (FAILED(t->up[upload_slot]->lpVtbl->Map(t->up[upload_slot], 0, &nr, &mapped)) || !mapped) return -1;
+    if (FAILED(t->up[upload_slot]->lpVtbl->Map(t->up[upload_slot], 0, &nr, &mapped)) || !mapped) {
+        vp_tex_upload_fail("upload-map", off, w, h, fmt, upload_slot);
+        return -1;
+    }
     { static int _tp=0; if (d3d12_setting_rtt_dump() && PS3_LOG_FIRST(_tp, 6)) {
         const u8* sp = vm_base + off;
         fprintf(stderr, "[TEXUP] off=0x%X fmt=0x%X row0:", off, fmt);
@@ -5713,7 +5780,6 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     /* Cube textures store their 6 faces consecutively. Convert each into its own
      * slice of the upload buffer; the conversion below is unchanged and simply
      * runs once per face with off/mapped rebased. */
-    const u32 _face_rows  = dxt ? blkrows : h;
     /* The face stride is NOT one mip-0 image: RSX stores each cube face as its
      * own complete mip pyramid, so face f starts a whole pyramid (128-byte
      * aligned) in. Assuming mip-0-sized strides made face 1 land inside face 0's
@@ -5737,7 +5803,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
         for (u32 _i = 0; _i < _face_bytes; _i += 97) _s = _s*131 + _p[_i];
         fprintf(stderr, "[CUBEFACE] f=%u off=0x%X bytes=%u bpp=%u swz=%d csum=%08X%c",
                 _f, off, _face_bytes, bpp, swz, _s, 10); }
-    mapped = _map0 + (u64)_f * pitch * _face_rows;
+    mapped = _map0 + footprints[_f * upload_levels].Offset;
     /* Pixel conversion -- deswizzle, channel order, block copy -- is RSX
      * semantics and lives in rsx_texture_layout.c, so a second backend gets
      * it by calling this rather than porting the loops again. */
@@ -5745,6 +5811,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
         ? snapshot->bytes + (size_t)_f * exact_face_bytes : vm_base + off;
     rsx_texture_decode(mapped, pitch, decode_src, w, h, &tl,
                        rsx_texture_argb_is_rgba());
+    for (u32 level = 1; level < upload_levels; ++level) {
+        const rsx_tex_level* lv = &levels[level];
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp = &footprints[_f * upload_levels + level];
+        rsx_texture_decode(_map0 + fp->Offset, fp->Footprint.RowPitch,
+            decode_src + lv->offset, lv->w, lv->h, &lv->tl, rsx_texture_argb_is_rgba());
+    }
 
     /* The diagnostics below only apply to the linear 8-bit case (Bink video
      * planes); they used to sit inside that branch of the conversion. */
@@ -5894,7 +5966,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
                 hd[26]=1; hd[28]=24;
                 fwrite(hd, 1, 54, f);
                 for (int y = (int)h - 1; y >= 0; y--) {
-                    const u8* srow = _map0 + (u64)_face * pitch * _face_rows
+                    const u8* srow = _map0 + footprints[_face * upload_levels].Offset
                                      + (u64)y * pitch;
                     for (u32 x = 0; x < w; x++) {
                         u8 px[3];
@@ -6008,7 +6080,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     off = _off0; mapped = _map0;
     t->up[upload_slot]->lpVtbl->Unmap(t->up[upload_slot], 0, NULL);
 
-    if (!fresh) {   /* reused resource: PSR -> COPY_DEST first */
+    if (t->uploaded) { /* reused initialized resource: PSR -> COPY_DEST */
         D3D12_RESOURCE_BARRIER b = {0};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = t->res;
@@ -6021,14 +6093,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
     dst.pResource = t->res; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.pResource = t->up[upload_slot]; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint.Footprint.Format   = dxfmt;
-    src.PlacedFootprint.Footprint.Width    = w;
-    src.PlacedFootprint.Footprint.Height   = h;
-    src.PlacedFootprint.Footprint.Depth    = 1;
-    src.PlacedFootprint.Footprint.RowPitch = pitch;
-    for (u32 _f = 0; _f < _nfaces; _f++) {
-        dst.SubresourceIndex        = _f;      /* cube face = array slice */
-        src.PlacedFootprint.Offset  = (u64)_f * pitch * _face_rows;
+    for (u32 sub = 0; sub < subresources; ++sub) {
+        dst.SubresourceIndex = sub; /* mip + face * mip count */
+        src.PlacedFootprint = footprints[sub];
         s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
     }
     {
@@ -6050,13 +6117,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
      * = encoded 0x1000 (component 0 in all lanes + always-set bit). ARGB8
      * keeps the identity mapping. */
     sv.Shader4ComponentMapping = d3d12_texture_component_mapping(0, basef);
-    sv.Texture2D.MipLevels = 1;
+    sv.Texture2D.MipLevels = upload_levels;
     D3D12_CPU_DESCRIPTOR_HANDLE sh;
     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &sh);
     sh.ptr += (u64)(1 + slot) * s_d3d.srv_inc;
     if (cube) {
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-        sv.TextureCube.MipLevels = 1;
+        sv.TextureCube.MipLevels = upload_levels;
         sv.TextureCube.MostDetailedMip = 0;
         sv.TextureCube.ResourceMinLODClamp = 0.0f;
     }
@@ -6066,12 +6133,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     t->pitch = row_pitch; t->mips = mips;
     t->dxgi = dxfmt;
     t->cube = cube; t->used = 1;
+    t->uploaded = 1;
     t->last_use = ++s_vp_tex_clock;
     s_perf_tex_uploads++;
     if (mode == RSX_TEX_CACHE_SPARSE)
         t->csum = tex_csum(vm_base + off, nb);
-    else if (mode == RSX_TEX_CACHE_EXACT && snapshot->bytes && faces == 1u)
-        t->csum = tex_csum(snapshot->bytes, exact_face_bytes);
+    else if (mode == RSX_TEX_CACHE_EXACT && snapshot->bytes && faces == 1u && nb == exact_face_bytes)
+        t->csum = tex_csum(snapshot->bytes, nb);
     else
         t->csum = 0;
     if (d3d12_index_cache_enabled()) vp_tex_index_insert((u32)slot, hint_key);
@@ -6687,16 +6755,16 @@ static u32 srv_batch_finish(u32 draw)
 /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
  * heap slot. Used to fill per-draw t0-t15 descriptor windows. */
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
-                         UINT mapping, int cube)
+                         UINT mapping, int cube, u32 mip_levels)
 {
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
     sv.Format = fmt;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = mapping;
-    sv.Texture2D.MipLevels = 1;
+    sv.Texture2D.MipLevels = mip_levels;
     if (cube) {   /* must match the TextureCube declaration in the HLSL */
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-        sv.TextureCube.MipLevels = 1;
+        sv.TextureCube.MipLevels = mip_levels;
         sv.TextureCube.MostDetailedMip = 0;
         sv.TextureCube.ResourceMinLODClamp = 0.0f;
     }
@@ -6718,7 +6786,7 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
 
 static void srv_write(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping)
 {
-    srv_write_ex(heap_slot, res, fmt, mapping, 0);
+    srv_write_ex(heap_slot, res, fmt, mapping, 0, 1);
 }
 
 /* Layout separation is experimental: it prevents incompatible DSV reuse,
@@ -8170,7 +8238,7 @@ static void render_frame_impl(void)
                         DXGI_FORMAT sf = s_d3d.vp_tex[ts].dxgi;
                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
                                   d3d12_texture_component_mapping(dr->tex[_u].ctrl1, _bf),
-                                  _cube);
+                                  _cube, s_d3d.vp_tex[ts].resource_mips);
                         continue;
                     }
                 }
@@ -8226,13 +8294,13 @@ static void render_frame_impl(void)
                     const u32 mapping = d3d12_texture_component_mapping(
                         dr->vtex[_u].ctrl1, bf);
                     srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf, mapping,
-                                 dr->vtex[_u].cube);
+                                 dr->vtex[_u].cube, s_d3d.vp_tex[ts].resource_mips);
                     continue;
                 }
             }
             srv_write_ex(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                          D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                         dr->vtex[_u].cube);
+                         dr->vtex[_u].cube, 1);
         }
         dr->srv_table_draw = srv_batch_finish(_d);
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
