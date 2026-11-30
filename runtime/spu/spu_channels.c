@@ -1963,8 +1963,8 @@ static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa
  * admits NULL only without bounded resident code, whose verification can
  * depend on LS bytes. SPU_DISPATCH_CACHE=shadow still resolves every hit. */
 #include "spu_dcache_policy.h"
-#define SPU_DCACHE_ENTRIES 512u
 static SPU_TLS spu_dcache_ent t_dcache[SPU_DCACHE_ENTRIES];
+static SPU_TLS uint8_t t_dcache_next[SPU_DCACHE_SETS];
 static uint32_t s_dcache_next_id;
 static unsigned long long s_dcache_hits, s_dcache_misses, s_dcache_shadow_bad;
 static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
@@ -1976,6 +1976,8 @@ static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
         m = !e ? 1 : (!strcmp(e, "0") || !strcmp(e, "off")) ? 0 : !strcmp(e, "shadow") ? 2 : 1;
         const char* negative = getenv("SPU_DISPATCH_CACHE_MISSES");
         if (m && negative && !strcmp(negative, "1")) m |= SPU_DCACHE_NEGATIVE;
+        const char* assoc = getenv("SPU_DISPATCH_CACHE_ASSOC");
+        if (m && assoc && !strcmp(assoc, "1")) m |= SPU_DCACHE_ASSOC;
         __atomic_store_n(&s_mode, m, __ATOMIC_RELAXED);
     }
     return m;
@@ -2004,9 +2006,11 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
     /* Read before the resolver walks the registry: an entry is never keyed by
      * a count newer than the registry it saw. */
     const uint32_t rgen = atomic_load_explicit(&s_registry_count, memory_order_acquire);
-    spu_dcache_ent* e = &t_dcache[((lsa >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
+    int hit;
+    spu_dcache_ent* e = spu_dcache_probe(t_dcache, t_dcache_next, c,
+        id, lsa, rgen, mode, &hit);
     const int shadow = (mode & 3) == 2;
-    if (spu_dcache_matches(e, c, id, lsa, rgen, mode)) {
+    if (hit) {
         if (e->reloc) c->reloc_delta = e->reloc_delta;
         if (shadow) {
             __atomic_fetch_add(&s_dcache_hits, 1, __ATOMIC_RELAXED);
@@ -2031,7 +2035,8 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
     const spu_lifted_fn fn = spu_lifted_lookup_full(ctx, lsa, &reloc);
     /* A successful resolution can verify a pending slot; snapshot the
      * residency after it. Negative admission rejects every bounded slot. */
-    spu_dcache_store(e, c, id, lsa, rgen, fn, reloc, mode);
+    if (spu_dcache_store(e, c, id, lsa, rgen, fn, reloc, mode))
+        spu_dcache_note_store(t_dcache, t_dcache_next, e, mode);
     return fn;
 }
 

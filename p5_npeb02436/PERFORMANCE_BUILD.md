@@ -141,6 +141,24 @@ The two switches are independent and default off. Compare `PERF-SRV`,
 capacity. The larger table cache can retain up to 640 references during
 the descriptor prepass; these are released at the existing prepass reset.
 
+## Opt-in SPU lifted dispatch associativity
+
+`SPU_DISPATCH_CACHE_ASSOC=1` changes the existing 512-entry per-thread
+lifted-dispatch cache to 256 two-way sets. Fold upper PC bits into the set
+index and probe the most recent way first; prefer empty or stale-generation
+entries before per-set LRU eviction. Context identity, registry generation,
+resident-code generation, image/overlay/task IDs, relocation, negative
+admission and shadow validation keep their original policies. A declined
+negative store does not change the replacement state. The cache retains its
+512-entry budget and adds 256 bytes of per-thread replacement metadata.
+
+This is separate from the SPU registry victim cache and does not modify the
+musttail dispatcher or bypass its registry diagnostics. Defaults off; use
+`SPU_DISPATCH_CACHE=shadow` with assoc 0/1 to compare the existing
+`[spu-dcache]` hit/miss/mismatch counters. Do not benchmark FPS in shadow
+mode, which deliberately re-resolves hits. Compare normal-mode gameplay
+with the same title, build and scene after shadow validation.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
