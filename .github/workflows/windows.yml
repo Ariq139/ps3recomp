@@ -215,6 +215,10 @@ jobs:
           clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I libs/video /Fe:test_texture_layout.exe libs/video/tests/test_texture_layout.c libs/video/rsx_texture_layout.c
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_texture_layout.exe
+          clang-cl /nologo /W4 /WX /UNDEBUG /Fe:test_texture_snapshot.exe libs/video/tests/test_texture_snapshot.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\test_texture_snapshot.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($LASTEXITCODE -ne 0) { exit 1 }
           clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I libs/video /Fe:test_rsx_primitives.exe libs/video/tests/test_rsx_primitives.c
           if ($LASTEXITCODE -ne 0) { exit 1 }

@@ -27,6 +27,7 @@
 #include "rsx_fp_decompiler.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_texture_layout.h"
+#include "rsx_texture_snapshot.h"
 #include "../input/cellKb.h"
 #include "../input/cellMouse.h"
 #include <stdio.h>
@@ -331,6 +332,11 @@ typedef struct {
     int used;           /* referenced this frame */
     u64 last_use;       /* submission serial, for eviction across batches */
 } VPTexSlot;
+
+/* Debug-only resident level-zero snapshots, outside the hot slot array. */
+#define VP_TEX_SNAPSHOT_BUDGET (128u * 1024u * 1024u)
+static rsx_tex_snapshot s_vp_tex_snapshots[VP_TEX_SLOTS];
+static size_t s_vp_tex_snapshot_bytes;
 /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
  * frame but not for a scene: this title binds ~20 distinct textures per frame,
  * so every draw past the fourth got slot -1 from vp_upload_tex_slot ("out of
@@ -5272,6 +5278,65 @@ static u32 tex_csum(const u8* base, u32 nbytes)
     return h;
 }
 
+/* Exact mode can touch bytes skipped by the old sparse checksum. Check the
+ * entire face span against committed readable host pages before copying. */
+static int vp_tex_snapshot_readable(const u8* vm, u32 off, u32 face_bytes,
+                                    u32 stride, u32 faces)
+{
+    if (!vm || !rsx_tex_snapshot_span(off, face_bytes, stride, faces)) return 0;
+    for (u32 f = 0; f < faces; ++f) {
+        uintptr_t p = (uintptr_t)(vm + (size_t)off + (size_t)f * stride);
+        if (p > UINTPTR_MAX - face_bytes) return 0;
+        const uintptr_t end = p + face_bytes;
+        while (p < end) {
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!VirtualQuery((const void*)p, &mbi, sizeof(mbi)) ||
+                mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD)) return 0;
+            const DWORD protect = mbi.Protect & 0xffu;
+            if (protect != PAGE_READONLY && protect != PAGE_READWRITE &&
+                protect != PAGE_WRITECOPY && protect != PAGE_EXECUTE_READ &&
+                protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY)
+                return 0;
+            const uintptr_t region = (uintptr_t)mbi.BaseAddress;
+            if (region > UINTPTR_MAX - mbi.RegionSize) return 0;
+            const uintptr_t next = region + mbi.RegionSize;
+            if (next <= p) return 0;
+            p = next;
+        }
+    }
+    return 1;
+}
+
+static inline int vp_tex_cache_match(rsx_tex_cache_mode mode, u32 slot,
+    const u8* vm, u32 nb, u32 face_bytes, u32 stride, u32 faces,
+    u32* checked_off, u32* checked_size, u32* checked_csum, int* checked_valid)
+{
+    const VPTexSlot* c = &s_d3d.vp_tex[slot];
+    if (mode == RSX_TEX_CACHE_BYPASS) return 0;
+    if (mode == RSX_TEX_CACHE_EXACT) {
+        const rsx_tex_snapshot* snapshot = &s_vp_tex_snapshots[slot];
+        if (!snapshot->bytes || snapshot->face_bytes != face_bytes ||
+            snapshot->stride != stride || snapshot->faces != faces ||
+            !vp_tex_snapshot_readable(vm, c->off, face_bytes, stride, faces)) return 0;
+        if (rsx_tex_snapshot_matches(snapshot, vm + c->off, face_bytes, stride, faces))
+            return 1;
+        /* For 2D textures, report disagreement with the legacy sparse
+         * checksum; a cube's old checksum also covers mip gaps. */
+        if (faces == 1u && tex_csum(vm + c->off, face_bytes) == c->csum) {
+            static int n;
+            if (PS3_LOG_FIRST(n, 32))
+                fprintf(stderr, "[TEXEXACT] rejected sparse hit key=0x%08X source=0x%08X bytes=%u slot=%u\n",
+                        c->key, c->off, face_bytes, slot);
+        }
+        return 0;
+    }
+    if (!*checked_valid || *checked_off != c->off || *checked_size != nb) {
+        *checked_csum = tex_csum(vm + c->off, nb);
+        *checked_off = c->off; *checked_size = nb; *checked_valid = 1;
+    }
+    return *checked_csum == c->csum;
+}
+
 /* TEX_UPLOAD_FAILDBG=<N>: report why a sampled guest texture could not get an
  * SRV. A NULL descriptor alone cannot distinguish pool pressure from a D3D12
  * allocation or upload failure. */
@@ -5364,11 +5429,22 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     u32 blkrow  = dxt ? tl.row_bytes : 0;
     u32 blkrows = dxt ? tl.rows      : 0;
     const u32 key_off = off;         /* lookup key: the offset as bound */
-    /* Sparse checksum of a texture's source bytes -- enough to notice an
-     * animated surface changing, cheap enough to run on every bind. */
-    /* (portable helper tex_csum() -- see above; a statement-expression macro
-     * here was a GCC/Clang extension MSVC rejects.) */
-    #define TEX_CSUM(base, nbytes) tex_csum((base), (nbytes))
+    static int cache_mode = -1;
+    if (cache_mode < 0) {
+        const char* no = getenv("TEX_NOCACHE");
+        const char* exact = getenv("TEX_VALIDATE_EXACT");
+        cache_mode = rsx_tex_mode(no && atoi(no), exact && !strcmp(exact, "1"));
+        if (cache_mode != RSX_TEX_CACHE_SPARSE)
+            fprintf(stderr, "[TEXCACHE] %s diagnostic mode\n",
+                    cache_mode == RSX_TEX_CACHE_EXACT ? "exact snapshot" : "no reuse");
+    }
+    const rsx_tex_cache_mode mode = (rsx_tex_cache_mode)cache_mode;
+    const u32 face_stride = cube
+        ? rsx_texture_cube_face_stride(fmt, w, h, mips, row_pitch) : tl.face_bytes;
+    const u32 faces = cube ? 6u : 1u;
+    const u32 nb = face_stride * faces;
+    const u32 exact_face_bytes = (u64)tl.row_bytes * tl.rows == tl.face_bytes
+        ? tl.face_bytes : 0;
     /* A hint avoids a linear resident-slot search on repeated binds. It never
      * establishes validity: eviction, guest writes, and hash collisions still
      * go through the complete key and source checksum checks below. Store
@@ -5379,19 +5455,15 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     int checked_valid = 0;
     const u32 hint_key = ((key_off >> 8) ^ (key_off >> 18) ^ w ^ (h << 3)
                          ^ fmt ^ row_pitch ^ (mips << 5) ^ (u32)cube) & 1023u;
-    for (u32 way = 0; way < 4; ++way) {
+    for (u32 way = 0; mode != RSX_TEX_CACHE_BYPASS && way < 4; ++way) {
         if (!slot_hint[hint_key][way]) continue;
         const u32 i = slot_hint[hint_key][way] - 1u;
         VPTexSlot* c = &s_d3d.vp_tex[i];
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
             && c->pitch == row_pitch && c->mips == mips && c->cube == cube) {
-            const u32 nb = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, row_pitch) * 6u
-                                : tl.face_bytes;
-            if (!checked_valid || checked_off != c->off || checked_size != nb) {
-                checked_csum = TEX_CSUM(vm_base + c->off, nb);
-                checked_off = c->off; checked_size = nb; checked_valid = 1;
-            }
-            if (checked_csum == c->csum) {
+            if (vp_tex_cache_match(mode, i, vm_base, nb, exact_face_bytes,
+                                   face_stride, faces, &checked_off, &checked_size,
+                                   &checked_csum, &checked_valid)) {
                 c->used = 1;
                 c->last_use = ++s_vp_tex_clock;
                 s_perf_tex_hits++;
@@ -5399,20 +5471,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
             }
         }
     }
-    if (d3d12_index_cache_enabled()) {
+    if (mode != RSX_TEX_CACHE_BYPASS && d3d12_index_cache_enabled()) {
         for (u32 link = s_d3d.vp_tex_heads[hint_key]; link; link = s_d3d.vp_tex_next[link - 1u]) {
             const u32 i = link - 1u;
             VPTexSlot* c = &s_d3d.vp_tex[i];
             if (!c->res || c->key != key_off || c->w != w || c->h != h ||
                 c->fmt != fmt || c->pitch != row_pitch || c->mips != mips || c->cube != cube)
                 continue;
-            const u32 nb = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, row_pitch) * 6u
-                                : tl.face_bytes;
-            if (!checked_valid || checked_off != c->off || checked_size != nb) {
-                checked_csum = TEX_CSUM(vm_base + c->off, nb);
-                checked_off = c->off; checked_size = nb; checked_valid = 1;
-            }
-            if (checked_csum == c->csum) {
+            if (vp_tex_cache_match(mode, i, vm_base, nb, exact_face_bytes,
+                                   face_stride, faces, &checked_off, &checked_size,
+                                   &checked_csum, &checked_valid)) {
                 c->used = 1;
                 c->last_use = ++s_vp_tex_clock;
                 s_perf_tex_hits++;
@@ -5436,14 +5504,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
              * the already-recorded draw's resource immutable and look for a
              * second slot below; never overwrite a resource referenced by an
              * earlier draw in the current command list. */
-            u32 nb = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, row_pitch) * 6u
-                          : tl.face_bytes;
-            if (!checked_valid || checked_off != c->off || checked_size != nb) {
-                checked_csum = TEX_CSUM(vm_base + c->off, nb);
-                checked_off = c->off; checked_size = nb; checked_valid = 1;
-            }
-            u32 cs = checked_csum;
-            if (cs == c->csum) {
+            if (vp_tex_cache_match(mode, (u32)i, vm_base, nb, exact_face_bytes,
+                                   face_stride, faces, &checked_off, &checked_size,
+                                   &checked_csum, &checked_valid)) {
                 c->used = 1;
                 c->last_use = ++s_vp_tex_clock;
                 s_perf_tex_hits++;
@@ -5451,10 +5514,6 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
                 return i;
             }
             if (c->used) continue;
-            { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
-              if (nocache < 0) { const char* e = getenv("TEX_NOCACHE");
-                                 nocache = e ? atoi(e) : 0; }
-              if (nocache) { slot = i; break; } }
             /* Held from an earlier frame: re-upload only if the guest bytes
              * changed. Most of this scene's textures are static, and converting
              * every one of them every frame was ~70% of the frame's CPU time. */
@@ -5572,6 +5631,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
                   start_delta, w * h * bpp, 10); } } }
     if (slot < 0) slot = freeslot;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
+    rsx_tex_snapshot* snapshot = &s_vp_tex_snapshots[slot];
+    /* Invalidate before any possible resource replacement or upload failure. */
+    if (mode == RSX_TEX_CACHE_EXACT)
+        rsx_tex_snapshot_release(snapshot, &s_vp_tex_snapshot_bytes);
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
@@ -5653,11 +5716,18 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
      * aligned) in. Assuming mip-0-sized strides made face 1 land inside face 0's
      * mip chain -- which is exactly what the dumps showed, every face after the
      * first a progressively smaller copy of the first. */
-    u32 _face_bytes = cube
-        ? rsx_texture_cube_face_stride(fmt, w, h, mips, row_pitch)
-        : tl.face_bytes;
-    const u32 _nfaces     = cube ? 6u : 1u;
+    const u32 _face_bytes = face_stride;
+    const u32 _nfaces = faces;
     const u32 _off0 = off; u8* const _map0 = (u8*)mapped;
+    if (mode == RSX_TEX_CACHE_EXACT &&
+        (!vp_tex_snapshot_readable(vm_base, off, exact_face_bytes, face_stride, faces) ||
+         !rsx_tex_snapshot_capture(snapshot, &s_vp_tex_snapshot_bytes,
+            VP_TEX_SNAPSHOT_BUDGET, vm_base + off, exact_face_bytes, face_stride, faces))) {
+        static int n;
+        if (PS3_LOG_FIRST(n, 16))
+            fprintf(stderr, "[TEXEXACT] snapshot unavailable key=0x%08X bytes=%llu resident=%zu; no reuse\n",
+                    key_off, (unsigned long long)exact_face_bytes * faces, s_vp_tex_snapshot_bytes);
+    }
     for (u32 _f = 0; _f < _nfaces; _f++) {
     off    = _off0 + _f * _face_bytes;
     if (cube && getenv("CUBEDBG")) { u32 _s=0; const u8* _p = vm_base + off;
@@ -5668,7 +5738,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     /* Pixel conversion -- deswizzle, channel order, block copy -- is RSX
      * semantics and lives in rsx_texture_layout.c, so a second backend gets
      * it by calling this rather than porting the loops again. */
-    rsx_texture_decode(mapped, pitch, vm_base + off, w, h, &tl,
+    const u8* decode_src = snapshot->bytes
+        ? snapshot->bytes + (size_t)_f * exact_face_bytes : vm_base + off;
+    rsx_texture_decode(mapped, pitch, decode_src, w, h, &tl,
                        rsx_texture_argb_is_rgba());
 
     /* The diagnostics below only apply to the linear 8-bit case (Bink video
@@ -5993,12 +6065,14 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     t->cube = cube; t->used = 1;
     t->last_use = ++s_vp_tex_clock;
     s_perf_tex_uploads++;
-    { u32 nb = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, row_pitch) * 6u
-                    : tl.face_bytes;
-      t->csum = TEX_CSUM(vm_base + off, nb); }
+    if (mode == RSX_TEX_CACHE_SPARSE)
+        t->csum = tex_csum(vm_base + off, nb);
+    else if (mode == RSX_TEX_CACHE_EXACT && snapshot->bytes && faces == 1u)
+        t->csum = tex_csum(snapshot->bytes, exact_face_bytes);
+    else
+        t->csum = 0;
     if (d3d12_index_cache_enabled()) vp_tex_index_insert((u32)slot, hint_key);
     slot_hint[hint_key][slot_hint_next[hint_key]++ & 3u] = (u32)slot + 1u;
-    #undef TEX_CSUM
     return slot;
 }
 
@@ -11859,6 +11933,7 @@ void rsx_d3d12_backend_shutdown(void)
     }
     for (u32 i = 0; i < VP_TEX_SLOTS; i++) {
         VPTexSlot* t = &s_d3d.vp_tex[i];
+        rsx_tex_snapshot_release(&s_vp_tex_snapshots[i], &s_vp_tex_snapshot_bytes);
         if (t->res) t->res->lpVtbl->Release(t->res);
         for (u32 slot = 0; slot < FRAME_COUNT; slot++)
             if (t->up[slot]) t->up[slot]->lpVtbl->Release(t->up[slot]);
