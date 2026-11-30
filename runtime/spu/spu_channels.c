@@ -170,7 +170,10 @@ int spu_group_was_stopped(spu_context* ctx)
 }
 void spu_check_group_stop(spu_context* ctx)
 {
-    if (spu_group_was_stopped(ctx)) spu_halt(ctx);
+    if (spu_group_was_stopped(ctx)) {
+        extern void spu_halt(spu_context*);
+        spu_halt(ctx);
+    }
 }
 
 /* SPU->PPU outbound-mailbox delivery hook. The SPU writing WrOutMbox /

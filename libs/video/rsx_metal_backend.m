@@ -2018,7 +2018,7 @@ static int ds_slot_for(const rsx_state* st)
     key.depth_test   = (u8)(st->depth_test_enable ? 1 : 0);
     key.depth_mask   = (u8)(st->depth_mask ? 1 : 0);
     key.stencil_test = (u8)(st->stencil_test_enable ? 1 : 0);
-    key.stencil_two_sided = (u8)(st->stencil_two_sided_enable ? 1 : 0);
+    key.stencil_two_sided = (u8)(st->two_sided_stencil ? 1 : 0);
     key.depth_func   = st->depth_func;
     key.stencil_func = st->stencil_func;
     key.stencil_read_mask = st->stencil_func_mask;
@@ -2027,7 +2027,7 @@ static int ds_slot_for(const rsx_state* st)
     key.op_zfail     = st->stencil_op_zfail;
     key.op_zpass     = st->stencil_op_zpass;
     key.back_stencil_func = st->back_stencil_func;
-    key.back_stencil_read_mask = st->back_stencil_func_mask;
+    key.back_stencil_read_mask = st->back_stencil_mask;
     key.back_stencil_write_mask = st->back_stencil_write_mask;
     key.back_op_fail = st->back_stencil_op_fail;
     key.back_op_zfail = st->back_stencil_op_zfail;

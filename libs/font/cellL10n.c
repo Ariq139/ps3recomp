@@ -572,6 +572,7 @@ s32 UTF16Len(const u16* utf16)
  * conversion result values, packed converter IDs, and string-length ABI were
  * checked against cellL10n.h/cpp. The conversion itself uses Win32 or iconv
  * plus this runtime's guest-memory helpers; no RPCS3 function body is copied. */
+#ifdef _WIN32
 static unsigned int l10n_win_codepage(s32 code)
 {
     switch (code) {
@@ -630,6 +631,7 @@ static unsigned int l10n_win_codepage(s32 code)
     default: return 0;
     }
 }
+#endif /* _WIN32 */
 
 #ifndef _WIN32
 static const char* l10n_iconv_encoding(s32 code)

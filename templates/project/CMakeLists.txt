@@ -95,6 +95,9 @@ else()
     # handler cannot silently leave an older registration table in the game.
     file(GLOB_RECURSE PS3RECOMP_HLE_SOURCES CONFIGURE_DEPENDS
         "${PS3RECOMP_DIR}/libs/*.c")
+    string(JOIN "\n" PS3RECOMP_HLE_SOURCE_LIST ${PS3RECOMP_HLE_SOURCES})
+    set(PS3RECOMP_HLE_MANIFEST "${CMAKE_CURRENT_BINARY_DIR}/hle_sources.txt")
+    file(CONFIGURE OUTPUT "${PS3RECOMP_HLE_MANIFEST}" CONTENT "${PS3RECOMP_HLE_SOURCE_LIST}\n")
     add_custom_command(
         OUTPUT "${HLE_NID_TABLE}"
         COMMAND "${Python3_EXECUTABLE}"
@@ -103,6 +106,7 @@ else()
         DEPENDS "${PS3RECOMP_DIR}/tools/gen_hle_nids.py"
                 "${PS3RECOMP_DIR}/tools/nid_database.py"
                 "${PS3RECOMP_DIR}/tools/hle_special_exports.json"
+                "${PS3RECOMP_HLE_MANIFEST}"
                 ${PS3RECOMP_HLE_SOURCES}
         COMMENT "Generating the HLE NID -> handler table")
     message(STATUS "HLE NID table:   generated (every module)")

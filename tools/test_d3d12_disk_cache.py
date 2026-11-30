@@ -31,7 +31,9 @@ class DiskCache(unittest.TestCase):
         start = backend.index('static HRESULT d3d12_pipeline_library_get_or_create(')
         library += backend[start:backend.index('static void d3d12_vp_fp_hash_remove(', start)]
         start = backend.index('static const GUID s_iid_d3d12_device1')
-        guids = backend[start:backend.index('/* Link libraries */', start)]
+        # Extract just the two GUID definitions, not unrelated backend headers.
+        end = backend.index(';', backend.index('static const GUID s_iid_d3d12_pipeline_library', start)) + 1
+        guids = backend[start:end] + '\n'
         workload = (ROOT / 'runtime/spu/spu_workload.c').read_text(encoding='utf-8')
         start = workload.index('uint64_t spu_workload_fingerprint(')
         fingerprint = workload[start:workload.index('/* ---- registry', start)]
