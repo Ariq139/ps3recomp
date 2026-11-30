@@ -28,6 +28,7 @@
 #include "rsx_vp_decompiler.h"
 #include "rsx_texture_layout.h"
 #include "rsx_texture_snapshot.h"
+#include "rsx_d3d12_depth_layout.h"
 #include "../input/cellKb.h"
 #include "../input/cellMouse.h"
 #include <stdio.h>
@@ -221,6 +222,7 @@ typedef struct {
     u32 rt_off;
     int rt_none;            /* CELL_GCM_SURFACE_TARGET_NONE: depth-only pass */
     u32 zeta_off, zeta_ea, zeta_pitch, zeta_format;
+    int zeta_slot; /* resolved at preallocation in layout-aware mode */
                              /* guest depth surface identity at draw time */
     int tex_depth[RSX_TEXTURE_UNITS];
     int vtex_depth[RSX_MAX_VERTEX_TEXTURES];
@@ -3466,6 +3468,7 @@ static void dr_capture_zeta(D3D12DrawRecord* dr, const rsx_state* st)
     dr->zeta_pitch = st ? st->surface_zeta_pitch : 0;
     dr->zeta_format = st ? ((st->surface_format >> 5) & 7u) : 0;
     dr->zeta_ea = 0xFFFFFFFFu;
+    dr->zeta_slot = -1;
     if (!st || !rsx_zeta_format_supported(dr->zeta_format) ||
         !dr->zeta_pitch)
         return;
@@ -6718,9 +6721,34 @@ static void srv_write(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt, UINT 
     srv_write_ex(heap_slot, res, fmt, mapping, 0);
 }
 
+/* Layout separation is experimental: it prevents incompatible DSV reuse,
+ * but does not reinterpret writes between different layouts of guest memory. */
+static int d3d12_depth_layout_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_D3D12_DEPTH_LAYOUT");
+        enabled = e && !strcmp(e, "1");
+        if (enabled) fprintf(stderr, "[ZETA] layout-aware depth cache enabled\n");
+    }
+    return enabled;
+}
+
 static int off_depth_find(u32 ea)
 {
     if (!ea || ea == 0xFFFFFFFFu) return -1;
+    if (d3d12_depth_layout_enabled()) {
+        int best = -1;
+        u64 serial = 0;
+        for (int i = 0; i < MAX_OFF_DEPTHS; ++i) {
+            const OffDepth* d = &s_d3d.off_depth[i];
+            if (d->res && d->ea == ea && rsx_depth_newer(best, serial, d->depth_serial)) {
+                best = i;
+                serial = d->depth_serial;
+            }
+        }
+        return best;
+    }
     static u32 hints[256];
     const u32 key=((ea>>8)^(ea>>16)^ea)&255u;
     const u32 hint=hints[key];
@@ -6728,6 +6756,26 @@ static int off_depth_find(u32 ea)
     for(int i=0;i<MAX_OFF_DEPTHS;++i)
         if(s_d3d.off_depth[i].res && s_d3d.off_depth[i].ea==ea) {hints[key]=(u32)i+1;return i;}
     return -1;
+}
+
+/* Attachment lookup differs from texture-alias lookup: a draw must bind
+ * the layout it requested, even if another layout was written more recently. */
+static int off_depth_find_layout(rsx_depth_key key)
+{
+    if (!d3d12_depth_layout_enabled()) return off_depth_find(key.ea);
+    if (!key.ea || key.ea == 0xFFFFFFFFu) return -1;
+    for (int i = 0; i < MAX_OFF_DEPTHS; ++i) {
+        const OffDepth* d = &s_d3d.off_depth[i];
+        if (d->res && rsx_depth_key_equal(
+                (rsx_depth_key){d->ea, d->pitch, d->zeta_format}, key, 1))
+            return i;
+    }
+    return -1;
+}
+
+static int dr_depth_slot(const D3D12DrawRecord* dr)
+{
+    return d3d12_depth_layout_enabled() ? dr->zeta_slot : off_depth_find(dr->zeta_ea);
 }
 
 static u64 d3d12_next_surface_write_serial(void)
@@ -6757,8 +6805,9 @@ static void d3d12_record_surface_writes(const D3D12DrawRecord* dr)
                 d3d12_mark_color_surface(dr->rt_mrt[m], serial);
         }
         if (dr->clear_flags & (RSX_CLEAR_DEPTH_MASK | RSX_CLEAR_STENCIL_MASK)) {
-            const int slot = off_depth_find(dr->zeta_ea);
-            if (slot >= 0)
+            const int slot = dr_depth_slot(dr);
+            if (slot >= 0 && rsx_depth_clear_mask(dr->clear_flags,
+                    s_d3d.off_depth[slot].zeta_format))
                 s_d3d.off_depth[slot].depth_serial = d3d12_next_surface_write_serial();
         }
         return;
@@ -6771,8 +6820,8 @@ static void d3d12_record_surface_writes(const D3D12DrawRecord* dr)
             d3d12_mark_color_surface(dr->rt_mrt[m], serial);
     }
     if (dr->depth_write) {
-        const int slot = off_depth_find(dr->zeta_ea);
-        if (slot >= 0)
+        const int slot = dr_depth_slot(dr);
+        if (slot >= 0 && (!d3d12_depth_layout_enabled() || dr->depth_test))
             s_d3d.off_depth[slot].depth_serial = d3d12_next_surface_write_serial();
     }
 }
@@ -6827,7 +6876,7 @@ static int dr_reads_active_zeta(const D3D12DrawRecord* dr)
     if (!dr || dr->is_clear || dr->depth_write || dr->stencil.enable ||
         dr->zeta_ea == 0 || dr->zeta_ea == 0xFFFFFFFFu)
         return 0;
-    const int zeta = off_depth_find(dr->zeta_ea);
+    const int zeta = dr_depth_slot(dr);
     if (zeta < 0) return 0;
     for (u32 u = 0; u < RSX_TEXTURE_UNITS; u++)
         if (dr->tex[u].set && dr->tex_depth[u] == zeta &&
@@ -6851,7 +6900,9 @@ static u32 dr_depth_rgba_mask(const D3D12DrawRecord* dr)
             continue;
         const u32 fmt = dr->tex[u].fmt & 0x9Fu;
         if (fmt != 0x85u && fmt != 0x9Eu) continue;
-        if (dr->tex[u].off == dr->zeta_ea && !active_zeta_readable)
+        if ((d3d12_depth_layout_enabled() ? depth == dr_depth_slot(dr)
+                                         : dr->tex[u].off == dr->zeta_ea) &&
+            !active_zeta_readable)
             continue;
         mask |= 1u << u;
     }
@@ -6919,7 +6970,17 @@ static int off_depth_get(u32 ea, u32 w, u32 h, u32 pitch, u32 zeta_format)
     const DXGI_FORMAT dsv_fmt = rsx_zeta_dsv_format(zeta_format);
     const DXGI_FORMAT srv_fmt = zeta_format == 1u
         ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-    int slot = off_depth_find(ea);
+    int slot = off_depth_find_layout((rsx_depth_key){ea, pitch, zeta_format});
+    if (d3d12_depth_layout_enabled() && slot < 0) {
+        const int alias = off_depth_find(ea);
+        if (alias >= 0) {
+            static int n;
+            if (PS3_LOG_FIRST(n, 32))
+                fprintf(stderr, "[ZETA] separate layout ea=0x%08X old=%u/%u new=%u/%u\n",
+                        ea, s_d3d.off_depth[alias].zeta_format,
+                        s_d3d.off_depth[alias].pitch, zeta_format, pitch);
+        }
+    }
     if (slot >= 0) {
         OffDepth* d = &s_d3d.off_depth[slot];
         if (d->w == w && d->h == h && d->pitch == pitch &&
@@ -7838,49 +7899,33 @@ static void render_frame_impl(void)
         }
     }
 
-    /* Collect depth surfaces once. The old code searched all earlier and later
-     * draws for every draw that named a zeta surface, making this pass O(n^2)
-     * in scenes with many batches. Keep the first format and maximum dimensions
-     * and pitch for each address, matching the old selection rules. */
-    typedef struct {
-        u32 ea, w, h, pitch, zeta_format;
-        u32 created;
-    } DepthFrameGroup;
+    /* Group compatible attachments in O(draws). The legacy mode retains
+     * address-only grouping; layout mode also keys on pitch and depth format. */
+    const int strict_depth = d3d12_depth_layout_enabled();
     enum { DEPTH_FRAME_HASH_SIZE = MAX_DRAWS * 2 };
-    static DepthFrameGroup depth_groups[MAX_DRAWS];
+    static rsx_depth_group depth_groups[MAX_DRAWS];
     static u32 depth_group_for_draw[MAX_DRAWS];
     static u32 depth_group_hash[DEPTH_FRAME_HASH_SIZE];
     memset(depth_group_hash, 0, sizeof(depth_group_hash));
     u32 depth_group_count = 0;
     for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[d];
+        dr->zeta_slot = -1;
         depth_group_for_draw[d] = 0xFFFFFFFFu;
         if (!dr->is_vp || dr->zeta_ea == 0xFFFFFFFFu || dr->zeta_ea == 0)
             continue;
+        depth_group_for_draw[d] = rsx_depth_group_add(depth_groups, MAX_DRAWS,
+            &depth_group_count, depth_group_hash, DEPTH_FRAME_HASH_SIZE,
+            (rsx_depth_key){dr->zeta_ea, dr->zeta_pitch, dr->zeta_format},
+            dr->rt_w, dr->rt_h, strict_depth);
+    }
 
-        u32 hash = (dr->zeta_ea * 2654435761u) & (DEPTH_FRAME_HASH_SIZE - 1u);
-        while (depth_group_hash[hash] != 0 &&
-               depth_groups[depth_group_hash[hash] - 1u].ea != dr->zeta_ea)
-            hash = (hash + 1u) & (DEPTH_FRAME_HASH_SIZE - 1u);
-
-        u32 group_index;
-        if (depth_group_hash[hash] == 0) {
-            group_index = depth_group_count++;
-            depth_group_hash[hash] = group_index + 1u;
-            depth_groups[group_index].ea = dr->zeta_ea;
-            depth_groups[group_index].w = dr->rt_w;
-            depth_groups[group_index].h = dr->rt_h;
-            depth_groups[group_index].pitch = dr->zeta_pitch;
-            depth_groups[group_index].zeta_format = dr->zeta_format;
-            depth_groups[group_index].created = 0;
-        } else {
-            group_index = depth_group_hash[hash] - 1u;
-            DepthFrameGroup* group = &depth_groups[group_index];
-            if (dr->rt_w > group->w) group->w = dr->rt_w;
-            if (dr->rt_h > group->h) group->h = dr->rt_h;
-            if (dr->zeta_pitch > group->pitch) group->pitch = dr->zeta_pitch;
-        }
-        depth_group_for_draw[d] = group_index;
+    /* Reserve existing attachments for ALL draws before allocating any new
+     * one. Otherwise an early group could evict a later group's live depth
+     * surface and destroy its contents even though that group uses it. */
+    for (u32 g = 0; g < depth_group_count; ++g) {
+        const int slot = off_depth_find_layout(depth_groups[g].key);
+        if (slot >= 0) s_d3d.off_depth[slot].used = 1;
     }
 
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
@@ -7888,13 +7933,20 @@ static void render_frame_impl(void)
         if (dr->is_vp && dr->rt_off)
             off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt);
         const u32 depth_group = depth_group_for_draw[_d];
-        if (depth_group != 0xFFFFFFFFu &&
-            !depth_groups[depth_group].created &&
-            rsx_zeta_format_supported(depth_groups[depth_group].zeta_format)) {
-            DepthFrameGroup* group = &depth_groups[depth_group];
-            group->created = 1;
-            off_depth_get(group->ea, group->w, group->h, group->pitch,
-                          group->zeta_format);
+        if (depth_group != 0xFFFFFFFFu) {
+            rsx_depth_group* group = &depth_groups[depth_group];
+            if (!group->created && rsx_zeta_format_supported(group->key.format)) {
+                group->created = 1;
+                group->slot = off_depth_get(group->key.ea, group->w, group->h,
+                    group->key.pitch, group->key.format);
+                if (strict_depth && group->slot < 0) {
+                    static int n;
+                    if (PS3_LOG_FIRST(n, 16))
+                        fprintf(stderr, "[ZETA] attachment unavailable ea=0x%08X format=%u pitch=%u; fallback DSV\n",
+                                group->key.ea, group->key.format, group->key.pitch);
+                }
+            }
+            dr->zeta_slot = group->slot;
         }
         for (int _m = 0; _m < 3; _m++)
             if (dr->is_vp && dr->rt_mrt[_m])
@@ -8067,7 +8119,7 @@ static void render_frame_impl(void)
             if (dr->tex[_u].set) {
                 int depth = dr->tex_depth[_u];
                 if (depth >= 0) {
-                    if (depth == off_depth_find(dr->zeta_ea) &&
+                    if (depth == dr_depth_slot(dr) &&
                         !dr_reads_active_zeta(dr))
                         srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                                   D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
@@ -8148,7 +8200,7 @@ static void render_frame_impl(void)
             }
             int depth = dr->vtex_depth[_u];
             if (depth >= 0) {
-                if (depth == off_depth_find(dr->zeta_ea))
+                if (depth == dr_depth_slot(dr))
                     srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                               D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
                 else
@@ -8436,7 +8488,7 @@ static void render_frame_impl(void)
                 int want_none = dr->rt_none;
                 int want_ds = (dr->zeta_ea != 0xFFFFFFFFu && dr->zeta_ea != 0 &&
                                rsx_zeta_format_supported(dr->zeta_format))
-                                  ? off_depth_find(dr->zeta_ea) : -1;
+                                  ? dr_depth_slot(dr) : -1;
                 int want_ds_readonly = !dr->is_clear && want_ds >= 0 &&
                                        dr_reads_active_zeta(dr);
                 /* Remember where geometry actually went: off_rt_find() matches
@@ -8548,10 +8600,12 @@ static void render_frame_impl(void)
                     /* Depth/stencil part: one depth buffer serves every
                      * target, and it is reset whenever the pass switches
                      * targets; a clear inside a pass has to land here. */
-                    if (dr->clear_mask & 0x3u) {
+                    const u32 zmask = rsx_depth_clear_mask(dr->clear_mask,
+                        cur_ds >= 0 ? s_d3d.off_depth[cur_ds].zeta_format : 2u);
+                    if (zmask) {
                         D3D12_CLEAR_FLAGS zf = (D3D12_CLEAR_FLAGS)
-                            (((dr->clear_mask & 0x1u) ? D3D12_CLEAR_FLAG_DEPTH : 0) |
-                             ((dr->clear_mask & 0x2u) ? D3D12_CLEAR_FLAG_STENCIL : 0));
+                            (((zmask & 0x1u) ? D3D12_CLEAR_FLAG_DEPTH : 0) |
+                             ((zmask & 0x2u) ? D3D12_CLEAR_FLAG_STENCIL : 0));
                         s_d3d.cmd_list->lpVtbl->ClearDepthStencilView(s_d3d.cmd_list, active_dsv,
                             zf, dr->clear_z, dr->clear_s, 0, NULL);
                     }

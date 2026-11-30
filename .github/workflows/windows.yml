@@ -219,6 +219,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\test_texture_snapshot.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          clang-cl /nologo /W4 /WX /UNDEBUG /Fe:test_d3d12_depth_layout.exe libs/video/tests/test_d3d12_depth_layout.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\test_d3d12_depth_layout.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($LASTEXITCODE -ne 0) { exit 1 }
           clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I libs/video /Fe:test_rsx_primitives.exe libs/video/tests/test_rsx_primitives.c
           if ($LASTEXITCODE -ne 0) { exit 1 }

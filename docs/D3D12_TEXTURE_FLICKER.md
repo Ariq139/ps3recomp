@@ -48,3 +48,28 @@ is a readability check, not a pin against concurrent unmapping.
 Regression: the portable fixture checks all single-byte mutations in an 8 KiB
 span, cube face gaps, tail bytes, mode precedence, bounds and snapshot budget.
 It does not exercise D3D12 command-list execution or reproduce a title issue.
+
+## Layout-aware depth cache (experimental)
+
+Run a separate A/B test, with texture exact validation and no-reuse disabled:
+
+    $env:RSX_D3D12_DEPTH_LAYOUT = "1"
+    .\Persona5.exe
+
+The default still groups depth attachments by address. With the switch set,
+attachments at the same address but with different depth formats (D16 vs
+D24S8) or pitches are separated, and a draw uses its own preallocated slot.
+Texture alias lookup selects the most recently recorded depth writer at the
+address; allocation order alone does not make a layout newer. The log reports
+a bounded number of layout splits and allocation failures. Pool exhaustion
+still falls back to the legacy DSV, so an attachment-unavailable message
+makes the comparison inconclusive. This is not full memory-alias emulation:
+writes through one layout are not converted into the other layout, overlapping
+address ranges and surface growth/preservation still need work. Prefer scenes
+where the guest clears the new layout before writing it.
+
+Two correctness changes are active regardless of this switch: reserve all
+existing depth attachments needed by the frame before allocating new ones,
+and suppress stencil clears on D16 targets. The portable depth fixture
+checks grouping, format/pitch separation, max dimensions, serial selection,
+capacity and D16 clear masks. It does not execute D3D12 command lists.
