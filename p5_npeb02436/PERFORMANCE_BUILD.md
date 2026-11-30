@@ -59,6 +59,18 @@ fails open. `PERF-SURFACE` reports negative scans avoided / eligible queries
 0 and 1. The switch defaults off until Windows integration and gameplay A/B
 measurements are available.
 
+Set `RSX_D3D12_TEXTURE_PICKER=1` (requires
+`RSX_D3D12_INDEX_CACHE=1`) to use the sorted resident index as the authority
+for sparse-mode misses. Prefer the same first stale matching unused slot;
+otherwise lazily build a heap ordered by empty slot first, then original
+LRU age and slot index. Successful uploads/hits consume slots without
+changing the frozen heap keys. Any failed upload after slot selection
+disables this path until the next submission rebuilds the resident index.
+Exact snapshot and bypass modes retain the original full-scan miss
+selection. No checksum, upload, retirement or texture identity is skipped.
+`PERF-TEXPICKER` reports full miss scans avoided, heap builds, and index
+rebuilds. Defaults off; compare 0/1 in a warmed texture-heavy scene.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary

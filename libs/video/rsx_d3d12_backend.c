@@ -31,6 +31,7 @@
 #include "rsx_d3d12_mip_plan.h"
 #include "rsx_d3d12_depth_layout.h"
 #include "rsx_surface_membership.h"
+#include "rsx_texture_slot_picker.h"
 #include "../input/cellKb.h"
 #include "../input/cellMouse.h"
 #include <stdio.h>
@@ -5295,6 +5296,66 @@ static void vp_tex_index_insert(u32 slot, u32 bucket)
     *link = slot + 1u;
     s_d3d.vp_tex_bucket[slot] = bucket + 1u;
 }
+/* A failed upload can change a slot's resource/shape before committing
+ * its key. Rebuild the index before the next batch in that case; never use
+ * it as an authoritative miss result for the rest of the failed batch. */
+#if VP_TEX_SLOTS > RSX_TEXTURE_SLOT_PICKER_CAPACITY
+#error Texture picker capacity is smaller than the resident pool
+#endif
+static rsx_texture_slot_picker s_vp_tex_picker;
+static int s_vp_tex_picker_built, s_vp_tex_picker_index_valid;
+static u64 s_perf_tex_picker_misses, s_perf_tex_picker_builds, s_perf_tex_picker_rebuilds;
+
+static u32 vp_tex_bucket_key(u32 off, u32 w, u32 h, u32 fmt, u32 pitch, u32 mips, int cube)
+{
+    return ((off >> 8) ^ (off >> 18) ^ w ^ (h << 3)
+            ^ fmt ^ pitch ^ (mips << 5) ^ (u32)cube) & 1023u;
+}
+
+static void vp_tex_picker_begin(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_D3D12_TEXTURE_PICKER");
+        enabled = e && !strcmp(e, "1") && d3d12_index_cache_enabled();
+    }
+    s_vp_tex_picker_built = 0;
+    if (!enabled) return;
+    if (!s_vp_tex_picker_index_valid) {
+        memset(s_d3d.vp_tex_heads, 0, sizeof(s_d3d.vp_tex_heads));
+        memset(s_d3d.vp_tex_next, 0, sizeof(s_d3d.vp_tex_next));
+        memset(s_d3d.vp_tex_bucket, 0, sizeof(s_d3d.vp_tex_bucket));
+        for (u32 i = 0; i < VP_TEX_SLOTS; ++i) {
+            const VPTexSlot* c = &s_d3d.vp_tex[i];
+            if (c->res) vp_tex_index_insert(i, vp_tex_bucket_key(c->key, c->w,
+                c->h, c->fmt, c->pitch, c->mips, c->cube));
+        }
+        s_vp_tex_picker_index_valid = 1;
+        ++s_perf_tex_picker_rebuilds;
+    }
+}
+
+static int vp_tex_picker_select(void)
+{
+    if (!s_vp_tex_picker_built) {
+        rsx_texture_slot_picker_reset(&s_vp_tex_picker);
+        for (u32 i = 0; i < VP_TEX_SLOTS; ++i) {
+            const VPTexSlot* c = &s_d3d.vp_tex[i];
+            if (!c->res || !c->used)
+                rsx_texture_slot_picker_add(&s_vp_tex_picker, i, c->last_use, !c->res);
+        }
+        s_vp_tex_picker_built = 1;
+        ++s_perf_tex_picker_builds;
+    }
+    int i;
+    while ((i = rsx_texture_slot_picker_peek(&s_vp_tex_picker)) >= 0) {
+        const VPTexSlot* c = &s_d3d.vp_tex[i];
+        if (!c->res || !c->used) return i;
+        rsx_texture_slot_picker_pop(&s_vp_tex_picker);
+    }
+    return -1;
+}
+
 static u32 tex_csum(const u8* base, u32 nbytes)
 {
     u32 h = 2166136261u;
@@ -5506,8 +5567,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     static u8 slot_hint_next[1024];
     u32 checked_off = 0, checked_size = 0, checked_csum = 0;
     int checked_valid = 0;
-    const u32 hint_key = ((key_off >> 8) ^ (key_off >> 18) ^ w ^ (h << 3)
-                         ^ fmt ^ row_pitch ^ (mips << 5) ^ (u32)cube) & 1023u;
+    const u32 hint_key = vp_tex_bucket_key(key_off, w, h, fmt, row_pitch, mips, cube);
+    int indexed_stale = -1;
     for (u32 way = 0; mode != RSX_TEX_CACHE_BYPASS && way < 4; ++way) {
         if (!slot_hint[hint_key][way]) continue;
         const u32 i = slot_hint[hint_key][way] - 1u;
@@ -5542,11 +5603,18 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
             }
             /* The old scan would select this stale unused slot; retain that
              * exact replacement choice instead of skipping to a later hit. */
-            if (!c->used) break;
+            if (!c->used) { indexed_stale = (int)i; break; }
         }
     }
     int slot = -1, freeslot = -1;
     int empty_slot = -1;
+    if (mode == RSX_TEX_CACHE_SPARSE && s_vp_tex_picker_index_valid) {
+        /* Sorted bucket lookup found the same first stale unused entry as
+         * the original scan, or proved that no matching resident exists. */
+        slot = indexed_stale;
+        if (slot < 0) freeslot = vp_tex_picker_select();
+        ++s_perf_tex_picker_misses;
+    } else {
     for (int i = 0; i < VP_TEX_SLOTS; i++) {
         VPTexSlot* c = &s_d3d.vp_tex[i];
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
@@ -5581,6 +5649,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
      * first-unused policy continually replaced early entries while leaving
      * later slots empty, causing allocation/decode churn on every batch. */
     if (empty_slot >= 0) freeslot = empty_slot;
+    }
     /* TEX_OFF_BIAS=1: sample the image one whole level-0 BELOW the bound offset.
      * Measured on the Rubber Ducky demo: at the bind offset every texture reads
      * as all-zero, while [off - w*h*bpp, off) holds the image (3800-4160 of 4298
@@ -5688,6 +5757,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
         return -1;
     }
     if (slot < 0) slot = freeslot;
+    /* Every return after this point other than successful publication
+     * leaves the fast miss path disabled until the next batch rebuild. */
+    const int picker_valid_before_upload = s_vp_tex_picker_index_valid;
+    s_vp_tex_picker_index_valid = 0;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     rsx_tex_snapshot* snapshot = &s_vp_tex_snapshots[slot];
     /* A slot may switch between mipmapped (exact) and base-only (sparse)
@@ -6164,6 +6237,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     else
         t->csum = 0;
     if (d3d12_index_cache_enabled()) vp_tex_index_insert((u32)slot, hint_key);
+    s_vp_tex_picker_index_valid = picker_valid_before_upload;
     slot_hint[hint_key][slot_hint_next[hint_key]++ & 3u] = (u32)slot + 1u;
     return slot;
 }
@@ -8132,6 +8206,7 @@ static void render_frame_impl(void)
     /* Rebuild after creation/eviction; do not reuse the pinning snapshot. */
     d3d12_build_surface_membership(color_filter, depth_filter);
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
+    vp_tex_picker_begin();
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
         if (!dr->is_vp) continue;
@@ -9668,6 +9743,11 @@ static void render_frame(void)
                 (unsigned long long)s_perf_surface_depth_queries);
         s_perf_surface_color_queries = s_perf_surface_color_skips = 0;
         s_perf_surface_depth_queries = s_perf_surface_depth_skips = 0;
+        fprintf(stderr, "[PERF-TEXPICKER] %llu full miss scans avoided | %llu heaps built | %llu index rebuilds\n",
+                (unsigned long long)s_perf_tex_picker_misses,
+                (unsigned long long)s_perf_tex_picker_builds,
+                (unsigned long long)s_perf_tex_picker_rebuilds);
+        s_perf_tex_picker_misses = s_perf_tex_picker_builds = s_perf_tex_picker_rebuilds = 0;
         fprintf(stderr, "[PERF-FP-CB] %llu reused snapshots | %llu upload bytes saved\n",
                 (unsigned long long)s_perf_fp_cb_reuses,
                 (unsigned long long)s_perf_fp_cb_saved);
@@ -12309,6 +12389,7 @@ static rsx_backend s_d3d12_backend = {0};
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
+    s_vp_tex_picker_index_valid = s_vp_tex_picker_built = 0;
     s_present_display_id = 0;
     s_d3d.width = width;
     s_d3d.height = height;
