@@ -19,6 +19,7 @@
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
 #include "../../runtime/spu/spu_coherency.h" /* the blit row copy's reservation bookkeeping */
 #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
+#include "rsx_draw_run_extended.h"
 #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
 #include "../../include/ps3emu/guest_host_thread.h" /* the GCM interrupt thread's host stack */
 #include "../../include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE timeline */
@@ -1264,6 +1265,7 @@ static struct {
     u64 since, drain_us, lock_us, wait_since, wait_us;
     u32 drains, sema_polls, sema_waits, refs, draws, copies;
     u64 draw_us, copy_us, copy_bytes;
+    u64 pair_candidates, pair_attempts, pair_hits;
     long long published;
 } s_gcm_perf;
 unsigned long long ps3_qpc_us(void);
@@ -2761,6 +2763,11 @@ void cellGcm_rsx_process_fifo(void)
                 GetCurrentThreadId(), s_gcm_perf.draws, s_gcm_perf.draw_us / 1000.0,
                 s_gcm_perf.copies, (unsigned long long)s_gcm_perf.copy_bytes,
                 s_gcm_perf.copy_us / 1000.0);
+            fprintf(stderr, "[PERF-GCM-PAIR] %llu candidates | %llu complete attempts | %llu accepted pairs\n",
+                (unsigned long long)s_gcm_perf.pair_candidates,
+                (unsigned long long)s_gcm_perf.pair_attempts,
+                (unsigned long long)s_gcm_perf.pair_hits);
+            s_gcm_perf.pair_candidates = s_gcm_perf.pair_attempts = s_gcm_perf.pair_hits = 0;
             s_gcm_perf.draws = s_gcm_perf.copies = 0;
             s_gcm_perf.draw_us = s_gcm_perf.copy_us = s_gcm_perf.copy_bytes = 0;
             s_gcm_perf.since = now;
@@ -2954,6 +2961,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
         const char* e = getenv("GCM_FIFO_HISTORY");
         history = !(e && !strcmp(e, "0"));
         branch_history = history || getenv("GCM_WORD_STATS") || getenv("GCM_CIRCLE_DUMP");
+    }
+    static int pair_enabled = -1;
+    if (pair_enabled < 0) {
+        const char* e = getenv("RSX_RAW_COALESCE_PAIR");
+        pair_enabled = e && !strcmp(e, "1") && !getenv("TCONST_FIFO");
     }
     const int live_draw = rsx_live_draw_enabled();
     const int draw_engine = rsx_draw_engine_enabled();
@@ -3472,13 +3484,53 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         s_fifo_getoff += 4 + count * 4;
                         continue;
                     }
-                    /* Only this already-validated contiguous 3D packet can
-                     * be coalesced. Never cross FIFO headers, page boundaries,
-                     * state changes, other renderers, or per-word diagnostics. */
+                    /* Only already-published contiguous 3D packets may
+                     * coalesce. The opt-in pair path accepts two complete
+                     * matching headers, never state changes or a partial pair. */
                     int try_run = !live_draw && !draw_engine && legacy_state_live &&
                         method_nonincrementing && method == NV4097_DRAW_INDEX_ARRAY &&
-                        count > 1 && rsx_get_backend() &&
-                        rsx_get_backend()->try_draw_indexed_run;
+                        rsx_get_backend() && rsx_get_backend()->try_draw_indexed_run;
+                    if (try_run && pair_enabled && subch == 0 && !history &&
+                        !branch_history && !PS3_FT_ON() && !s_fifo_calloff &&
+                        !post_flip_end && budget > 0 && s_fifo_getoff < put &&
+                        count < RSX_DRAW_PAIR_MAX_WORDS) {
+                        const u64 arg_io = (u64)s_fifo_getoff + 4u;
+                        const u64 page_end = ((u64)(s_fifo_getoff >> 20) + 1u) << 20;
+                        const u64 limit = put < page_end ? put : page_end;
+                        if (arg_io < limit && (u64)dea + limit - arg_io <= 0x100000000ull) {
+                            uint8_t pair[RSX_DRAW_PAIR_MAX_WORDS * 4u];
+                            u32 second_count;
+                            if (s_gcm_perf.on) ++s_gcm_perf.pair_candidates;
+                            const u32 combined = rsx_indexed_packet_pair(vm_base + dea,
+                                (size_t)(limit - arg_io), w, count, pair, &second_count);
+                            if (combined) {
+                                const u32 second_get = s_fifo_getoff + 4u + count * 4u;
+                                const u32 second_end = second_get + 4u + second_count * 4u;
+                                if (gcm_io2ea(second_get) == (u64)dea + count * 4u &&
+                                    gcm_io2ea(second_end - 4u) ==
+                                        (u64)dea + (count + second_count) * 4u &&
+                                    gcm_fifo_method_packet_ready(second_get, put, second_count)) {
+                                    const u64 t = s_gcm_perf.on ? ps3_qpc_us() : 0;
+                                    if (s_gcm_perf.on) ++s_gcm_perf.pair_attempts;
+                                    const u32 used = rsx_try_indexed_draw_run(&s_state, pair, combined);
+                                    if (t) {
+                                        s_gcm_perf.draw_us += ps3_qpc_us() - t;
+                                        if (used) ++s_gcm_perf.draws;
+                                    }
+                                    /* The immutable local pair is prevalidated
+                                     * to have a complete prefix, so the same
+                                     * run selector can return only 0 or all. */
+                                    if (used == combined) {
+                                        if (s_gcm_perf.on) ++s_gcm_perf.pair_hits;
+                                        --budget; /* spend the skipped header */
+                                        s_last_ring_off = second_get + 4u;
+                                        s_fifo_getoff = second_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for (u32 i = 0; i < count; i++) {
                         if (try_run && count - i > 1) {
                             const u64 t = s_gcm_perf.on ? ps3_qpc_us() : 0;

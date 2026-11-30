@@ -268,6 +268,32 @@ limited to stable draw ordering and exact offsets, not a general persistent
 GPU geometry allocator. Defaults off; native fence/graphics integration and
 warm-scene measurements remain required.
 
+## Opt-in cheaper rejection and adjacent-packet coalescing
+
+- `RSX_RAW_COALESCE_PREFLIGHT=1` rejects speculative complete triangle
+  runs before feedback/address scans or shader/slot preparation when
+  the existing raw path is disabled, the required pipeline or attribute
+  is unavailable, or the output cannot fit the current vertex capacity.
+  The ordinary callbacks retain their original fallback. The new
+  `PERF-RAWCOALESCE-REJECT` counters distinguish state, preflight,
+  feedback, preceding partial primitive, address and raw-plan rejection.
+- `RSX_RAW_COALESCE_PAIR=1` extends the existing coalescer to two complete
+  adjacent published nonincrementing DRAW_INDEX_ARRAY headers on subchannel
+  zero, within one mapped IO page and the original 48-word/12,288-element
+  cap. Both packets must end on triangle boundaries; the full index range
+  must be contiguous. No partial pair is accepted. Require no FIFO history,
+  per-word or branch diagnostics, active CALL or post-flip limit, and spend
+  the second header's tick budget. The original RSX and backend checks
+  (including restart, conditional rendering, ZPASS, feedback, mapping,
+  unfinished predecessor and raw-only admission) still apply. A rejected
+  pair leaves both headers for the original per-packet processing.
+  `PERF-GCM-PAIR` counts candidates, complete attempts and accepted pairs.
+
+Both switches default off, and the existing coalescer must be enabled.
+The pair path deliberately does not cross jumps, wraps, state writes,
+other subchannels, diagnostics or arbitrary numbers of headers. Native
+FIFO traces, framebuffer parity and gameplay benchmarks remain required.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
