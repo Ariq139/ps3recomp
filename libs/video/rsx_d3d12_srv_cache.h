@@ -23,16 +23,32 @@ typedef struct {
     rsx_d3d12_cached_srv entries[D3D12_SRV_CACHE_SLOTS];
     int attempted;
     uint64_t creates, copies, hits;
+    uint16_t occupied[D3D12_SRV_CACHE_SLOTS];
+    unsigned occupied_count;
+    int sparse_reset;
+    uint64_t reset_slots;
 } rsx_d3d12_srv_cache;
 
 static inline void rsx_d3d12_srv_cache_reset(rsx_d3d12_srv_cache* cache)
 {
-    for (unsigned i = 0; i < D3D12_SRV_CACHE_SLOTS; i++) {
-        rsx_d3d12_cached_srv* entry = &cache->entries[i];
+    const unsigned count = cache->sparse_reset ? cache->occupied_count : D3D12_SRV_CACHE_SLOTS;
+    cache->reset_slots += count;
+    for (unsigned i = 0; i < count; i++) {
+        rsx_d3d12_cached_srv* entry = &cache->entries[cache->sparse_reset ? cache->occupied[i] : i];
         if (entry->valid && entry->resource)
             entry->resource->lpVtbl->Release(entry->resource);
         entry->valid = 0;
         entry->resource = NULL;
+    }
+    cache->occupied_count = 0;
+}
+
+/* Only change policy after releasing entries tracked under the old mode. */
+static inline void rsx_d3d12_srv_cache_configure(rsx_d3d12_srv_cache* cache, int sparse_reset)
+{
+    if (cache->sparse_reset != !!sparse_reset) {
+        rsx_d3d12_srv_cache_reset(cache);
+        cache->sparse_reset = !!sparse_reset;
     }
 }
 
@@ -86,6 +102,8 @@ static inline void rsx_d3d12_srv_cache_fill(rsx_d3d12_srv_cache* cache,
         if (resource) resource->lpVtbl->AddRef(resource);
         if (entry->valid && entry->resource)
             entry->resource->lpVtbl->Release(entry->resource);
+        if (cache->sparse_reset && !entry->valid)
+            cache->occupied[cache->occupied_count++] = (uint16_t)index;
         device->lpVtbl->CreateShaderResourceView(device, resource, desc, source);
         entry->resource = resource;
         entry->desc = *desc;
@@ -160,14 +178,18 @@ static inline void rsx_d3d12_srv_cache_batch(rsx_d3d12_srv_cache* cache,
  * submission slot retires. This is a bounded recent-table cache, not a
  * lifetime extension for GPU work (the backend owns normal GPU retirement). */
 #define D3D12_SRV_TABLE_RECENT 4u
+#define D3D12_SRV_TABLE_INDEX_SETS 16u
+#define D3D12_SRV_TABLE_INDEX_SLOTS (D3D12_SRV_TABLE_INDEX_SETS * 2u)
 typedef struct {
     rsx_d3d12_srv_request requests[D3D12_SRV_BATCH_MAX];
     uint32_t count, draw;
 } rsx_d3d12_srv_table_entry;
 
 typedef struct {
-    rsx_d3d12_srv_table_entry entries[D3D12_SRV_TABLE_RECENT];
+    rsx_d3d12_srv_table_entry entries[D3D12_SRV_TABLE_INDEX_SLOTS];
     unsigned next, last;
+    uint8_t set_next[D3D12_SRV_TABLE_INDEX_SETS];
+    int indexed;
 } rsx_d3d12_srv_table_cache;
 
 static inline void rsx_d3d12_srv_request_release(rsx_d3d12_srv_request* request)
@@ -185,9 +207,39 @@ static inline void rsx_d3d12_srv_table_entry_reset(rsx_d3d12_srv_table_entry* en
 
 static inline void rsx_d3d12_srv_table_reset(rsx_d3d12_srv_table_cache* cache)
 {
-    for (unsigned i = 0; i < D3D12_SRV_TABLE_RECENT; ++i)
+    const unsigned count = cache->indexed ? D3D12_SRV_TABLE_INDEX_SLOTS : D3D12_SRV_TABLE_RECENT;
+    for (unsigned i = 0; i < count; ++i)
         rsx_d3d12_srv_table_entry_reset(&cache->entries[i]);
     cache->next = cache->last = 0;
+    memset(cache->set_next, 0, sizeof(cache->set_next));
+}
+
+static inline void rsx_d3d12_srv_table_configure(rsx_d3d12_srv_table_cache* cache, int indexed)
+{
+    if (cache->indexed != !!indexed) {
+        rsx_d3d12_srv_table_reset(cache);
+        cache->indexed = !!indexed;
+    }
+}
+
+/* Cheap ordered fingerprint; only a candidate selector. The complete
+ * resource pointers and descriptor bytes remain the equality predicate. */
+static inline unsigned rsx_d3d12_srv_table_set(const rsx_d3d12_srv_request* requests, unsigned count)
+{
+    uint32_t h = 2166136261u ^ count;
+    for (unsigned i = 0; i < count; ++i) {
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* d = &requests[i].desc;
+        uint32_t part = rsx_d3d12_srv_index(requests[i].resource, d);
+        if (d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D)
+            part ^= d->Texture2D.MipLevels * 0x9e3779b1u ^ d->Texture2D.MostDetailedMip;
+        else if (d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE)
+            part ^= d->TextureCube.MipLevels * 0x9e3779b1u ^ d->TextureCube.MostDetailedMip;
+        h = (h ^ part) * 16777619u;
+    }
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    return h & (D3D12_SRV_TABLE_INDEX_SETS - 1u);
 }
 
 static inline int rsx_d3d12_srv_table_match(const rsx_d3d12_srv_table_entry* entry,
@@ -205,6 +257,21 @@ static inline int rsx_d3d12_srv_table_lookup(rsx_d3d12_srv_table_cache* cache,
     const rsx_d3d12_srv_request* requests, unsigned count, uint32_t* draw)
 {
     if (!count || count > D3D12_SRV_BATCH_MAX) return 0;
+    if (cache->indexed) {
+        unsigned i = cache->last;
+        if (!rsx_d3d12_srv_table_match(&cache->entries[i], requests, count)) {
+            const unsigned set = rsx_d3d12_srv_table_set(requests, count);
+            i = set * 2u + (cache->set_next[set] ^ 1u);
+            if (!rsx_d3d12_srv_table_match(&cache->entries[i], requests, count)) {
+                i ^= 1u;
+                if (!rsx_d3d12_srv_table_match(&cache->entries[i], requests, count)) return 0;
+            }
+        }
+        cache->last = i;
+        cache->set_next[i / 2u] = (uint8_t)((i & 1u) ^ 1u);
+        *draw = cache->entries[i].draw;
+        return 1;
+    }
     /* Fast path: the last successful table. Then try non-adjacent tables. */
     for (unsigned probe = 0; probe < D3D12_SRV_TABLE_RECENT; ++probe) {
         const unsigned i = (cache->last + probe) % D3D12_SRV_TABLE_RECENT;
@@ -223,7 +290,13 @@ static inline void rsx_d3d12_srv_table_store(rsx_d3d12_srv_table_cache* cache,
     rsx_d3d12_srv_request* requests, unsigned count, uint32_t draw)
 {
     if (!count || count > D3D12_SRV_BATCH_MAX) return;
-    const unsigned i = cache->next;
+    unsigned i = cache->next;
+    if (cache->indexed) {
+        const unsigned set = rsx_d3d12_srv_table_set(requests, count);
+        const unsigned a = set * 2u, b = a + 1u;
+        i = !cache->entries[a].count ? a : !cache->entries[b].count ? b : a + cache->set_next[set];
+        cache->set_next[set] = (uint8_t)((i & 1u) ^ 1u);
+    }
     rsx_d3d12_srv_table_entry* entry = &cache->entries[i];
     rsx_d3d12_srv_table_entry_reset(entry);
     for (unsigned j = 0; j < count; ++j) {
@@ -233,6 +306,6 @@ static inline void rsx_d3d12_srv_table_store(rsx_d3d12_srv_table_cache* cache,
     entry->count = count;
     entry->draw = draw;
     cache->last = i;
-    cache->next = (i + 1u) % D3D12_SRV_TABLE_RECENT;
+    if (!cache->indexed) cache->next = (i + 1u) % D3D12_SRV_TABLE_RECENT;
 }
 #endif

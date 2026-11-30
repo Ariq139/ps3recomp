@@ -9774,6 +9774,10 @@ static void render_frame(void)
                 (unsigned long long)s_srv_cache.hits,
                 (unsigned long long)s_srv_cache.copies);
         s_srv_cache.creates = s_srv_cache.hits = s_srv_cache.copies = 0;
+        fprintf(stderr, "[PERF-SRV-RESET] %llu descriptor-cache slots visited | %u table cache entries\n",
+                (unsigned long long)s_srv_cache.reset_slots,
+                s_srv_tables.indexed ? D3D12_SRV_TABLE_INDEX_SLOTS : D3D12_SRV_TABLE_RECENT);
+        s_srv_cache.reset_slots = 0;
         fprintf(stderr, "[PERF-DRAW-STATE] %llu PSO binds skipped | %llu SRV binds skipped | %llu SRV tables reused\n",
                 (unsigned long long)s_perf_pso_bind_skips,
                 (unsigned long long)s_perf_srv_bind_skips,
@@ -12445,6 +12449,10 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     rsx_raw_upload_configure(&s_raw_upload_cache,
         raw_cache_slots && !strcmp(raw_cache_slots, "64") ? 64u :
         raw_cache_slots && !strcmp(raw_cache_slots, "32") ? 32u : 16u);
+    const char* srv_sparse_reset = getenv("RSX_D3D12_SRV_SPARSE_RESET");
+    const char* srv_table_index = getenv("RSX_D3D12_SRV_TABLE_INDEX");
+    rsx_d3d12_srv_cache_configure(&s_srv_cache, srv_sparse_reset && !strcmp(srv_sparse_reset, "1"));
+    rsx_d3d12_srv_table_configure(&s_srv_tables, srv_table_index && !strcmp(srv_table_index, "1"));
     s_vp_tex_picker_index_valid = s_vp_tex_picker_built = 0;
     s_present_display_id = 0;
     s_d3d.width = width;

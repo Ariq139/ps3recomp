@@ -121,6 +121,26 @@ register inputs, and the cache is cleared with the table count. The visible
 translations avoided with both cache capacities. Defaults to the original
 one-entry behavior until this experiment is explicitly enabled.
 
+## New opt-in SRV reuse and reset experiments
+
+- `RSX_D3D12_SRV_TABLE_INDEX=1` (with `RSX_D3D12_SRV_BATCH=1`) replaces the
+  four-entry recent table cache with 32 entries across 16 two-way sets.
+  The last-hit check still precedes hashing. The fingerprint is only a
+  selector; complete resource identities and descriptor bytes determine
+  equality. Per-set LRU eviction and reset drop only retained CPU identity
+  references. Existing immutable shader-visible table owners, barriers,
+  feedback copies and normal GPU retirement are unchanged.
+- `RSX_D3D12_SRV_SPARSE_RESET=1` tracks the first fill of each descriptor
+  cache slot, including null descriptors. Reset releases exactly those
+  entries rather than scanning all 2,048 slots. Replacing a valid slot
+  neither duplicates the list nor changes resource reference ownership.
+
+The two switches are independent and default off. Compare `PERF-SRV`,
+`PERF-DRAW-STATE` and `PERF-SRV-RESET` in warmed material-heavy scenes.
+`PERF-SRV-RESET` reports visited descriptor-cache slots and table-cache
+capacity. The larger table cache can retain up to 640 references during
+the descriptor prepass; these are released at the existing prepass reset.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
