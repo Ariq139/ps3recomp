@@ -5,6 +5,7 @@
 
 #define RSX_RAW_UPLOAD_CACHE_SLOTS 16
 #define RSX_RAW_UPLOAD_CACHE_SETS (RSX_RAW_UPLOAD_CACHE_SLOTS / 2u)
+#define RSX_RAW_UPLOAD_CACHE_MAX_SLOTS 64u
 #define RSX_RAW_UPLOAD_CACHE_MAX_BYTES (512u * 1024u)
 typedef struct {
     rsx_raw_vertex_plan plan;
@@ -13,20 +14,43 @@ typedef struct {
     int valid;
 } rsx_raw_upload_entry;
 typedef struct {
-    rsx_raw_upload_entry entries[RSX_RAW_UPLOAD_CACHE_SLOTS];
-    u8 next[RSX_RAW_UPLOAD_CACHE_SETS];
+    rsx_raw_upload_entry entries[RSX_RAW_UPLOAD_CACHE_MAX_SLOTS];
+    u8 next[RSX_RAW_UPLOAD_CACHE_MAX_SLOTS / 2u];
     u64 secondary_hits;
+    u32 slots;
 } rsx_raw_upload_cache;
+
+static inline u32 rsx_raw_upload_slots(const rsx_raw_upload_cache* cache)
+{
+    return cache->slots ? cache->slots : RSX_RAW_UPLOAD_CACHE_SLOTS;
+}
 
 static void rsx_raw_upload_reset(rsx_raw_upload_cache* cache)
 {
-    for (u32 i = 0; i < RSX_RAW_UPLOAD_CACHE_SLOTS; ++i) cache->entries[i].valid = 0;
+    for (u32 i = 0; i < rsx_raw_upload_slots(cache); ++i) cache->entries[i].valid = 0;
     memset(cache->next, 0, sizeof(cache->next));
 }
 static void rsx_raw_upload_destroy(rsx_raw_upload_cache* cache)
 {
-    for (u32 i = 0; i < RSX_RAW_UPLOAD_CACHE_SLOTS; ++i) free(cache->entries[i].snapshot);
+    for (u32 i = 0; i < RSX_RAW_UPLOAD_CACHE_MAX_SLOTS; ++i) free(cache->entries[i].snapshot);
     memset(cache, 0, sizeof(*cache));
+}
+
+/* Configure only at backend initialization / between submissions. Offsets
+ * from the preceding configuration must never survive a capacity change. */
+static inline void rsx_raw_upload_configure(rsx_raw_upload_cache* cache, u32 slots)
+{
+    if (slots != 32u && slots != 64u) slots = RSX_RAW_UPLOAD_CACHE_SLOTS;
+    if (rsx_raw_upload_slots(cache) != slots) rsx_raw_upload_destroy(cache);
+    cache->slots = slots;
+    rsx_raw_upload_reset(cache);
+}
+
+static inline u64 rsx_raw_upload_snapshot_bytes(const rsx_raw_upload_cache* cache)
+{
+    u64 bytes = 0;
+    for (u32 i = 0; i < rsx_raw_upload_slots(cache); ++i) bytes += cache->entries[i].capacity;
+    return bytes;
 }
 
 static inline void rsx_raw_upload_write_packet(const rsx_raw_vertex_plan* plan,
@@ -64,19 +88,24 @@ static inline u32 rsx_raw_upload_hash(const rsx_raw_vertex_plan* plan, u32 index
     return hash;
 }
 
-static inline u32 rsx_raw_upload_set(u32 hash)
+static inline u32 rsx_raw_upload_set_count(u32 hash, u32 slots)
 {
     /* Aligned guest offsets have few useful low bits. Mix high bits before
-     * selecting one of eight sets; the full plan and bytes remain the key. */
+     * selecting a set; the full plan and bytes remain the key. */
     hash ^= hash >> 16;
     hash *= 0x7feb352du;
     hash ^= hash >> 15;
-    return hash & (RSX_RAW_UPLOAD_CACHE_SETS - 1u);
+    return hash & (slots / 2u - 1u);
+}
+
+static inline u32 rsx_raw_upload_set(u32 hash)
+{
+    return rsx_raw_upload_set_count(hash, RSX_RAW_UPLOAD_CACHE_SLOTS);
 }
 
 /* Cache entries refer to immutable upload offsets in the current submission.
  * Replacing an entry frees only CPU identity; never rewrite its old GPU bytes.
- * Two ways share the original 16-entry memory budget. Probe MRU first. */
+ * Two ways share the configured entry budget. Probe MRU first. */
 static inline int rsx_raw_upload_reuse_mode(rsx_raw_upload_cache* cache,
     const rsx_raw_vertex_plan* plan, const u32* vertices, const u32* indices,
     u32 index_count, const u8* guest, u32 offset, void* destination,
@@ -89,10 +118,11 @@ static inline int rsx_raw_upload_reuse_mode(rsx_raw_upload_cache* cache,
         return 0;
     }
     const u32 hash = rsx_raw_upload_hash(plan, index_count);
-    u32 slot = hash % RSX_RAW_UPLOAD_CACHE_SLOTS;
+    const u32 slots = rsx_raw_upload_slots(cache);
+    u32 slot = hash & (slots - 1u);
     u32 set = 0;
     if (associative) {
-        set = rsx_raw_upload_set(hash);
+        set = rsx_raw_upload_set_count(hash, slots);
         const u32 lru = set * 2u + cache->next[set];
         const u32 mru = lru ^ 1u;
         if (rsx_raw_upload_match(&cache->entries[mru], plan, vertices, indices, index_count, guest)) {

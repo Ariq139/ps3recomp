@@ -9748,6 +9748,9 @@ static void render_frame(void)
                 s_perf_raw_reused, s_perf_raw_indexed,
                 (unsigned long long)s_raw_upload_cache.secondary_hits);
         s_raw_upload_cache.secondary_hits = 0;
+        fprintf(stderr, "[PERF-RAW-CAPACITY] %u slots | %llu allocated snapshot bytes\n",
+                rsx_raw_upload_slots(&s_raw_upload_cache),
+                (unsigned long long)rsx_raw_upload_snapshot_bytes(&s_raw_upload_cache));
         fprintf(stderr, "[PERF-RAWFALLBACK] restart GPU %u | disabled %u state %u restart %u shader %u capacity %u small %u frequency %u merge %u alloc %u plan %u\n",
                 s_perf_raw_restart_draws,
                 s_perf_raw_reject[RAW_REJECT_DISABLED], s_perf_raw_reject[RAW_REJECT_STATE],
@@ -12434,6 +12437,10 @@ static rsx_backend s_d3d12_backend = {0};
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
+    const char* raw_cache_slots = getenv("RSX_RAW_UPLOAD_CACHE_SLOTS");
+    rsx_raw_upload_configure(&s_raw_upload_cache,
+        raw_cache_slots && !strcmp(raw_cache_slots, "64") ? 64u :
+        raw_cache_slots && !strcmp(raw_cache_slots, "32") ? 32u : 16u);
     s_vp_tex_picker_index_valid = s_vp_tex_picker_built = 0;
     s_present_display_id = 0;
     s_d3d.width = width;

@@ -80,6 +80,17 @@ falls back to the original scan if disabled or inconsistent.
 `PERF-SAMPLERINDEX` counts indexed lookups, probes and hits. Defaults off
 pending D3D12 builds and warmed-scene A/B measurements.
 
+Set `RSX_RAW_UPLOAD_CACHE_SLOTS=32` or `64` to test larger raw packet
+working sets in D3D12. Unset, 16 and invalid values retain the 16-slot
+mapping. Both direct and associative modes support these sizes; exact
+packet/guest-byte comparisons, submission resets and immutable published
+upload offsets remain unchanged. Allocated CPU snapshots are bounded by
+8/16/32 MiB respectively (lazy allocation, 512 KiB per slot; excluding
+fixed metadata). `PERF-RAW-CAPACITY` reports configured slots and retained
+snapshot bytes. Compare `PERF-RAWREUSE`, vertex time, memory and frame
+times before selecting a larger value; this is a capacity experiment,
+not automatic tuning or a cross-submission GPU buffer cache.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
