@@ -24,6 +24,38 @@ The release-specific native SPU loop is also left off until its exact retail
 source and real capture replay are validated. Record the exact compiler,
 linker, source/lift hashes and configuration with benchmark results.
 
+## SPU registry cache
+
+Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
+registry cache collision, a second per-thread table retains evicted positive
+and negative entries using a different index. The primary hit path, exact
+image/address keys, registration epoch and wildcard precedence are unchanged.
+The default 256-entry table adds approximately 6 KiB per host thread on x64.
+Configure with `-DPS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=OFF` to compare against
+the original cache. Standalone SDK builds keep their existing default (OFF).
+The optional full-key hash mixer remains independent and off by default.
+
+A synthetic registry model on Linux (GCC 14.2, -O3, 32 overlapping images,
+2,097,152 timed lookups per pattern, median of three alternating runs) using
+the production victim helper reduced registry walks from 100% to 0% on
+aligned 1/2 KiB collision traces. A mixed-image trace improved from 21.07 to
+3.36 ns/lookup; a wide random trace improved from 157.48 to 151.67 ns/lookup.
+Dense, cache-friendly and negative-only traces sometimes cost an extra
+0.25-1.04 ns/lookup; the cache is a workload tradeoff, not a universal
+speedup. This is not a P5 frame-time benchmark. Run the included
+`spu_lookup_victim_cache_0/1` CTests and compare real gameplay before merge.
+To reproduce the model benchmark on Linux from the SDK root:
+
+    for mode in 0 1; do
+        cc -std=c17 -O3 -Iruntime/spu -DPS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=$mode \
+            tests/bench/spu/bench_lookup_victim.c -o /tmp/bench-lookup-$mode
+    done
+    /tmp/bench-lookup-0
+    /tmp/bench-lookup-1
+
+The output columns are workload, ns/lookup, registry-walk fraction and
+result checksum. Compare checksums as well as timings; alternate run order.
+
 ## IPO
 
 Configure the usual P5 build with -DP5_ENABLE_IPO=ON. CMake checks support

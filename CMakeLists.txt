@@ -23,6 +23,8 @@ option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
 option(PS3RECOMP_SPU_LOCKLINE_SRW "Use a native parking lock for Windows SPU coherency" OFF)
 option(PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX
     "Mix full SPU lookup keys before selecting cache buckets (experimental)" OFF)
+option(PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
+    "Retain colliding SPU registry cache entries in a victim table" OFF)
 
 # cellFiber switches host contexts with Windows fibers on Windows and the
 # ucontext routines everywhere else. Apple arm64 has a third, opt-in option: a
@@ -168,6 +170,8 @@ if(PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX)
     target_compile_definitions(ps3recomp_runtime PRIVATE
         PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX=1)
 endif()
+target_compile_definitions(ps3recomp_runtime PRIVATE
+    PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=$<BOOL:${PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE}>)
 # cellFiber picks its host context path on this; nothing else reads it.
 if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FIBER_HOST_AARCH64=1)
@@ -526,6 +530,21 @@ if(PS3RECOMP_BUILD_TESTS)
     target_compile_definitions(test_p5_host_optimization_defaults PRIVATE
         PS3RECOMP_P5_HOST_OPTIMIZATION_DEFAULTS=1)
     add_test(NAME p5_host_optimization_defaults COMMAND test_p5_host_optimization_defaults)
+    foreach(_victim_mode IN ITEMS 0 1)
+        add_executable(test_spu_lookup_victim_cache_${_victim_mode}
+            runtime/spu/tests/test_spu_lookup_victim_cache.c)
+        target_include_directories(test_spu_lookup_victim_cache_${_victim_mode} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu")
+        target_compile_definitions(test_spu_lookup_victim_cache_${_victim_mode} PRIVATE
+            PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=${_victim_mode})
+        if(MSVC)
+            target_compile_options(test_spu_lookup_victim_cache_${_victim_mode} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(test_spu_lookup_victim_cache_${_victim_mode} PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME spu_lookup_victim_cache_${_victim_mode}
+            COMMAND test_spu_lookup_victim_cache_${_victim_mode})
+    endforeach()
     if(WIN32)
         add_executable(test_spu_lockline_srw runtime/spu/tests/test_spu_lockline_srw.c)
         target_include_directories(test_spu_lockline_srw PRIVATE include)

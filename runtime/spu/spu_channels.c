@@ -1632,7 +1632,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
  * ===========================================================================*/
 typedef void (*spu_fn)(spu_context*);
 
-typedef struct {
+typedef struct spu_reg_entry {
     uint32_t addr;
     spu_fn   fn;
     int      image_id;   /* which recompiled image this function belongs to */
@@ -1793,13 +1793,13 @@ static inline uint32_t spu_lookup_cache_hash(uint32_t addr, int image_id)
 _Static_assert((PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS &
                (PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS - 1u)) == 0,
                "SPU lookup cache size must be a power of two");
-typedef struct {
-    uint32_t epoch, addr;
-    int image_id;
-    const spu_reg_entry* match;
-} spu_lookup_cache_entry;
+#include "spu_lookup_victim_cache.h"
 static SPU_TLS spu_lookup_cache_entry
     s_lookup_cache[PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS];
+#if PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
+static SPU_TLS spu_lookup_cache_entry
+    s_lookup_victim_cache[PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS];
+#endif
 #endif
 
 spu_fn spu_lookup(uint32_t addr, int image_id)
@@ -1811,11 +1811,19 @@ spu_fn spu_lookup(uint32_t addr, int image_id)
     const uint32_t slot = spu_lookup_cache_hash(addr, image_id) &
                          (PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS - 1u);
     spu_lookup_cache_entry* cache = &s_lookup_cache[slot];
-    if (cache->epoch == epoch && cache->addr == addr &&
-        cache->image_id == image_id) {
+    if (spu_lookup_cache_matches(cache, epoch, addr, image_id)) {
         match = cache->match;
         goto found;
     }
+#if PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
+    const spu_lookup_cache_entry* victim = spu_lookup_victim_probe(
+        s_lookup_victim_cache, PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS - 1u,
+        cache, epoch, addr, image_id);
+    if (victim) {
+        match = victim->match; /* includes cached misses */
+        goto found;
+    }
+#endif
 #endif
     /* First registered match wins, including image-zero wildcards. Cache
      * registry results only; no LS-byte, residency, or SMC check is removed. */
