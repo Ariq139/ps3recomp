@@ -58,6 +58,23 @@ int main(void)
     assert(m && m->hash!=hash && m->constants.count==1);
     n=rsx_fp_metadata_get(&cache,b);
     assert(n && n->hash==hash && n->constants.values[0][0]==0x3e800000u);
-    puts("FP metadata cache validation and collisions passed");
+    /* Multiple inline constants: changing one payload must not change the
+     * other or the instruction hash; a subsequent code change still misses. */
+    static _Alignas(16) u8 pair[64];
+    program(pair, 0x3f000000u);
+    put_word(pair, (4u<<24)|(15u<<9)); /* first instruction is not END */
+    program(pair+32, 0x3e800000u);
+    m=rsx_fp_metadata_get(&cache,pair);
+    assert(m && m->bytes==64 && m->constants.count==2);
+    const u32 pair_hash=m->hash;
+    put_word(pair+48,0x3f800000u);
+    m=rsx_fp_metadata_get(&cache,pair);
+    assert(m && m->hash==pair_hash && m->constants.values[0][0]==0x3f000000u &&
+           m->constants.values[1][0]==0x3f800000u);
+    put_word(pair+16,0x80000000u); /* signed zero must retain its bits */
+    m=rsx_fp_metadata_get(&cache,pair);
+    assert(m && m->hash==pair_hash && m->constants.values[0][0]==0x80000000u &&
+           m->constants.values[1][0]==0x3f800000u);
+    puts("FP metadata cache validation, collisions and partial refresh passed");
     return 0;
 }

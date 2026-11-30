@@ -737,6 +737,29 @@ if(PS3RECOMP_BUILD_TESTS)
     add_test(NAME rsx_constant_snapshot_cache
         COMMAND test_constant_snapshot_cache)
 
+    add_executable(test_rsx_fp_snapshot libs/video/tests/test_rsx_fp_snapshot.c)
+    target_include_directories(test_rsx_fp_snapshot PRIVATE libs/video)
+    add_executable(test_rsx_fp_metadata_assoc
+        libs/video/tests/test_fp_metadata_assoc.c
+        libs/video/rsx_fp_decompiler.c)
+    target_include_directories(test_rsx_fp_metadata_assoc PRIVATE include libs/video)
+    if(MSVC)
+        target_compile_options(test_rsx_fp_snapshot PRIVATE /UNDEBUG)
+        target_compile_options(test_rsx_fp_metadata_assoc PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_fp_snapshot PRIVATE -UNDEBUG)
+        target_compile_options(test_rsx_fp_metadata_assoc PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_fp_snapshot COMMAND test_rsx_fp_snapshot)
+    foreach(_assoc IN ITEMS 0 1)
+        foreach(_partial IN ITEMS 0 1)
+            add_test(NAME rsx_fp_metadata_${_assoc}_${_partial}
+                COMMAND test_rsx_fp_metadata_assoc)
+            set_tests_properties(rsx_fp_metadata_${_assoc}_${_partial} PROPERTIES
+                ENVIRONMENT "RSX_FP_METADATA_ASSOC=${_assoc};RSX_FP_METADATA_PARTIAL_REFRESH=${_partial}")
+        endforeach()
+    endforeach()
+
     add_executable(test_rsx_raw_restart libs/video/tests/test_rsx_raw_restart.c)
     target_include_directories(test_rsx_raw_restart PRIVATE include libs/video)
     if(MSVC)

@@ -233,7 +233,7 @@ typedef struct {
      * DRAW_LIMIT) would otherwise make every surviving draw read some other
      * object's MVP -- silently transforming it somewhere else entirely. */
     u32 cb_slot;
-    u32 vp_cb_slot;
+    u32 vp_cb_slot, fp_cb_slot;
     u32 rt_mrt[3];      /* colour targets B,C,D (MRT1/2/3), 0 = none. Deferred
                          * shading G-buffers write 3-4 targets in one pass. */
     u32 rt_w, rt_h;     /* surface clip dims at record time (offscreen RT size) */
@@ -812,6 +812,11 @@ static u32 s_duck_off = 0;   /* as RESOLVED (what the uploader sees)   */
 #include "rsx_constant_snapshot_cache.h"
 _Static_assert(VP_CB_STRIDE == RSX_CONSTANT_SNAPSHOT_BYTES, "constant cache stride");
 static rsx_constant_snapshot_cache s_vp_cb_cache;
+#include "rsx_fp_snapshot_cache.h"
+_Static_assert(VP_FPCB_STRIDE == RSX_FP_SNAPSHOT_STRIDE, "FP snapshot stride");
+_Static_assert(VP_FP_MAX_CONSTANTS == RSX_FP_SNAPSHOT_MAX_CONSTANTS, "FP snapshot count");
+static rsx_fp_snapshot_cache s_fp_cb_cache;
+static u64 s_perf_fp_cb_reuses, s_perf_fp_cb_saved;
 #include "rsx_d3d12_gpu_timer.h"
 static rsx_d3d12_gpu_timer s_gpu_timer;
 static double s_perf_fence_wait = 0.0;
@@ -2068,6 +2073,7 @@ static int d3d12_acquire_submission_slot(void)
     if (!wait_for_fence_value(target, "submission-slot")) return 0;
     if (target >= s_d3d.last_fence_value) s_gpu_work_pending = 0;
     s_vp_cb_cache.valid = 0;
+    s_fp_cb_cache.valid = 0;
     rsx_raw_upload_reset(&s_raw_upload_cache);
     s_batch_slot_acquired = 1;
     return 1;
@@ -6197,14 +6203,17 @@ static int vp_texture_format_supported(u32 fmt)
 static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
+    if (dr) dr->fp_cb_slot = slot;
     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
     /* Snapshot the same runtime CONST layout emitted by the buffered FP
      * decompiler. Baking these values while hashing only instructions reused
      * stale camera/material/postprocess constants in cached pipelines. */
     if (s_d3d.vp_fpcb_mapped) {
-        float* fp = (float*)((char*)s_d3d.vp_fpcb_mapped
-            + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_FPCB_STRIDE);
+        u8* upload = (u8*)s_d3d.vp_fpcb_mapped +
+            (u64)s_d3d.vp_parity * MAX_DRAWS * VP_FPCB_STRIDE;
+        float* fp = (float*)(upload + (u64)slot * VP_FPCB_STRIDE);
         u32 count = 0;
+        const rsx_fp_metadata* metadata = NULL;
         /* fp_k[]: the program's inline fragment constants, re-read from the
          * guest ucode every draw. The decompiler emits fp_k[i] lookups instead
          * of baking these in as literals, so the compiled shader no longer
@@ -6215,18 +6224,38 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             extern u32 cellGcmResolveLocated(int, u32);
             u32 off = cellGcmResolveLocated((dr->fp_addr & 3u) == 1,
                                              dr->fp_addr & ~3u);
-            const rsx_fp_metadata* metadata = vm_base && off != 0xFFFFFFFFu
+            metadata = vm_base && off != 0xFFFFFFFFu
                 ? rsx_fp_metadata_get(&s_fp_metadata, vm_base + off) : NULL;
-            if (metadata && metadata->constants.count <= VP_FP_MAX_CONSTANTS) {
+            if (metadata && metadata->constants.count <= VP_FP_MAX_CONSTANTS)
                 count = metadata->constants.count;
-                memcpy(fp, metadata->constants.values, count * 16u);
-            }
+            else
+                metadata = NULL;
         }
-        float* alpha = fp + (count ? count : 1u) * 4u;
-        alpha[0] = dr ? dr->alpha_ref : 0.0f;
-        alpha[1] = dr && !d3d_flag_NO_ALPHATEST()
-            ? (float)((dr->alpha_ctl >> 16) & 1u) : 0.0f;
-        alpha[2] = dr ? (float)((dr->alpha_ctl >> 8) & 7u) : 7.0f;
+        const float alpha[3] = {
+            dr ? dr->alpha_ref : 0.0f,
+            dr && !d3d_flag_NO_ALPHATEST()
+                ? (float)((dr->alpha_ctl >> 16) & 1u) : 0.0f,
+            dr ? (float)((dr->alpha_ctl >> 8) & 7u) : 7.0f
+        };
+        static int reuse_fp = -1;
+        if (reuse_fp < 0) {
+            const char* e = getenv("RSX_D3D12_FP_CONSTANT_REUSE");
+            reuse_fp = e && !strcmp(e, "1");
+        }
+        if (reuse_fp && dr && metadata && fp_buffered_constants()) {
+            dr->fp_cb_slot = rsx_fp_snapshot_record(&s_fp_cb_cache, dr->fp_addr,
+                metadata->hash, count, metadata->constants.values, alpha, slot, upload);
+            if (dr->fp_cb_slot != slot) {
+                ++s_perf_fp_cb_reuses;
+                s_perf_fp_cb_saved += count * 16u + sizeof(alpha);
+            }
+        } else {
+            /* Preserve the old publication path for unknown layouts and
+             * literal-constant diagnostics. Never reuse an unknown slot. */
+            s_fp_cb_cache.valid = 0;
+            if (count) memcpy(fp, metadata->constants.values, count * 16u);
+            memcpy(fp + (count ? count : 1u) * 4u, alpha, sizeof(alpha));
+        }
     }
     enum { bank_bytes = RSX_MAX_VERTEX_CONSTANTS * 16 };
     _Static_assert(bank_bytes == RSX_CONSTANT_BANK_BYTES, "constant bank size");
@@ -8880,7 +8909,7 @@ static void render_frame_impl(void)
                 }
                 if (s_d3d.vp_fpcb) {
                     const UINT64 fpcb = s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
-                        + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE;
+                        + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->fp_cb_slot) * VP_FPCB_STRIDE;
                     if (!state_cache || !fpcb_valid || last_fpcb != fpcb) {
                         s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 2, fpcb);
                         if (state_cache) last_fpcb = fpcb;
@@ -9550,6 +9579,10 @@ static void render_frame(void)
                 (unsigned long long)s_perf_srv_bind_skips,
                 (unsigned long long)s_perf_srv_table_hits);
         s_perf_pso_bind_skips = s_perf_srv_bind_skips = s_perf_srv_table_hits = 0;
+        fprintf(stderr, "[PERF-FP-CB] %llu reused snapshots | %llu upload bytes saved\n",
+                (unsigned long long)s_perf_fp_cb_reuses,
+                (unsigned long long)s_perf_fp_cb_saved);
+        s_perf_fp_cb_reuses = s_perf_fp_cb_saved = 0;
         s_perf_fence_wait = 0.0;
         s_perf_fence_calls = s_perf_rt_recreates = s_perf_rt_evicts = 0;
         s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;

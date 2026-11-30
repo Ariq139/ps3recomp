@@ -64,10 +64,19 @@ static const rsx_fp_metadata* rsx_fp_metadata_get(rsx_fp_metadata_cache* cache, 
         }
         if (i == e->constants.count &&
             !memcmp(e->snapshot + start, captured + start, e->bytes - start)) {
-            for (i = 0; i < e->constants.count; ++i)
+            static int partial_refresh = -1;
+            if (partial_refresh < 0) {
+                const char* mode = getenv("RSX_FP_METADATA_PARTIAL_REFRESH");
+                partial_refresh = mode && !strcmp(mode, "1");
+            }
+            for (i = 0; i < e->constants.count; ++i) {
+                const u32 off = e->offsets[i];
+                if (partial_refresh && !memcmp(e->snapshot + off, captured + off, 16u))
+                    continue;
                 for (u32 component = 0; component < 4; ++component)
                     e->constants.values[i][component] = rsx_fp_sanitize_constant_word(
-                        rsx_fp_read_word(captured + e->offsets[i] + component * 4u));
+                        rsx_fp_read_word(captured + off + component * 4u));
+            }
             memcpy(e->snapshot, captured, e->bytes);
             return e;
         }
