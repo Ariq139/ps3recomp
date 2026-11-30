@@ -109,6 +109,18 @@ win; use 0 for each Boolean switch and 16 for the original raw-cache size.
 Other title and standalone SDK defaults are unchanged. The 64-entry choice
 is a requested performance configuration, not a measured optimal size.
 
+## New opt-in sampler translation reuse
+
+`RSX_D3D12_SAMPLER_KEY_RECENT=1` extends the existing
+`RSX_D3D12_SAMPLER_KEY_CACHE=1` from one exact translated key to eight recent
+keys, probing the last hit first. On a miss retain the normal translation
+and sampler table lookup; cache only successful owners in the current
+submission. Full key equality includes all original shadow and sampler
+register inputs, and the cache is cleared with the table count. The visible
+128-table sampler budget is unchanged. `PERF-SAMPLERKEY` counts queries and
+translations avoided with both cache capacities. Defaults to the original
+one-entry behavior until this experiment is explicitly enabled.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary

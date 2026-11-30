@@ -33,6 +33,7 @@
 #include "rsx_surface_membership.h"
 #include "rsx_texture_slot_picker.h"
 #include "rsx_sampler_table_index.h"
+#include "rsx_sampler_draw_cache.h"
 #include "../input/cellKb.h"
 #include "../input/cellMouse.h"
 #include <stdio.h>
@@ -3824,26 +3825,22 @@ static int d3d12_sampler_table_get(const D3D12_SAMPLER_DESC desc[RSX_SAMPLER_TAB
     return 1;
 }
 
-/* Only the registers consumed by sampler translation, including the
- * manual-shadow border path. No guest addresses or pointer-only identity. */
-typedef struct {
-    u64 compare;
-    u8 normal[RSX_TEXTURE_UNITS], shadow[RSX_TEXTURE_UNITS], legacy;
-    u32 filter[RSX_TEXTURE_UNITS], address[RSX_TEXTURE_UNITS],
-        control0[RSX_TEXTURE_UNITS], border[RSX_TEXTURE_UNITS],
-        shadow_enabled[RSX_TEXTURE_UNITS];
-} D3D12SamplerDrawKey;
-static D3D12SamplerDrawKey s_sampler_draw_key;
-static u32 s_sampler_draw_index;
-static int s_sampler_draw_valid;
+_Static_assert(RSX_TEXTURE_UNITS == RSX_SAMPLER_DRAW_UNITS, "Sampler key texture unit count");
+static rsx_sampler_draw_cache s_sampler_draw_cache;
+static u64 s_perf_sampler_key_queries, s_perf_sampler_key_hits;
 
 static int d3d12_sampler_table_for_draw(const D3D12DrawRecord* dr,
                                        const D3D12FPSamplerLayout* layout,
                                        D3D12_GPU_DESCRIPTOR_HANDLE* out)
 {
-    static int cache = -1;
-    if (cache < 0) { const char* e = getenv("RSX_D3D12_SAMPLER_KEY_CACHE"); cache = e && !strcmp(e, "1"); }
-    D3D12SamplerDrawKey key;
+    static int cache = -1, recent = 0;
+    if (cache < 0) {
+        const char* e = getenv("RSX_D3D12_SAMPLER_KEY_CACHE");
+        cache = e && !strcmp(e, "1");
+        e = getenv("RSX_D3D12_SAMPLER_KEY_RECENT");
+        recent = e && !strcmp(e, "1");
+    }
+    rsx_sampler_draw_key key;
     const int use_key = cache && dr && layout;
     if (use_key) {
         memset(&key, 0, sizeof(key));
@@ -3860,13 +3857,18 @@ static int d3d12_sampler_table_for_draw(const D3D12DrawRecord* dr,
             key.shadow_enabled[u] = dr->tex_shadow[u].enabled == 1;
         }
         ID3D12DescriptorHeap* heap = s_d3d.sampler_heap[s_d3d.vp_parity];
-        if (s_sampler_draw_valid && heap && out && s_d3d.sampler_inc &&
-            s_sampler_draw_index < s_d3d.sampler_table_count &&
-            !memcmp(&key, &s_sampler_draw_key, sizeof(key))) {
-            heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, out);
-            out->ptr += (u64)s_sampler_draw_index * RSX_SAMPLER_TABLE_SIZE * s_d3d.sampler_inc;
-            s_d3d.sampler_table_last = s_sampler_draw_index;
-            return 1;
+        if (heap && out && s_d3d.sampler_inc) {
+            const int profile = perf_on();
+            if (profile) ++s_perf_sampler_key_queries;
+            uint32_t owner;
+            if (rsx_sampler_draw_cache_find(&s_sampler_draw_cache, &key,
+                    s_d3d.sampler_table_count, recent, &owner)) {
+                if (profile) ++s_perf_sampler_key_hits;
+                heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, out);
+                out->ptr += (u64)owner * RSX_SAMPLER_TABLE_SIZE * s_d3d.sampler_inc;
+                s_d3d.sampler_table_last = owner;
+                return 1;
+            }
         }
     }
     D3D12_SAMPLER_DESC desc[RSX_SAMPLER_TABLE_SIZE];
@@ -3909,11 +3911,9 @@ static int d3d12_sampler_table_for_draw(const D3D12DrawRecord* dr,
         }
     }
     const int ok = d3d12_sampler_table_get(desc, out);
-    if (use_key && ok) {
-        s_sampler_draw_key = key;
-        s_sampler_draw_index = s_d3d.sampler_table_last;
-        s_sampler_draw_valid = 1;
-    }
+    if (use_key && ok)
+        rsx_sampler_draw_cache_store(&s_sampler_draw_cache, &key,
+            s_d3d.sampler_table_last, recent);
     return ok;
 }
 
@@ -7863,7 +7863,7 @@ static void render_frame_impl(void)
         s_d3d.vb_view.BufferLocation =
             s_d3d.vertex_buffer->lpVtbl->GetGPUVirtualAddress(s_d3d.vertex_buffer)
             + (u64)slot * MAX_VERTICES * VERTEX_STRIDE;
-    s_sampler_draw_valid = 0;
+    rsx_sampler_draw_cache_reset(&s_sampler_draw_cache);
     s_d3d.sampler_table_count = 0;
     if (d3d12_sampler_index_enabled()) rsx_sampler_index_reset(&s_d3d.sampler_index);
     D3D12_SAMPLER_DESC default_sampler_desc[RSX_SAMPLER_TABLE_SIZE];
@@ -9796,6 +9796,10 @@ static void render_frame(void)
                 (unsigned long long)s_perf_sampler_index_probes,
                 (unsigned long long)s_perf_sampler_index_hits);
         s_perf_sampler_index_queries = s_perf_sampler_index_probes = s_perf_sampler_index_hits = 0;
+        fprintf(stderr, "[PERF-SAMPLERKEY] %llu queries | %llu translations avoided\n",
+                (unsigned long long)s_perf_sampler_key_queries,
+                (unsigned long long)s_perf_sampler_key_hits);
+        s_perf_sampler_key_queries = s_perf_sampler_key_hits = 0;
         fprintf(stderr, "[PERF-FP-CB] %llu reused snapshots | %llu upload bytes saved\n",
                 (unsigned long long)s_perf_fp_cb_reuses,
                 (unsigned long long)s_perf_fp_cb_saved);
