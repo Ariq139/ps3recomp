@@ -821,6 +821,8 @@ static u32 s_perf_fence_calls = 0, s_perf_rt_recreates = 0, s_perf_rt_evicts = 0
 static double s_perf_tex = 0.0, s_perf_vtx = 0.0, s_perf_rf = 0.0;
 static double s_perf_record = 0.0, s_perf_pre = 0.0, s_perf_srv = 0.0, s_perf_pso = 0.0;
 static int s_perf_pso_calls = 0, s_perf_pso_miss = 0, s_perf_pso_hashbytes = 0;
+static u64 s_pso_eviction_epoch;
+static u64 s_perf_pso_bind_skips, s_perf_srv_bind_skips, s_perf_srv_table_hits;
 static int s_perf_ps_blob_hits = 0, s_perf_ps_blob_misses = 0;
 static int s_perf_disk_shader_hits = 0, s_perf_disk_shader_misses = 0;
 static int s_perf_disk_pso_hits = 0, s_perf_disk_pso_misses = 0;
@@ -5177,6 +5179,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         s_d3d.vp_fp_next_replace =
             (s_d3d.vp_fp_next_replace + 1) % VP_FP_CACHE;
         d3d12_vp_fp_hash_remove(entry_index);
+        /* Invalidate any recorded binding token before the COM address may
+         * be reused by a later PSO lookup. */
+        ++s_pso_eviction_epoch;
         if (s_d3d.vp_fp[entry_index].pso)
             s_d3d.vp_fp[entry_index].pso->lpVtbl->Release(
                 s_d3d.vp_fp[entry_index].pso);
@@ -6687,23 +6692,18 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
 #include "rsx_d3d12_srv_cache.h"
 static rsx_d3d12_srv_cache s_srv_cache;
 _Static_assert(DRAW_SRV_STRIDE <= D3D12_SRV_BATCH_MAX, "SRV batch capacity");
-static rsx_d3d12_srv_request s_srv_pending[DRAW_SRV_STRIDE], s_srv_previous[DRAW_SRV_STRIDE];
-static u32 s_srv_mask, s_srv_first, s_srv_previous_draw;
-static int s_srv_batch_active, s_srv_previous_valid;
+static rsx_d3d12_srv_request s_srv_pending[DRAW_SRV_STRIDE];
+static rsx_d3d12_srv_table_cache s_srv_tables;
+static u32 s_srv_mask, s_srv_first;
+static int s_srv_batch_active;
 
-static void srv_request_release(rsx_d3d12_srv_request* req)
-{
-    if (req->resource) req->resource->lpVtbl->Release(req->resource);
-    req->resource = NULL;
-}
 static void srv_batch_reset(void)
 {
-    for (u32 i = 0; i < DRAW_SRV_STRIDE; ++i) {
-        srv_request_release(&s_srv_pending[i]);
-        srv_request_release(&s_srv_previous[i]);
-    }
+    for (u32 i = 0; i < DRAW_SRV_STRIDE; ++i)
+        rsx_d3d12_srv_request_release(&s_srv_pending[i]);
+    rsx_d3d12_srv_table_reset(&s_srv_tables);
     s_srv_mask = 0;
-    s_srv_previous_valid = s_srv_batch_active = 0;
+    s_srv_batch_active = 0;
 }
 static void srv_batch_begin(u32 first)
 {
@@ -6718,37 +6718,31 @@ static u32 srv_batch_finish(u32 draw)
     if (!s_srv_batch_active) return draw;
     s_srv_batch_active = 0;
     const u32 full_mask = (1u << DRAW_SRV_STRIDE) - 1u;
-    int same = s_srv_mask == full_mask && s_srv_previous_valid;
-    for (u32 i = 0; same && i < DRAW_SRV_STRIDE; ++i)
-        same = s_srv_pending[i].resource == s_srv_previous[i].resource &&
-            !memcmp(&s_srv_pending[i].desc, &s_srv_previous[i].desc,
-                    sizeof(s_srv_pending[i].desc));
-    if (same) {
-        for (u32 i = 0; i < DRAW_SRV_STRIDE; ++i) srv_request_release(&s_srv_pending[i]);
-        return s_srv_previous_draw;
+    uint32_t owner;
+    if (s_srv_mask == full_mask &&
+        rsx_d3d12_srv_table_lookup(&s_srv_tables, s_srv_pending, DRAW_SRV_STRIDE, &owner)) {
+        for (u32 i = 0; i < DRAW_SRV_STRIDE; ++i)
+            rsx_d3d12_srv_request_release(&s_srv_pending[i]);
+        ++s_perf_srv_table_hits;
+        return owner;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE dst;
     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &dst);
     dst.ptr += (u64)s_srv_first * s_d3d.srv_inc;
-    if (s_srv_mask == full_mask)
+    if (s_srv_mask == full_mask) {
         rsx_d3d12_srv_cache_batch(&s_srv_cache, s_d3d.device, s_d3d.srv_inc,
             dst, s_srv_pending, DRAW_SRV_STRIDE);
-    else {
-        /* Defensive fallback for any future partial table producer. */
+        rsx_d3d12_srv_table_store(&s_srv_tables, s_srv_pending, DRAW_SRV_STRIDE, draw);
+    } else {
+        /* A partial table is never reusable. Release all pending identities. */
         for (u32 i = 0; i < DRAW_SRV_STRIDE; ++i) {
             if (s_srv_mask & (1u << i))
                 rsx_d3d12_srv_cache_write(&s_srv_cache, s_d3d.device, s_d3d.srv_inc,
                     dst, s_srv_pending[i].resource, &s_srv_pending[i].desc);
+            rsx_d3d12_srv_request_release(&s_srv_pending[i]);
             dst.ptr += s_d3d.srv_inc;
         }
     }
-    for (u32 i = 0; i < DRAW_SRV_STRIDE; ++i) {
-        srv_request_release(&s_srv_previous[i]);
-        s_srv_previous[i] = s_srv_pending[i]; /* transfer retained identity */
-        s_srv_pending[i].resource = NULL;
-    }
-    s_srv_previous_draw = draw;
-    s_srv_previous_valid = s_srv_mask == full_mask;
     return draw;
 }
 
@@ -6772,7 +6766,7 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
         heap_slot - s_srv_first < DRAW_SRV_STRIDE) {
         const u32 i = heap_slot - s_srv_first;
         if (res) res->lpVtbl->AddRef(res);
-        srv_request_release(&s_srv_pending[i]);
+        rsx_d3d12_srv_request_release(&s_srv_pending[i]);
         s_srv_pending[i].resource = res;
         s_srv_pending[i].desc = sv;
         s_srv_mask |= 1u << i;
@@ -8519,17 +8513,21 @@ static void render_frame_impl(void)
             int cur_m[3] = {-1, -1, -1};           /* MRT B/C/D: -1 = unbound   */
             double _rec0 = perf_on() ? perf_now() : 0.0;
             int seen_small_vp = 0, captured = 0;
-            /* Command-list-local, opt-in A/B: no PSO pointer caching (PSOs
-             * may be evicted during lookup), no skipped transitions/copies.
-             * Invalidate on alternate draw paths and target changes. */
+            /* Command-list-local, opt-in A/B. PSO tokens are guarded by the
+             * eviction epoch, so recycled COM addresses cannot cause a hit.
+             * Never skip transitions/copies. Invalidate on alternate draw
+             * paths and target changes. */
             const char* state_cache_env = getenv("RSX_D3D12_STATE_CACHE");
             const int state_cache = state_cache_env && !strcmp(state_cache_env, "1");
             int raster_valid = 0, output_valid = 0, root_valid = 0, fpcb_valid = 0;
+            int pso_valid = 0;
+            uintptr_t last_pso = 0;
+            u64 last_pso_epoch = 0;
             D3D12_VIEWPORT last_vp = {0};
             D3D12_RECT last_sc = {0};
             UINT last_stencil = 0;
             float last_blend[4] = {0};
-            UINT64 last_sampler = 0, last_vpcb = 0, last_fpcb = 0;
+            UINT64 last_srv = 0, last_sampler = 0, last_vpcb = 0, last_fpcb = 0;
             for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
                 const D3D12DrawRecord* dr = &s_d3d.draws[d];
                 if (!dr->is_vp) continue;
@@ -8544,7 +8542,7 @@ static void render_frame_impl(void)
                     else if (seen_small_vp && !captured &&
                              dr->vp_w == s_d3d.width && is_display_target_key(dr->rt_off)) {
                         captured = 1;
-                        raster_valid = output_valid = root_valid = fpcb_valid = 0;
+                        raster_valid = output_valid = root_valid = fpcb_valid = pso_valid = 0;
                         screen_copy_capture(fi, cur_rt);
                         subvp_capture(fi, cur_rt);
                         s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(
@@ -8570,7 +8568,7 @@ static void render_frame_impl(void)
                     want_ds_readonly != cur_ds_readonly ||
                     wantm[0] != cur_m[0] ||
                     wantm[1] != cur_m[1] || wantm[2] != cur_m[2]) {
-                    raster_valid = output_valid = root_valid = fpcb_valid = 0;
+                    raster_valid = output_valid = root_valid = fpcb_valid = pso_valid = 0;
                     D3D12_CPU_DESCRIPTOR_HANDLE rh[4];
                     UINT nrt = want_none ? 0u : 1u;
                     if (nrt) rh[0] = rtv_handle;
@@ -8655,7 +8653,7 @@ static void render_frame_impl(void)
                     for (int _m = 0; _m < 3; _m++) cur_m[_m] = wantm[_m];
                 }
                 if (dr->is_clear) {
-                    raster_valid = output_valid = root_valid = fpcb_valid = 0;
+                    raster_valid = output_valid = root_valid = fpcb_valid = pso_valid = 0;
                     D3D12_CPU_DESCRIPTOR_HANDLE rh =
                         (cur_rt >= 0) ? off_rt_rtv(cur_rt) : rtv_handle;
                     /* RT_CLEARDBG=1: clear offscreen targets to magenta rather
@@ -8757,8 +8755,17 @@ static void render_frame_impl(void)
                                            : s_d3d.pipeline_state_vp_color_z16;
                 }
                 if (!draw_vpso) draw_vpso = vpso;
-                s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
-                                                         dpso ? dpso : draw_vpso);
+                ID3D12PipelineState* chosen_pso = dpso ? dpso : draw_vpso;
+                const uintptr_t pso_token = (uintptr_t)chosen_pso;
+                if (!state_cache || !pso_valid || last_pso_epoch != s_pso_eviction_epoch ||
+                    last_pso != pso_token) {
+                    s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, chosen_pso);
+                    if (state_cache) {
+                        last_pso = pso_token;
+                        last_pso_epoch = s_pso_eviction_epoch;
+                    }
+                } else ++s_perf_pso_bind_skips;
+                pso_valid = state_cache;
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
                 {
@@ -8842,7 +8849,10 @@ static void render_frame_impl(void)
                 }
                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
                 gh.ptr += (u64)DRAW_SRV_SLOT(slot, dr->srv_table_draw, 0) * s_d3d.srv_inc;
-                s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+                if (!state_cache || !root_valid || last_srv != gh.ptr) {
+                    s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+                    if (state_cache) last_srv = gh.ptr;
+                } else ++s_perf_srv_bind_skips;
                 D3D12_GPU_DESCRIPTOR_HANDLE draw_sampler_table = default_sampler_table;
                 if (dpso && !d3d12_sampler_table_for_draw(
                         dr, &draw_sampler_layout, &draw_sampler_table))
@@ -9517,6 +9527,11 @@ static void render_frame(void)
                 (unsigned long long)s_srv_cache.hits,
                 (unsigned long long)s_srv_cache.copies);
         s_srv_cache.creates = s_srv_cache.hits = s_srv_cache.copies = 0;
+        fprintf(stderr, "[PERF-DRAW-STATE] %llu PSO binds skipped | %llu SRV binds skipped | %llu SRV tables reused\n",
+                (unsigned long long)s_perf_pso_bind_skips,
+                (unsigned long long)s_perf_srv_bind_skips,
+                (unsigned long long)s_perf_srv_table_hits);
+        s_perf_pso_bind_skips = s_perf_srv_bind_skips = s_perf_srv_table_hits = 0;
         s_perf_fence_wait = 0.0;
         s_perf_fence_calls = s_perf_rt_recreates = s_perf_rt_evicts = 0;
         s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;

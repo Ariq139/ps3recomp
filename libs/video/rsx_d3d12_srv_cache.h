@@ -155,4 +155,84 @@ static inline void rsx_d3d12_srv_cache_batch(rsx_d3d12_srv_cache* cache,
         count, sources, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     cache->copies++; /* API calls, not descriptor count */
 }
+/* Submission-local exact table reuse. Entries retain resource identity while
+ * indexed; the owning shader-visible descriptor table is immutable until the
+ * submission slot retires. This is a bounded recent-table cache, not a
+ * lifetime extension for GPU work (the backend owns normal GPU retirement). */
+#define D3D12_SRV_TABLE_RECENT 4u
+typedef struct {
+    rsx_d3d12_srv_request requests[D3D12_SRV_BATCH_MAX];
+    uint32_t count, draw;
+} rsx_d3d12_srv_table_entry;
+
+typedef struct {
+    rsx_d3d12_srv_table_entry entries[D3D12_SRV_TABLE_RECENT];
+    unsigned next, last;
+} rsx_d3d12_srv_table_cache;
+
+static inline void rsx_d3d12_srv_request_release(rsx_d3d12_srv_request* request)
+{
+    if (request->resource) request->resource->lpVtbl->Release(request->resource);
+    request->resource = NULL;
+}
+
+static inline void rsx_d3d12_srv_table_entry_reset(rsx_d3d12_srv_table_entry* entry)
+{
+    for (unsigned i = 0; i < entry->count; ++i)
+        rsx_d3d12_srv_request_release(&entry->requests[i]);
+    entry->count = 0;
+}
+
+static inline void rsx_d3d12_srv_table_reset(rsx_d3d12_srv_table_cache* cache)
+{
+    for (unsigned i = 0; i < D3D12_SRV_TABLE_RECENT; ++i)
+        rsx_d3d12_srv_table_entry_reset(&cache->entries[i]);
+    cache->next = cache->last = 0;
+}
+
+static inline int rsx_d3d12_srv_table_match(const rsx_d3d12_srv_table_entry* entry,
+    const rsx_d3d12_srv_request* requests, unsigned count)
+{
+    if (!count || entry->count != count) return 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (entry->requests[i].resource != requests[i].resource ||
+            memcmp(&entry->requests[i].desc, &requests[i].desc,
+                sizeof(requests[i].desc))) return 0;
+    return 1;
+}
+
+static inline int rsx_d3d12_srv_table_lookup(rsx_d3d12_srv_table_cache* cache,
+    const rsx_d3d12_srv_request* requests, unsigned count, uint32_t* draw)
+{
+    if (!count || count > D3D12_SRV_BATCH_MAX) return 0;
+    /* Fast path: the last successful table. Then try non-adjacent tables. */
+    for (unsigned probe = 0; probe < D3D12_SRV_TABLE_RECENT; ++probe) {
+        const unsigned i = (cache->last + probe) % D3D12_SRV_TABLE_RECENT;
+        if (rsx_d3d12_srv_table_match(&cache->entries[i], requests, count)) {
+            cache->last = i;
+            *draw = cache->entries[i].draw;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* On a full-table miss, consume the caller's retained requests. Never store
+ * partial descriptor tables. Eviction drops only CPU identity references. */
+static inline void rsx_d3d12_srv_table_store(rsx_d3d12_srv_table_cache* cache,
+    rsx_d3d12_srv_request* requests, unsigned count, uint32_t draw)
+{
+    if (!count || count > D3D12_SRV_BATCH_MAX) return;
+    const unsigned i = cache->next;
+    rsx_d3d12_srv_table_entry* entry = &cache->entries[i];
+    rsx_d3d12_srv_table_entry_reset(entry);
+    for (unsigned j = 0; j < count; ++j) {
+        entry->requests[j] = requests[j];
+        requests[j].resource = NULL;
+    }
+    entry->count = count;
+    entry->draw = draw;
+    cache->last = i;
+    cache->next = (i + 1u) % D3D12_SRV_TABLE_RECENT;
+}
 #endif

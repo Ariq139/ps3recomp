@@ -24,6 +24,20 @@ The release-specific native SPU loop is also left off until its exact retail
 source and real capture replay are validated. Record the exact compiler,
 linker, source/lift hashes and configuration with benchmark results.
 
+## Scene-complexity fast paths
+
+Both P5 runners default the following switches on (unless explicitly overridden):
+
+- `RSX_D3D12_STATE_CACHE=1`: skip redundant state, PSO and SRV table binds within the normal draw loop. PSO identity is guarded by the eviction epoch; all bindings are invalidated at alternate draw paths and target changes.
+- `RSX_D3D12_SRV_BATCH=1`: batched SRV copies and exact reuse of four recently materialized descriptor tables within the same submission. Resource references are retained while indexed; every slot and descriptor is compared. Transitions and feedback copies are unchanged.
+- `RSX_D3D12_LAST_PSO=1`, `RSX_FP_METADATA_ASSOC=1`: last PSO lookup and two-way shader metadata cache.
+- `RSX_RAW_INDEX_SIMD=1`, `RSX_RAW_PRIMITIVE_SIMD=1`: SSE2 index decoding and primitive expansion on supported inputs.
+- `RSX_LD_PARALLEL_TEXTURE_HASH=1`, `RSX_LD_TEXTURE_LRU=1`: optional live-draw texture hash and eviction paths. These do not select the live-draw renderer.
+
+`GCM_FIFO_HISTORY=0` disables the default per-word diagnostic history ring for the P5 runners; set it to 1 for fault investigations. Other explicit environment settings still win. Standalone SDK and other title runners retain their previous defaults. `P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS=OFF` suppresses the P5 environment defaults.
+
+These switches are enabled per the requested performance configuration, not a claim of measured gameplay improvement. Use `PERF=1` and compare identical warmed scenes with individual flags set to 0 (FIFO history set to 1); record `PERF-DRAW-STATE`, `PERF-SRV`, `PERF-GPUFETCH`, `PERF-GCM` and visual parity. The descriptor and PSO changes never skip a draw, barrier or feedback copy. Raw-fetch fallback coverage and cross-stage shader-memory coherency require separate correctness validation.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
