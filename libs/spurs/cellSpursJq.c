@@ -402,6 +402,8 @@ static JqTask* jq_alloc_task(u32 bytes)
     jq_unlock();
     return t ? t : (JqTask*)malloc(sizeof(JqTask) + (c == JQ_ALLOC_HEADER_CLASS ? 0u : (256u << c)));
 }
+#include "jq_task_retire.h"
+
 static void jq_free_task(JqTask* t)
 {
     if (!t) return;
@@ -410,24 +412,24 @@ static void jq_free_task(JqTask* t)
             ps3_guest_memory_free_descriptor(t->owned_descriptor, t->descriptor_slot_hint);
         else ps3_guest_memory_free(t->owned_descriptor);
     }
-    const int has_shared_image = t->image != NULL;
-    jq_image_release(t->image);
-    /* Shared-image headers use their own bounded class, never the
-     * inline binary classes. Keep the old launch-time recycling gate. */
-    if (jq_recycle_enabled()) {
-        const unsigned c = jq_alloc_class(has_shared_image ? 0u : t->binary_size);
-        jq_lock();
-        if (!atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire) &&
-            s_alloc_count[c] < JQ_ALLOC_PER_CLASS) {
-            t->next = s_alloc_free[c];
-            s_alloc_free[c] = t;
-            ++s_alloc_count[c];
-            jq_unlock();
-            return;
-        }
-        jq_unlock();
+    JqImage* image = t->image;
+    const int recycle = jq_recycle_enabled();
+    if (!image && !recycle) {
+        free(t);
+        return;
     }
-    free(t);
+    /* Shared-image headers have their own size class. Release the image
+     * reference and recycle the private task in one pool-lock acquisition. */
+    const unsigned c = recycle ? jq_alloc_class(image ? 0u : t->binary_size) : 0u;
+    jq_lock();
+    const unsigned retired = jq_retire_locked(t, c, recycle,
+        image && jq_persist_images(),
+        atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
+    jq_unlock();
+    /* No access to a recycled task after unlocking. Free only objects
+     * whose ownership was returned by the retirement operation. */
+    if (retired & JQ_RETIRE_FREE_IMAGE) free(image);
+    if (!(retired & JQ_RETIRE_RECYCLED)) free(t);
 }
 static void jq_release_recycled_locked(void)
 {

@@ -66,3 +66,30 @@ nearly saturated during queue-0 target dispatch delays. Earlier two-worker
 audio observations motivate this limited experiment; there is no verified
 FPS improvement or title-wide concurrency proof. Compare representative
 scenes for correctness, audio holes and frame times before release.
+
+### Additional service-cost fast paths
+
+The same host-optimization option enables four existing, independently
+reversible paths for XRD664:
+
+- `SPURS_JQ_ALLOC_RECYCLE=1`: bounded task/header recycling.
+- `SPURS_JQ_PERSIST_IMAGES=1`: retain idle immutable snapshots of at most
+  64 KiB in the 64-slot image directory (up to 4 MiB of idle image bytes).
+  Full guest-byte comparison still precedes reuse.
+- `SPURS_JQ_SHARED_FINGERPRINT=1`: reuse the exact fingerprint of a pinned
+  shared image rather than re-comparing a per-worker cache entry.
+- `SPU_JOB_RESET_RANGES=1`: skip clearing validated LS ranges that staging
+  unconditionally overwrites. Unqualified jobs retain the ordinary reset.
+
+Set any one to `0` to disable it. Image persistence and shared fingerprints
+use the existing `SPURS_JQ_SHARE_IMAGES` path. These are service-cost
+optimizations, not evidence of a measured gameplay speedup. The GCM FIFO
+preflight also checks mapped pages rather than each argument word; published
+PUT/ring bounds and command execution are unchanged. No changes are made to
+guest tag/barrier or image-dispatch ABI semantics.
+
+**Concurrency release gate:** captured GFD job registrations set a fixed
+Context2 worker-slot/tag value of zero, whereas the second JQ lane gets a
+distinct SPU ID. The slot is not assumed interchangeable with that ID.
+Validate actual guest resource isolation before releasing two-worker mode;
+the scheduler fixture alone cannot establish this.
