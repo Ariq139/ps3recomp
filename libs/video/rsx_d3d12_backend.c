@@ -840,6 +840,7 @@ static u32 s_raw_vertex_id_capacity;
 static u32* s_raw_restart_indices;
 static u32 s_raw_restart_capacity;
 static u32 s_perf_raw_draws, s_perf_raw_restart_draws;
+static u64 s_perf_raw_run_draws, s_perf_raw_run_saved;
 enum {
     RAW_REJECT_DISABLED, RAW_REJECT_STATE, RAW_REJECT_RESTART,
     RAW_REJECT_SHADER, RAW_REJECT_CAPACITY, RAW_REJECT_SMALL,
@@ -9567,6 +9568,10 @@ static void render_frame(void)
                 s_perf_raw_reject[RAW_REJECT_ALLOC], s_perf_raw_reject[RAW_REJECT_PLAN]);
         memset(s_perf_raw_reject, 0, sizeof(s_perf_raw_reject));
         s_perf_raw_restart_draws = 0;
+        fprintf(stderr, "[PERF-RAWCOALESCE] %llu combined draws | %llu FIFO draw callbacks avoided\n",
+                (unsigned long long)s_perf_raw_run_draws,
+                (unsigned long long)s_perf_raw_run_saved);
+        s_perf_raw_run_draws = s_perf_raw_run_saved = 0;
         s_perf_raw_reused = s_perf_raw_indexed = 0;
         s_perf_raw_draws = 0; s_perf_raw_bytes = s_perf_raw_saved = 0;
         s_perf_vtx_pool_calls = s_perf_vtx_expanded_draws = 0;
@@ -11697,8 +11702,15 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 }
 
 static void d3d12_draw_indexed_source(void* ud, u32 primitive, u32 first,
-                                     u32 count, const u32* immediate)
+                                     u32 count, const u32* immediate,
+                                     int* raw_accepted)
 {
+    if (raw_accepted) {
+        *raw_accepted = 0;
+        if (!s_d3d.pipeline_ready || !count || count > MAX_VERTICES ||
+            !s_d3d.vp_vb_mapped || !s_d3d.vp_root_sig ||
+            s_d3d.draw_count >= MAX_DRAWS) return;
+    }
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
      * to draw" in the same run. */
@@ -11715,10 +11727,10 @@ static void d3d12_draw_indexed_source(void* ud, u32 primitive, u32 first,
                immediate ? "_immediate" : "", primitive, first, count);
         log_count++;
     }
-    s_d3d12_stats.calls++;
+    if (!raw_accepted) s_d3d12_stats.calls++;
     if (!s_d3d.pipeline_ready) D3D12_DROP(D3D12_DROP_NOT_READY);
     if (count == 0) D3D12_DROP(D3D12_DROP_BAD_COUNT);
-    s_req_verts += count; s_req_draws++;
+    if (!raw_accepted) { s_req_verts += count; s_req_draws++; }
     if (count > MAX_VERTICES) {
         s_drop_input_elements += count; s_drop_draws++;
         D3D12_DROP(D3D12_DROP_BAD_COUNT);
@@ -11726,6 +11738,7 @@ static void d3d12_draw_indexed_source(void* ud, u32 primitive, u32 first,
     if (!s_d3d.vp_vb_mapped || !s_d3d.vp_root_sig)
         D3D12_DROP(D3D12_DROP_NO_VP_RESOURCES);
     if (!d3d12_acquire_submission_slot()) return;
+    if (raw_accepted && s_d3d.draw_count >= MAX_DRAWS) return;
 
     /* Raw GPU attribute fetch and the CPU fallback share triangle-list ordering. */
     const int vp_vs_idx = vp_get_vs(s_d3d.current_rsx_state);
@@ -11736,6 +11749,7 @@ static void d3d12_draw_indexed_source(void* ud, u32 primitive, u32 first,
     emitted = upload_vertices_raw(s_d3d.current_rsx_state, primitive, first, count,
         immediate, 1, vp_vs_idx, &raw_bytes, &rec, &raw_index_offset);
     if (!emitted) {
+        if (raw_accepted) return; /* no upload was published; retry the original words */
         rsx_vertex_fetch_prepare(&s_vertex_fetch_prepared, s_d3d.current_rsx_state);
         if (s_d3d.current_rsx_state && s_d3d.current_rsx_state->restart_index_enable)
             emitted = upload_indexed_with_restart(
@@ -11845,19 +11859,85 @@ static void d3d12_draw_indexed_source(void* ud, u32 primitive, u32 first,
         s_d3d.merge_prev_draw = !immediate &&
             (primitive == RSX_PRIMITIVE_TRIANGLES);
         s_d3d.merge_first_end = first + count;
+        if (raw_accepted) {
+            ++s_d3d12_stats.calls;
+            s_req_verts += count;
+            ++s_req_draws;
+            *raw_accepted = 1;
+        }
     }
 }
 
 static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
 {
-    d3d12_draw_indexed_source(ud, primitive, first, count, NULL);
+    d3d12_draw_indexed_source(ud, primitive, first, count, NULL, NULL);
 }
 
 static void d3d12_draw_indexed_immediate(void* ud, u32 primitive,
                                          const u32* indices, u32 count)
 {
     if (!indices || !count) return;
-    d3d12_draw_indexed_source(ud, primitive, 0, count, indices);
+    d3d12_draw_indexed_source(ud, primitive, 0, count, indices, NULL);
+}
+
+/* The raw path snapshots the combined range before publishing one immutable
+ * packet. Do not coalesce across an unfinished CPU primitive, or if the
+ * original index addressing cannot be proved contiguous. */
+static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
+                                      u32 first, u32 count, u32 words)
+{
+    if (!state || s_d3d.current_rsx_state != state || words < 2 ||
+        state->primitive_type != RSX_PRIMITIVE_TRIANGLES ||
+        state->restart_index_enable || count % 3u) return 0;
+    if (s_d3d.merge_prev_draw && s_d3d.draw_count) {
+        const D3D12DrawRecord* previous = &s_d3d.draws[s_d3d.draw_count - 1];
+        if (previous->begin_epoch == state->begin_epoch && previous->vertex_count % 3u)
+            return 0;
+    }
+    extern u8* vm_base;
+    extern u32 cellGcmResolveLocated(int, u32);
+    if (!vm_base) return 0;
+    const int local = (state->index_array_dma & 0xFu) == 0;
+    const u32 width = ((state->index_array_dma >> 4) & 0xFu) == 1u ? 2u : 4u;
+    const u32 base = state->index_array_offset;
+    const u32 ea = cellGcmResolveLocated(local, base);
+    const u64 begin = (u64)base + (u64)first * width;
+    const u64 end = begin + (u64)count * width;
+    if (ea == 0xFFFFFFFFu || end > 0x100000000ull ||
+        (u64)ea + end - base > 0x100000000ull) return 0;
+    if (cellGcmResolveLocated(local, (u32)begin) != (u64)ea + begin - base ||
+        cellGcmResolveLocated(local, (u32)(end - 1u)) != (u64)ea + end - 1u - base)
+        return 0;
+    for (u64 p = (begin & ~0xFFFFFull) + 0x100000ull; p < end; p += 0x100000ull)
+        if (cellGcmResolveLocated(local, (u32)p) != (u64)ea + p - base) return 0;
+
+    int accepted;
+    d3d12_draw_indexed_source(ud, RSX_PRIMITIVE_TRIANGLES, first, count, NULL, &accepted);
+    if (accepted) {
+        ++s_perf_raw_run_draws;
+        s_perf_raw_run_saved += words - 1u;
+        s_req_draws += words - 1u; /* count original guest requests */
+    }
+    return accepted;
+}
+
+static int d3d12_raw_coalesce_enabled(void)
+{
+    const char* e = getenv("RSX_RAW_COALESCE");
+    const char* raw = getenv("RSX_GPU_VERTEX_FETCH");
+    if (!e || strcmp(e, "1") || (raw && raw[0] == '0')) return 0;
+    /* These diagnostics depend on original draw boundaries. The general
+     * GPU-fetch gate still handles other vertex-specific debug options. */
+    static const char* diagnostics[] = {
+        "RSX_TRACE", "RSX_DRAW_TRACE", "RSX_LIVE_FEED_DBG", "DRAW_LIMIT",
+        "DRAW_SKIP_TEX", "DRAW_KEEP_TEX", "DRAW_KEEP_NOCLEAR",
+        "DRAW_KEEP_BLEND", "DRAW_LAST_TEX", "VP_SUBMIT", "RTT_DUMP",
+        "VTX_POS", "IDXDBG", "RSX_DBG_CB", "FP_OFF", "VP_BYPASS",
+        "RSX_DBG_VTX", "RSX_DBG_TRACK", "RSX_DBG_PICK", "RSX_DBG_SCALE"
+    };
+    for (unsigned i = 0; i < sizeof(diagnostics)/sizeof(diagnostics[0]); ++i)
+        if (getenv(diagnostics[i])) return 0;
+    return 1;
 }
 
 static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
@@ -12167,6 +12247,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d12_backend.draw_arrays       = d3d12_draw_arrays;
     s_d3d12_backend.draw_indexed      = d3d12_draw_indexed;
     s_d3d12_backend.draw_indexed_immediate = d3d12_draw_indexed_immediate;
+    s_d3d12_backend.try_draw_indexed_run = d3d12_raw_coalesce_enabled()
+        ? d3d12_try_draw_indexed_run : NULL;
     s_d3d12_backend.wait_idle         = d3d12_wait_idle;
     s_d3d12_backend.bind_texture      = d3d12_bind_texture;
 

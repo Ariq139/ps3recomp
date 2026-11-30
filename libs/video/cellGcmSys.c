@@ -3472,7 +3472,30 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         s_fifo_getoff += 4 + count * 4;
                         continue;
                     }
+                    /* Only this already-validated contiguous 3D packet can
+                     * be coalesced. Never cross FIFO headers, page boundaries,
+                     * state changes, other renderers, or per-word diagnostics. */
+                    int try_run = !live_draw && !draw_engine && legacy_state_live &&
+                        method_nonincrementing && method == NV4097_DRAW_INDEX_ARRAY &&
+                        count > 1 && rsx_get_backend() &&
+                        rsx_get_backend()->try_draw_indexed_run;
                     for (u32 i = 0; i < count; i++) {
+                        if (try_run && count - i > 1) {
+                            const u64 t = s_gcm_perf.on ? ps3_qpc_us() : 0;
+                            const u32 used = rsx_try_indexed_draw_run(
+                                &s_state, vm_base + dea + i * 4u, count - i);
+                            if (t) {
+                                s_gcm_perf.draw_us += ps3_qpc_us() - t;
+                                if (used) ++s_gcm_perf.draws;
+                            }
+                            if (used) {
+                                i += used - 1u;
+                                continue;
+                            }
+                            /* One speculative rejection per packet: preserve
+                             * the original callbacks, including CPU fallback. */
+                            try_run = 0;
+                        }
                         const u32 m = type == 0 ? method + i * 4 : method;
                         const u32 v = vm_read32(dea + i * 4);
                         const u32 raw = (subch << 13) | m;

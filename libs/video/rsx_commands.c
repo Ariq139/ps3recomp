@@ -659,6 +659,32 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     return 0;
 }
 
+#include "rsx_draw_run.h"
+
+/* Only a backend explicitly accepting a combined raw packet may consume
+ * these words. A rejection leaves the original FIFO dispatch in charge. */
+u32 rsx_try_indexed_draw_run(rsx_state* state, const u8* src, u32 words)
+{
+    if (!state || !s_backend || !s_backend->try_draw_indexed_run ||
+        !state->in_begin_end || state->primitive_type != RSX_PRIMITIVE_TRIANGLES ||
+        state->restart_index_enable || state->conditional_render_enabled ||
+        state->inline_index_count || state->inline_index_overflow ||
+        !state->shader_program || state->vp_ucode_bytes < 16)
+        return 0;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("RSX_TRACE") != NULL;
+    if (trace) return 0;
+    u32 first, vertices;
+    /* Bound the speculative raw plan to 48 normal 256-element ranges. */
+    const u32 used = rsx_indexed_run_prefix(src, words, 12288u, &first, &vertices);
+    if (!used) return 0;
+    rsx_flush_dirty_state(state);
+    if (!s_backend->try_draw_indexed_run(s_backend->userdata, state,
+            first, vertices, used)) return 0;
+    state->explicit_draw_command = 1;
+    return used;
+}
+
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
