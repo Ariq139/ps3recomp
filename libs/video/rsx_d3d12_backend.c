@@ -30,6 +30,7 @@
 #include "rsx_texture_snapshot.h"
 #include "rsx_d3d12_mip_plan.h"
 #include "rsx_d3d12_depth_layout.h"
+#include "rsx_surface_membership.h"
 #include "../input/cellKb.h"
 #include "../input/cellMouse.h"
 #include <stdio.h>
@@ -6541,9 +6542,8 @@ static DXGI_FORMAT rsx_surface_dxgi(u32 fmt)
     }
 }
 
-static int off_rt_find(u32 off)
+static int off_rt_find_key(u32 off)
 {
-    off = canonical_rt_key(off);
     if (!off) return -1;
     static u32 hints[256];
     const u32 key=((off>>8)^(off>>16)^off)&255u;
@@ -6552,6 +6552,11 @@ static int off_rt_find(u32 off)
     for (int i = 0; i < MAX_OFF_RTS; i++)
         if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == off) {hints[key]=(u32)i+1;return i;}
     return -1;
+}
+
+static int off_rt_find(u32 off)
+{
+    return off_rt_find_key(canonical_rt_key(off));
 }
 
 /* Ensure an RT resource exists for this surface key; (re)creates the RTV at
@@ -6926,14 +6931,74 @@ static void d3d12_record_surface_writes(const D3D12DrawRecord* dr)
     }
 }
 
-static void d3d12_select_texture_surface(D3D12DrawRecord* dr, u32 unit)
+/* Only the two prepass phases use these immutable membership snapshots:
+ * depth pinning before any allocations, then SRV preparation after every
+ * attachment is allocated. Positive aliases still use the old selection,
+ * including layout-aware depth write serials. */
+static u64 s_perf_surface_color_queries, s_perf_surface_color_skips;
+static u64 s_perf_surface_depth_queries, s_perf_surface_depth_skips;
+
+static int d3d12_surface_membership_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_D3D12_SURFACE_MEMBERSHIP");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled;
+}
+
+static void d3d12_build_surface_membership(rsx_surface_membership* color,
+                                           rsx_surface_membership* depth)
+{
+    if (color) {
+        rsx_surface_membership_reset(color);
+        for (int i = 0; i < MAX_OFF_RTS; ++i)
+            if (s_d3d.off_rt[i].res)
+                rsx_surface_membership_add(color, s_d3d.off_rt[i].off);
+    }
+    if (depth) {
+        rsx_surface_membership_reset(depth);
+        for (int i = 0; i < MAX_OFF_DEPTHS; ++i)
+            if (s_d3d.off_depth[i].res)
+                rsx_surface_membership_add(depth, s_d3d.off_depth[i].ea);
+    }
+}
+
+static int d3d12_find_texture_rt(u32 raw, const rsx_surface_membership* color)
+{
+    const u32 key = canonical_rt_key(raw);
+    if (color && key) {
+        ++s_perf_surface_color_queries;
+        if (!rsx_surface_membership_maybe_contains(color, key)) {
+            ++s_perf_surface_color_skips;
+            return -1;
+        }
+    }
+    return off_rt_find_key(key);
+}
+
+static int d3d12_find_texture_depth(u32 ea, const rsx_surface_membership* depth)
+{
+    if (depth && ea && ea != 0xFFFFFFFFu) {
+        ++s_perf_surface_depth_queries;
+        if (!rsx_surface_membership_maybe_contains(depth, ea)) {
+            ++s_perf_surface_depth_skips;
+            return -1;
+        }
+    }
+    return off_depth_find(ea);
+}
+
+static void d3d12_select_texture_surface(D3D12DrawRecord* dr, u32 unit,
+    const rsx_surface_membership* color, const rsx_surface_membership* depth_filter)
 {
     dr->tex_rt[unit] = -1;
     dr->tex_depth[unit] = -1;
     if (!dr->tex[unit].set) return;
 
-    const int rt = off_rt_find(dr->tex[unit].raw);
-    const int depth = off_depth_find(dr->tex[unit].off);
+    const int rt = d3d12_find_texture_rt(dr->tex[unit].raw, color);
+    const int depth = d3d12_find_texture_depth(dr->tex[unit].off, depth_filter);
     if (rt >= 0 && depth >= 0) {
         if (s_d3d.off_depth[depth].depth_serial >
             s_d3d.off_rt[rt].color_serial)
@@ -6947,14 +7012,15 @@ static void d3d12_select_texture_surface(D3D12DrawRecord* dr, u32 unit)
     }
 }
 
-static void d3d12_select_vertex_texture_surface(D3D12DrawRecord* dr, u32 unit)
+static void d3d12_select_vertex_texture_surface(D3D12DrawRecord* dr, u32 unit,
+    const rsx_surface_membership* color, const rsx_surface_membership* depth_filter)
 {
     dr->vtex_rt[unit] = -1;
     dr->vtex_depth[unit] = -1;
     if (!dr->vtex[unit].set || dr->vtex[unit].cube) return;
 
-    const int rt = off_rt_find(dr->vtex[unit].raw);
-    const int depth = off_depth_find(dr->vtex[unit].off);
+    const int rt = d3d12_find_texture_rt(dr->vtex[unit].raw, color);
+    const int depth = d3d12_find_texture_depth(dr->vtex[unit].off, depth_filter);
     if (rt >= 0 && depth >= 0) {
         if (s_d3d.off_depth[depth].depth_serial >
             s_d3d.off_rt[rt].color_serial)
@@ -7987,14 +8053,19 @@ static void render_frame_impl(void)
     double _pre0 = perf_on() ? perf_now() : 0.0;
     for (int _i = 0; _i < MAX_OFF_RTS; _i++) s_d3d.off_rt[_i].used = 0;
     for (int _i = 0; _i < MAX_OFF_DEPTHS; _i++) s_d3d.off_depth[_i].used = 0;
+    rsx_surface_membership color_addresses, depth_addresses;
+    const int surface_membership = d3d12_surface_membership_enabled();
+    rsx_surface_membership* color_filter = surface_membership ? &color_addresses : NULL;
+    rsx_surface_membership* depth_filter = surface_membership ? &depth_addresses : NULL;
+    d3d12_build_surface_membership(NULL, depth_filter);
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
         for (int _u = 0; _u < RSX_TEXTURE_UNITS; _u++) {
-            int slot = dr->tex[_u].set ? off_depth_find(dr->tex[_u].off) : -1;
+            int slot = dr->tex[_u].set ? d3d12_find_texture_depth(dr->tex[_u].off, depth_filter) : -1;
             if (slot >= 0) s_d3d.off_depth[slot].used = 1;
         }
         for (int _u = 0; _u < RSX_MAX_VERTEX_TEXTURES; _u++) {
-            int slot = dr->vtex[_u].set ? off_depth_find(dr->vtex[_u].off) : -1;
+            int slot = dr->vtex[_u].set ? d3d12_find_texture_depth(dr->vtex[_u].off, depth_filter) : -1;
             if (slot >= 0) s_d3d.off_depth[slot].used = 1;
         }
     }
@@ -8058,6 +8129,8 @@ static void render_frame_impl(void)
      * animates so contents re-upload every frame) and pre-build its FP PSO.
      * A texture whose offset matches an offscreen RT samples the RT directly
      * (tex_slot 1000+idx) -- no guest-memory upload. */
+    /* Rebuild after creation/eviction; do not reuse the pinning snapshot. */
+    d3d12_build_surface_membership(color_filter, depth_filter);
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
@@ -8092,11 +8165,12 @@ static void render_frame_impl(void)
          * this draw in guest command order. */
         for (u32 _u = 0; _u < RSX_TEXTURE_UNITS; _u++) {
             dr->tex_feedback[_u] = -1;
-            if (sampled_mask & (1u << _u)) d3d12_select_texture_surface(dr, _u);
+            if (sampled_mask & (1u << _u))
+                d3d12_select_texture_surface(dr, _u, color_filter, depth_filter);
             else { dr->tex_rt[_u] = -1; dr->tex_depth[_u] = -1; }
         }
         for (u32 _u = 0; _u < RSX_MAX_VERTEX_TEXTURES; _u++)
-            d3d12_select_vertex_texture_surface(dr, _u);
+            d3d12_select_vertex_texture_surface(dr, _u, color_filter, depth_filter);
         /* SCREENTEX=1: report draws that sample a DISPLAY-SIZED texture. On RSX
          * a title renders a reflection/refraction into a surface and then
          * samples it; our backend renders into a D3D backbuffer, so the guest
@@ -9587,6 +9661,13 @@ static void render_frame(void)
                 (unsigned long long)s_perf_srv_bind_skips,
                 (unsigned long long)s_perf_srv_table_hits);
         s_perf_pso_bind_skips = s_perf_srv_bind_skips = s_perf_srv_table_hits = 0;
+        fprintf(stderr, "[PERF-SURFACE] color %llu/%llu | depth %llu/%llu negative scans avoided\n",
+                (unsigned long long)s_perf_surface_color_skips,
+                (unsigned long long)s_perf_surface_color_queries,
+                (unsigned long long)s_perf_surface_depth_skips,
+                (unsigned long long)s_perf_surface_depth_queries);
+        s_perf_surface_color_queries = s_perf_surface_color_skips = 0;
+        s_perf_surface_depth_queries = s_perf_surface_depth_skips = 0;
         fprintf(stderr, "[PERF-FP-CB] %llu reused snapshots | %llu upload bytes saved\n",
                 (unsigned long long)s_perf_fp_cb_reuses,
                 (unsigned long long)s_perf_fp_cb_saved);

@@ -46,6 +46,19 @@ Both P5 runners default the following switches on (unless explicitly overridden)
 
 These switches are enabled per the requested performance configuration, not a claim of measured gameplay improvement. Use `PERF=1` and compare identical warmed scenes with individual flags set to 0 (FIFO history set to 1); record `PERF-DRAW-STATE`, `PERF-SRV`, `PERF-GPUFETCH`, `PERF-GCM` and visual parity. The descriptor and PSO changes never skip a draw, barrier or feedback copy. Additional raw-fetch frequency/layout coverage and cross-stage shader-memory coherency require separate correctness validation. Compare restart-enabled and disabled gameplay captures before merging.
 
+## Additional opt-in surface lookup experiment
+
+Set `RSX_D3D12_SURFACE_MEMBERSHIP=1` to avoid repeated color/depth
+pool scans for ordinary textures. Build an exact resident-address set
+before depth pinning and rebuild after all attachment allocations, before
+SRV preparation. Positive lookups retain the original slot and latest-write
+selection, including layout-aware depth aliases. The snapshot is local to
+the prepass and is never reused across allocations or submissions. Overflow
+fails open. `PERF-SURFACE` reports negative scans avoided / eligible queries
+(color and depth separately); compare warmed scenes with the switch set to
+0 and 1. The switch defaults off until Windows integration and gameplay A/B
+measurements are available.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
