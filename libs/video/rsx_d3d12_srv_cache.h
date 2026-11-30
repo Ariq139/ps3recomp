@@ -25,7 +25,7 @@ typedef struct {
     uint64_t creates, copies, hits;
     uint16_t occupied[D3D12_SRV_CACHE_SLOTS];
     unsigned occupied_count;
-    int sparse_reset;
+    int sparse_reset, batch_pinset;
     uint64_t reset_slots;
 } rsx_d3d12_srv_cache;
 
@@ -91,27 +91,33 @@ static inline int rsx_d3d12_srv_match(const rsx_d3d12_cached_srv* entry,
         memcmp(&entry->desc, desc, sizeof(*desc)) == 0;
 }
 
-static inline void rsx_d3d12_srv_cache_fill(rsx_d3d12_srv_cache* cache,
+/* Called only on an exact descriptor miss with no pinned conflicting source. */
+static inline void rsx_d3d12_srv_cache_replace(rsx_d3d12_srv_cache* cache,
     ID3D12Device* device, unsigned index, D3D12_CPU_DESCRIPTOR_HANDLE source,
     ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc)
 {
     rsx_d3d12_cached_srv* entry = &cache->entries[index];
-    if (!rsx_d3d12_srv_match(entry, resource, desc)) {
-        /* Retain the identity until reset so a released COM pointer cannot
-         * be mistaken for a different resource allocated at the same address. */
-        if (resource) resource->lpVtbl->AddRef(resource);
-        if (entry->valid && entry->resource)
-            entry->resource->lpVtbl->Release(entry->resource);
-        if (cache->sparse_reset && !entry->valid)
-            cache->occupied[cache->occupied_count++] = (uint16_t)index;
-        device->lpVtbl->CreateShaderResourceView(device, resource, desc, source);
-        entry->resource = resource;
-        entry->desc = *desc;
-        entry->valid = 1;
-        cache->creates++;
-    } else {
-        cache->hits++;
-    }
+    /* Retain the identity until reset so a released COM pointer cannot
+     * be mistaken for a different resource allocated at the same address. */
+    if (resource) resource->lpVtbl->AddRef(resource);
+    if (entry->valid && entry->resource)
+        entry->resource->lpVtbl->Release(entry->resource);
+    if (cache->sparse_reset && !entry->valid)
+        cache->occupied[cache->occupied_count++] = (uint16_t)index;
+    device->lpVtbl->CreateShaderResourceView(device, resource, desc, source);
+    entry->resource = resource;
+    entry->desc = *desc;
+    entry->valid = 1;
+    cache->creates++;
+}
+
+static inline void rsx_d3d12_srv_cache_fill(rsx_d3d12_srv_cache* cache,
+    ID3D12Device* device, unsigned index, D3D12_CPU_DESCRIPTOR_HANDLE source,
+    ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc)
+{
+    if (!rsx_d3d12_srv_match(&cache->entries[index], resource, desc))
+        rsx_d3d12_srv_cache_replace(cache, device, index, source, resource, desc);
+    else cache->hits++;
 }
 static inline void rsx_d3d12_srv_cache_write(rsx_d3d12_srv_cache* cache,
     ID3D12Device* device, UINT increment, D3D12_CPU_DESCRIPTOR_HANDLE destination,
@@ -151,23 +157,49 @@ static inline void rsx_d3d12_srv_cache_batch(rsx_d3d12_srv_cache* cache,
         return;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE base, sources[D3D12_SRV_BATCH_MAX];
-    unsigned buckets[D3D12_SRV_BATCH_MAX];
     cache->heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(cache->heap, &base);
-    for (UINT i = 0; i < count; ++i) {
-        const rsx_d3d12_srv_request* req = &requests[i];
-        unsigned index = rsx_d3d12_srv_index(req->resource, &req->desc);
-        int pinned = 0;
-        for (UINT j = 0; j < i; ++j) if (buckets[j] == index) { pinned = 1; break; }
-        if (pinned && !rsx_d3d12_srv_match(&cache->entries[index], req->resource, &req->desc)) {
-            index = D3D12_SRV_CACHE_SLOTS + i;
-            sources[i].ptr = base.ptr + (uint64_t)index * increment;
-            device->lpVtbl->CreateShaderResourceView(device, req->resource, &req->desc, sources[i]);
-            cache->creates++;
-        } else {
-            sources[i].ptr = base.ptr + (uint64_t)index * increment;
-            rsx_d3d12_srv_cache_fill(cache, device, index, sources[i], req->resource, &req->desc);
+    if (cache->batch_pinset) {
+        /* A matching entry cannot overwrite a selected descriptor. On a miss
+         * the bitset tells whether its CPU-only slot is already a source.
+         * Spill slots are unique per request and never enter the bitset. */
+        uint32_t pinned[D3D12_SRV_CACHE_SLOTS / 32u] = {0};
+        for (UINT i = 0; i < count; ++i) {
+            const rsx_d3d12_srv_request* req = &requests[i];
+            const unsigned index = rsx_d3d12_srv_index(req->resource, &req->desc);
+            const uint32_t bit = UINT32_C(1) << (index & 31u);
+            uint32_t* word = &pinned[index >> 5];
+            if (rsx_d3d12_srv_match(&cache->entries[index], req->resource, &req->desc)) {
+                sources[i].ptr = base.ptr + (uint64_t)index * increment;
+                ++cache->hits;
+            } else if (*word & bit) {
+                sources[i].ptr = base.ptr + (uint64_t)(D3D12_SRV_CACHE_SLOTS + i) * increment;
+                device->lpVtbl->CreateShaderResourceView(device, req->resource, &req->desc, sources[i]);
+                ++cache->creates;
+                continue;
+            } else {
+                sources[i].ptr = base.ptr + (uint64_t)index * increment;
+                rsx_d3d12_srv_cache_replace(cache, device, index, sources[i], req->resource, &req->desc);
+            }
+            *word |= bit;
         }
-        buckets[i] = index;
+    } else {
+        unsigned buckets[D3D12_SRV_BATCH_MAX];
+        for (UINT i = 0; i < count; ++i) {
+            const rsx_d3d12_srv_request* req = &requests[i];
+            unsigned index = rsx_d3d12_srv_index(req->resource, &req->desc);
+            int pinned = 0;
+            for (UINT j = 0; j < i; ++j) if (buckets[j] == index) { pinned = 1; break; }
+            if (pinned && !rsx_d3d12_srv_match(&cache->entries[index], req->resource, &req->desc)) {
+                index = D3D12_SRV_CACHE_SLOTS + i;
+                sources[i].ptr = base.ptr + (uint64_t)index * increment;
+                device->lpVtbl->CreateShaderResourceView(device, req->resource, &req->desc, sources[i]);
+                cache->creates++;
+            } else {
+                sources[i].ptr = base.ptr + (uint64_t)index * increment;
+                rsx_d3d12_srv_cache_fill(cache, device, index, sources[i], req->resource, &req->desc);
+            }
+            buckets[i] = index;
+        }
     }
     device->lpVtbl->CopyDescriptors(device, 1, &destination, &count,
         count, sources, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

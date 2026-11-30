@@ -12451,6 +12451,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         raw_cache_slots && !strcmp(raw_cache_slots, "32") ? 32u : 16u);
     const char* srv_sparse_reset = getenv("RSX_D3D12_SRV_SPARSE_RESET");
     const char* srv_table_index = getenv("RSX_D3D12_SRV_TABLE_INDEX");
+    const char* srv_batch_pinset = getenv("RSX_D3D12_SRV_BATCH_PINSET");
+    s_srv_cache.batch_pinset = srv_batch_pinset && !strcmp(srv_batch_pinset, "1");
     rsx_d3d12_srv_cache_configure(&s_srv_cache, srv_sparse_reset && !strcmp(srv_sparse_reset, "1"));
     rsx_d3d12_srv_table_configure(&s_srv_tables, srv_table_index && !strcmp(srv_table_index, "1"));
     s_vp_tex_picker_index_valid = s_vp_tex_picker_built = 0;

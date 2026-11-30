@@ -920,6 +920,17 @@ if(PS3RECOMP_BUILD_TESTS)
         endif()
         add_test(NAME d3d12_srv_cache_extended COMMAND test_d3d12_srv_cache_extended)
         set_tests_properties(d3d12_srv_cache_extended PROPERTIES TIMEOUT 30)
+        add_executable(test_d3d12_srv_batch_pinset
+            libs/video/tests/test_d3d12_srv_batch_pinset.c)
+        target_include_directories(test_d3d12_srv_batch_pinset PRIVATE libs/video)
+        target_compile_definitions(test_d3d12_srv_batch_pinset PRIVATE _CRT_SECURE_NO_WARNINGS)
+        if(MSVC)
+            target_compile_options(test_d3d12_srv_batch_pinset PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(test_d3d12_srv_batch_pinset PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME d3d12_srv_batch_pinset COMMAND test_d3d12_srv_batch_pinset)
+        set_tests_properties(d3d12_srv_batch_pinset PROPERTIES TIMEOUT 30)
 
         add_executable(test_vertex_raw_gpu
             libs/video/tests/test_vertex_raw_gpu.c

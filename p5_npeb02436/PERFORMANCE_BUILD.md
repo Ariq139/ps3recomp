@@ -141,6 +141,17 @@ The two switches are independent and default off. Compare `PERF-SRV`,
 capacity. The larger table cache can retain up to 640 references during
 the descriptor prepass; these are released at the existing prepass reset.
 
+## Opt-in SRV batch pinned-slot bitmap
+
+`RSX_D3D12_SRV_BATCH_PINSET=1` (with the SRV batch path enabled) uses a
+256-byte batch-local bitmap in place of the previous scan of earlier source
+buckets. Exact matching descriptors need no conflict search; a mismatching
+pinned CPU-only slot still spills to its dedicated request slot, and
+replacing an unpinned slot uses the same COM reference ownership. Single
+writes, oversized batches, and the unavailable-heap fallback keep their
+original paths. Compare `PERF-SRV` counts and preparation time with 0/1:
+descriptor output and create/copy counts should agree. Defaults off.
+
 ## Opt-in SPU lifted dispatch associativity
 
 `SPU_DISPATCH_CACHE_ASSOC=1` changes the existing 512-entry per-thread
