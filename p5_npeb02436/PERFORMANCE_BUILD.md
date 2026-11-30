@@ -71,6 +71,15 @@ selection. No checksum, upload, retirement or texture identity is skipped.
 `PERF-TEXPICKER` reports full miss scans avoided, heap builds, and index
 rebuilds. Defaults off; compare 0/1 in a warmed texture-heavy scene.
 
+Set `RSX_D3D12_SAMPLER_TABLE_INDEX=1` to index the existing per-submission
+sampler descriptor tables with a 256-bucket open-addressed index. Descriptor
+bytes and the full hash still determine identity; slot ordering, the 128
+table limit, shader-visible heap capacity, and the existing last-key
+fast paths are unchanged. The index resets alongside the table count and
+falls back to the original scan if disabled or inconsistent.
+`PERF-SAMPLERINDEX` counts indexed lookups, probes and hits. Defaults off
+pending D3D12 builds and warmed-scene A/B measurements.
+
 ## SPU registry cache
 
 Both P5 builds default to `PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE=ON`. On a primary
