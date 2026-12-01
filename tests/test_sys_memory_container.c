@@ -116,5 +116,22 @@ int main(void) {
   CHECK(size_of(DEFAULT_CID,&total,&avail)==CELL_OK && avail==USER_TOTAL-65536u);
  }
 
+ /* Deterministic fragmented live-range workload; compare exact placements
+  * across legacy and indexed mode in the Python driver. */
+ uint32_t live[64]={0},mix=0x9f12a3bcu;
+ uint64_t digest=1469598103934665603ull;
+ for(unsigned i=0;i<2048;++i) {
+  mix^=mix<<13; mix^=mix>>17; mix^=mix<<5;
+  unsigned slot=mix%64u;
+  if (live[slot]) { CHECK(ps3_guest_memory_free(live[slot])==CELL_OK); live[slot]=0; }
+  else {
+   unsigned bytes=128u*(1u+((mix>>8)&31u));
+   unsigned alignment=128u<<((mix>>16)&3u);
+   CHECK(ps3_guest_memory_alloc(bytes,alignment,&live[slot])==CELL_OK);
+   digest=(digest^live[slot])*1099511628211ull;
+  }
+ }
+ for(unsigned i=0;i<64;++i) if(live[i]) CHECK(ps3_guest_memory_free(live[i])==CELL_OK);
+ printf("placement digest=%016llx\n",(unsigned long long)digest);
  vm_shutdown();printf("PASS %u memory container checks\n",checks);return 0;
 }

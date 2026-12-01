@@ -25,6 +25,8 @@ void demo_spu_recomp_register(void) {
 MAIN="""#include "spu_context.h"
 #include "spu_simd_select.h"
 #include <assert.h>
+#include <stdlib.h>
+#include <string.h>
 extern void demo_spu_recomp_register(void);
 extern void demo_spu_func_00000000(spu_context*);
 static void (*entry)(spu_context*);
@@ -33,6 +35,8 @@ int main(void) {
     spu_context c={0};
     demo_spu_recomp_register();
     assert(entry);
+    const char* mode=getenv("P5_SPU_SIMD");
+    assert(ps3_spu_use_avx2()==(mode && !strcmp(mode,"SSE")?0:ps3_spu_has_avx2()));
     entry(&c);
     assert(c.value==(ps3_spu_use_avx2()?2:1));
     demo_spu_func_00000000(&c);
