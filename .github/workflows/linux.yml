@@ -718,6 +718,10 @@ jobs:
           python3 tools/test_jq_trace_report.py
           python3 tools/test_frame_latency_report.py
           python3 tools/test_sys_memory_container.py
+          PS3RECOMP_SYS_MEMORY_INDEX=1 python3 tools/test_sys_memory_container.py
+          PS3RECOMP_SYS_MEMORY_INDEX=1 PS3RECOMP_DESCRIPTOR_ARENA=1 python3 tools/test_sys_memory_container.py
+          "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror tests/test_sys_memory_active_index.c -o /tmp/test_sys_memory_active_index
+          /tmp/test_sys_memory_active_index
           python3 tools/test_spu_interpreter_handoff.py
 
       - name: Run host speed helper regressions

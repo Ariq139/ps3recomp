@@ -4,8 +4,12 @@
 
 #include "sys_memory.h"
 #include "sys_memory_release_hint.h"
+#include "sys_memory_active_index.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#include <time.h>
 #include "../../include/ps3emu/log_first.h"   /* relative: tools/test_*memory*.py compile this file alone */
 
 /* ---------------------------------------------------------------------------
@@ -47,6 +51,58 @@ static mapper_reservation s_mapper_reservations[SYS_MEMORY_ALLOC_MAX];
 
 
 static uint32_t s_total_allocated = 0;
+/* Mirror the authoritative allocation records under s_bump_lock. The index
+ * retains their original slot order; no changed first-fit placement. */
+static sys_mem_active_index s_active;
+static int s_index_enabled, s_arena_enabled, s_mem_profile;
+#define DESC_ARENA_BYTES (64u * 1024u)
+#define DESC_ARENA_SLOT_BYTES 256u
+#define DESC_ARENA_SLOTS (DESC_ARENA_BYTES / DESC_ARENA_SLOT_BYTES)
+#define DESC_TOKEN_FLAG 0x80000000u
+#define DESC_GENERATION_MAX 0x7FFFFFu
+static uint32_t s_desc_base;
+static uint32_t s_desc_generation[DESC_ARENA_SLOTS];
+static uint16_t s_desc_size[DESC_ARENA_SLOTS];
+static uint64_t s_desc_busy[DESC_ARENA_SLOTS / 64u];
+static _Atomic uint64_t s_mem_calls, s_mem_ns[5];
+#ifdef _WIN32
+static LARGE_INTEGER s_mem_freq;
+#endif
+
+static uint64_t mem_profile_now(void)
+{
+    if (!s_mem_profile) return 0;
+#ifdef _WIN32
+    LARGE_INTEGER q;
+    if (!s_mem_freq.QuadPart || !QueryPerformanceCounter(&q)) return 0;
+    return (uint64_t)(q.QuadPart / s_mem_freq.QuadPart) * 1000000000ull +
+        (uint64_t)(q.QuadPart % s_mem_freq.QuadPart) * 1000000000ull / (uint64_t)s_mem_freq.QuadPart;
+#else
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    return (uint64_t)t.tv_sec*1000000000ull + (uint64_t)t.tv_nsec;
+#endif
+}
+static void mem_profile_add(unsigned phase, uint64_t start)
+{
+    if (start) {
+        const uint64_t end=mem_profile_now();
+        if (end>=start) atomic_fetch_add_explicit(&s_mem_ns[phase],end-start,memory_order_relaxed);
+    }
+}
+static void mem_profile_report(void)
+{
+    if (!s_mem_profile) return;
+    const uint64_t n=atomic_fetch_add_explicit(&s_mem_calls,1,memory_order_relaxed)+1;
+    if (n%4096u) return;
+    fprintf(stderr,"[mem-profile] descriptor calls=%llu cumulative wall ns lock=%llu slot=%llu range=%llu commit=%llu copy=%llu\n",
+        (unsigned long long)n,
+        (unsigned long long)atomic_load_explicit(&s_mem_ns[0],memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&s_mem_ns[1],memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&s_mem_ns[2],memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&s_mem_ns[3],memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&s_mem_ns[4],memory_order_relaxed));
+}
 static uint64_t (*s_image_query)(uint64_t addr, uint64_t end);
 
 void sys_memory_set_image_query(uint64_t (*query)(uint64_t addr, uint64_t end))
@@ -125,7 +181,9 @@ static int find_guest_range(uint32_t size, uint32_t alignment,
                 continue;
             }
 
-            for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
+            for (int i = s_index_enabled ? sys_mem_index_next(&s_active,0,1) : 0;
+                 i < SYS_MEMORY_ALLOC_MAX;
+                 i = s_index_enabled ? sys_mem_index_next(&s_active,(unsigned)i+1,1) : i+1) {
                 const sys_mem_alloc_info* a = &g_sys_mem_allocs[i];
                 if (!a->active || !a->size) continue;
 
@@ -171,7 +229,9 @@ static int32_t allocate_guest_range_impl(uint32_t size, uint32_t alignment,
         return CELL_EINVAL;
 
     size = VM_ALIGN_UP(size, alignment);
+    uint64_t phase = initial_bytes ? mem_profile_now() : 0;
     bump_lock();
+    mem_profile_add(0,phase);
     sys_mem_container_info* ct = NULL;
     if (cid) {
         if (cid > SYS_MEMORY_CONTAINER_MAX || !g_sys_mem_containers[cid - 1].active) {
@@ -195,17 +255,25 @@ static int32_t allocate_guest_range_impl(uint32_t size, uint32_t alignment,
                     size, allocated, (unsigned)SYS_MEM_USER_TOTAL);
         return CELL_ENOMEM;
     }
+    phase = initial_bytes ? mem_profile_now() : 0;
     int slot = -1;
-    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
+    if (s_index_enabled) {
+        slot = sys_mem_index_next(&s_active,0,0);
+        if (slot == SYS_MEMORY_ALLOC_MAX) slot = -1;
+    } else for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
         if (!g_sys_mem_allocs[i].active) { slot = i; break; }
     }
+    mem_profile_add(1,phase);
     if (slot < 0) {
         bump_unlock();
         return CELL_ENOMEM;
     }
 
     uint32_t addr = 0;
-    if (find_guest_range(size, alignment, spill_only, &addr) != 0) {
+    phase = initial_bytes ? mem_profile_now() : 0;
+    const int range_rc = find_guest_range(size, alignment, spill_only, &addr);
+    mem_profile_add(2,phase);
+    if (range_rc != 0) {
         bump_unlock();
         return CELL_ENOMEM;
     }
@@ -213,6 +281,7 @@ static int32_t allocate_guest_range_impl(uint32_t size, uint32_t alignment,
 
     sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
     a->active       = 1;
+    sys_mem_index_set(&s_active,(unsigned)slot,1);
     a->addr         = addr;
     a->size         = size;
     a->container_id = (int32_t)cid;
@@ -224,9 +293,13 @@ static int32_t allocate_guest_range_impl(uint32_t size, uint32_t alignment,
 
     bump_unlock();
 
-    if (vm_commit(addr, size) != CELL_OK) {
+    phase = initial_bytes ? mem_profile_now() : 0;
+    const int32_t commit_rc = vm_commit(addr,size);
+    mem_profile_add(3,phase);
+    if (commit_rc != CELL_OK) {
         bump_lock();
         a->active = 0;
+        sys_mem_index_set(&s_active,(unsigned)slot,0);
         if (account_user_memory) s_total_allocated -= size;
         if (ct) ct->used_size -= size;
         bump_unlock();
@@ -234,8 +307,11 @@ static int32_t allocate_guest_range_impl(uint32_t size, uint32_t alignment,
     }
     /* A previously freed range is already committed and therefore is not
      * cleared by the host VM. Give a reused PS3 allocation fresh zeroed pages. */
-    if (initial_bytes) memcpy(vm_to_host(addr), initial_bytes, size);
-    else if (reused) memset(vm_to_host(addr), 0, size);
+    if (initial_bytes) {
+        phase = mem_profile_now();
+        memcpy(vm_to_host(addr), initial_bytes, size);
+        mem_profile_add(4,phase);
+    } else if (reused) memset(vm_to_host(addr), 0, size);
 
     *out_addr = addr;
     if (slot_hint) *slot_hint = (uint32_t)slot + 1u;
@@ -251,16 +327,74 @@ static int32_t allocate_guest_range(uint32_t size, uint32_t alignment,
         account_user_memory, spill_only, cid, out_addr, NULL, NULL);
 }
 
+/* Reserve an ordinary first-fit range once, charge the entire arena, and
+ * never expose its backing allocation to generic free. All slot state is
+ * protected by the allocator lock. No EA is published before copying.
+ * Full arena, allocation failure or generation exhaustion uses legacy alloc.
+ * Opt-in because reservation size and descriptor EAs change. */
+static int desc_arena_try(const void* bytes,uint32_t size,uint32_t* addr,uint32_t* hint)
+{
+    const uint64_t lock0=mem_profile_now();
+    bump_lock();
+    mem_profile_add(0,lock0);
+    if (!s_desc_base) {
+        const uint64_t start=mem_profile_now();
+        int slot=sys_mem_index_next(&s_active,0,0);
+        mem_profile_add(1,start);
+        uint32_t base=0;
+        if (slot == SYS_MEMORY_ALLOC_MAX || s_total_allocated > SYS_MEM_USER_TOTAL ||
+            DESC_ARENA_BYTES > SYS_MEM_USER_TOTAL-s_total_allocated) {
+            bump_unlock(); return 0;
+        }
+        uint64_t phase=mem_profile_now();
+        int found=find_guest_range(DESC_ARENA_BYTES,DESC_ARENA_BYTES,0,&base);
+        mem_profile_add(2,phase);
+        if (found || !base) { bump_unlock(); return 0; }
+        phase=mem_profile_now();
+        int32_t rc=vm_commit(base,DESC_ARENA_BYTES);
+        mem_profile_add(3,phase);
+        if (rc != CELL_OK) { bump_unlock(); return 0; }
+        g_sys_mem_allocs[slot]=(sys_mem_alloc_info){1,base,DESC_ARENA_BYTES,0,VM_PAGE_SIZE,SYS_MEM_ALLOC_KIND_DESCRIPTOR_ARENA};
+        sys_mem_index_set(&s_active,(unsigned)slot,1);
+        s_desc_base=base;
+        s_total_allocated+=DESC_ARENA_BYTES;
+        if (base+DESC_ARENA_BYTES>g_sys_mem_bump_ptr) g_sys_mem_bump_ptr=base+DESC_ARENA_BYTES;
+    }
+    uint64_t phase=mem_profile_now();
+    unsigned slot=DESC_ARENA_SLOTS;
+    for (unsigned w=0;w<DESC_ARENA_SLOTS/64u;++w) {
+        uint64_t free_bits=~s_desc_busy[w];
+        if (free_bits) { slot=w*64u+sys_mem_low_bit(free_bits); break; }
+    }
+    mem_profile_add(1,phase);
+    if (slot==DESC_ARENA_SLOTS) { bump_unlock(); return 0; }
+    s_desc_busy[slot/64u]|=1ull<<(slot%64u);
+    ++s_desc_generation[slot];
+    s_desc_size[slot]=(uint16_t)size;
+    const uint32_t ea=s_desc_base+slot*DESC_ARENA_SLOT_BYTES;
+    phase=mem_profile_now();
+    memcpy(vm_to_host(ea),bytes,size);
+    mem_profile_add(4,phase);
+    *addr=ea;
+    *hint=DESC_TOKEN_FLAG|(s_desc_generation[slot]<<8)|slot;
+    bump_unlock();
+    return 1;
+}
+
 int32_t ps3_guest_memory_alloc_descriptor(const void* bytes, uint32_t size,
                                          uint32_t* out_addr, uint32_t* slot_hint)
 {
     if (!bytes || !out_addr || !slot_hint || (size != 128u && size != 256u))
         return CELL_EINVAL;
     *slot_hint = 0;
-    /* Size equals the aligned allocation size: copy initializes every byte.
-     * No idle guest allocation, changed first-fit placement or skipped commit. */
-    return allocate_guest_range_impl(size, 128u, VM_PAGE_SIZE,
+    if (s_arena_enabled && desc_arena_try(bytes,size,out_addr,slot_hint)) {
+        mem_profile_report(); return CELL_OK;
+    }
+    /* The default/fallback keeps original first-fit placement and commit. */
+    int32_t rc=allocate_guest_range_impl(size, 128u, VM_PAGE_SIZE,
         SYS_MEM_ALLOC_KIND_MEMORY, 1, 0, 0, out_addr, bytes, slot_hint);
+    mem_profile_report();
+    return rc;
 }
 
 int sys_memory_contains(uint32_t addr, uint32_t size)
@@ -271,6 +405,12 @@ int sys_memory_contains(uint32_t addr, uint32_t size)
     const uint64_t end = (uint64_t)addr + size;
     int found = 0;
     bump_lock();
+    if (s_desc_base && addr>=s_desc_base && (uint64_t)addr<(uint64_t)s_desc_base+DESC_ARENA_BYTES) {
+        unsigned slot=(addr-s_desc_base)/DESC_ARENA_SLOT_BYTES;
+        uint32_t start=s_desc_base+slot*DESC_ARENA_SLOT_BYTES;
+        found=s_desc_size[slot] && end<=(uint64_t)start+s_desc_size[slot];
+        bump_unlock(); return found;
+    }
     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
         const sys_mem_alloc_info* a = &g_sys_mem_allocs[i];
         if (a->active && addr >= a->addr && end <= (uint64_t)a->addr + a->size) {
@@ -301,12 +441,26 @@ int32_t ps3_guest_memory_alloc_spill(uint32_t size, uint32_t alignment,
 int32_t ps3_guest_memory_free_descriptor(uint32_t addr, uint32_t slot_hint)
 {
     bump_lock();
+    if (s_desc_base && addr>=s_desc_base && (uint64_t)addr<(uint64_t)s_desc_base+DESC_ARENA_BYTES) {
+        const unsigned slot=(addr-s_desc_base)/DESC_ARENA_SLOT_BYTES;
+        const uint32_t expected=DESC_TOKEN_FLAG|(s_desc_generation[slot]<<8)|slot;
+        if (addr!=s_desc_base+slot*DESC_ARENA_SLOT_BYTES ||
+            !s_desc_size[slot] || slot_hint!=expected) {
+            bump_unlock(); return CELL_EINVAL;
+        }
+        s_desc_size[slot]=0;
+        /* Retire the slot permanently on generation exhaustion, not wrap. */
+        if (s_desc_generation[slot]!=DESC_GENERATION_MAX)
+            s_desc_busy[slot/64u]&=~(1ull<<(slot%64u));
+        bump_unlock(); return CELL_OK;
+    }
     const int slot = sys_mem_release_slot(g_sys_mem_allocs, SYS_MEMORY_ALLOC_MAX, addr, slot_hint);
     if (slot >= 0) {
         sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
         if (s_total_allocated >= a->size) s_total_allocated -= a->size;
         else s_total_allocated = 0;
         a->active = 0;
+        sys_mem_index_set(&s_active,(unsigned)slot,0);
         bump_unlock();
         return CELL_OK;
     }
@@ -391,6 +545,7 @@ int64_t sys_memory_free(ppu_context* ctx)
                 s_total_allocated = 0;
             }
             g_sys_mem_allocs[i].active = 0;
+            sys_mem_index_set(&s_active,(unsigned)i,0);
             bump_unlock(); return CELL_OK;
         }
     }
@@ -685,6 +840,7 @@ int64_t sys_mmapper_free_address(ppu_context* ctx)
             g_sys_mem_allocs[i].kind == SYS_MEM_ALLOC_KIND_MAPPER_ADDRESS &&
             g_sys_mem_allocs[i].addr == addr) {
             g_sys_mem_allocs[i].active = 0;
+            sys_mem_index_set(&s_active,(unsigned)i,0);
             bump_unlock();
             return CELL_OK;
         }
@@ -825,6 +981,22 @@ void sys_memory_init(lv2_syscall_table* tbl)
 {
     bump_lock();
     memset(g_sys_mem_allocs,     0, sizeof(g_sys_mem_allocs));
+    memset(&s_active,0,sizeof(s_active));
+    s_desc_base=0;
+    memset(s_desc_busy,0,sizeof(s_desc_busy));
+    memset(s_desc_size,0,sizeof(s_desc_size));
+    memset(s_desc_generation,0,sizeof(s_desc_generation));
+    const char* index=getenv("PS3RECOMP_SYS_MEMORY_INDEX");
+    const char* arena=getenv("PS3RECOMP_DESCRIPTOR_ARENA");
+    const char* profile=getenv("PS3RECOMP_SYS_MEMORY_PROFILE");
+    s_index_enabled=index && !strcmp(index,"1");
+    s_arena_enabled=arena && !strcmp(arena,"1");
+    s_mem_profile=profile && !strcmp(profile,"1");
+#ifdef _WIN32
+    if (s_mem_profile) QueryPerformanceFrequency(&s_mem_freq);
+#endif
+    atomic_store(&s_mem_calls,0);
+    for (unsigned i=0;i<5;++i) atomic_store(&s_mem_ns[i],0);
     memset(g_sys_mem_containers, 0, sizeof(g_sys_mem_containers));
     memset(g_sys_mmapper_shared, 0, sizeof(g_sys_mmapper_shared));
     g_sys_mem_bump_ptr = 0;
