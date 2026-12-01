@@ -607,8 +607,10 @@ static void jq_wait_for_tag_mask(u32 slot, u32 mask)
 {
     if (slot >= CELL_SPURS_JQ_MAX_QUEUES || !mask) return;
     uint64_t target[32] = {0};
+    const uint64_t lock0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     jq_lock();
-    const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+    const uint64_t ft0 = lock0 ? ps3_ft_now() : 0;
+    if (ft0) ps3_ft_span(PS3_FT_JQ_SYNC_LOCK, ps3_ft_host_tid(), slot, mask, lock0, ft0);
     const uint32_t host_tid = ft0 ? ps3_ft_host_tid() : 0;
     if (!ft0) {
         /* Only currently pending tags can delay this snapshot. Later
@@ -671,6 +673,8 @@ static int jq_create_state(u32 handle_ea, u32 max_jobs)
             atomic_store(&s_tag_submitted[slot][tag], 0);
             atomic_store(&s_tag_completed[slot][tag], 0);
         }
+        if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
+            ps3_ft_span(PS3_FT_JQ_LIFETIME, (u32)slot, handle_ea, 1, now, now); }
     }
     jq_unlock();
     if (slot >= 0) vm_write32(handle_ea, (u32)slot);
@@ -830,6 +834,8 @@ s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
     jq_notify_producers();
     while (q->jobCount) jq_await();
     q->in_use = 0;
+    if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
+        ps3_ft_span(PS3_FT_JQ_LIFETIME, slot, jq_ea, 0, now, now); }
     for (int i = 0; i < CELL_SPURS_JQ_MAX_PORTS; ++i)
         if (s_ports[i].in_use && s_ports[i].queue_slot == slot)
             s_ports[i].in_use = 0;
@@ -979,6 +985,7 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
         atomic_store_explicit(&async_copy_enabled, async_copy, memory_order_release);
     }
     if (copy_push && async_copy) {
+        const uint64_t alloc0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         u32 copied_ea = 0;
         const int recycle = jq_descriptor_recycle_enabled();
         const int32_t result = recycle
@@ -989,6 +996,8 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
             if (!recycle) memcpy(vm_base + copied_ea, t->descriptor, jobSize);
             t->job_ea = copied_ea;
         }
+        if (alloc0) ps3_ft_span(PS3_FT_JQ_DESC_ALLOC, ps3_ft_host_tid(), slot,
+                               job_ea, alloc0, ps3_ft_now());
     }
     const int synchronous_copy = copy_push && !t->owned_descriptor;
     const uint64_t capacity0 = PS3_FT_ON() ? ps3_ft_now() : 0;

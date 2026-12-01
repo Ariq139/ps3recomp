@@ -1793,6 +1793,7 @@ static int spu_workload_dispatch_job_internal(const uint8_t* image,
 
     const int profile_period = spu_job_profile_period_seconds();
     const double profile_start = profile_period ? spu_job_profile_now() : 0.0;
+    const uint64_t ft_lookup = desc_copy && PS3_FT_ON() ? ps3_ft_now() : 0;
 
     uint64_t fp = fingerprint
         ? spu_immutable_fingerprint_get(fingerprint, image, image_size, spu_workload_fingerprint)
@@ -1809,10 +1810,11 @@ static int spu_workload_dispatch_job_internal(const uint8_t* image,
         job_abi = e->job_abi;
     }
     if (!fn) fn = find_raw_region(image, image_size, &image_id, &job_abi);
-    if (desc_copy && PS3_FT_ON()) {
+    if (ft_lookup) {
         const uint64_t now = ps3_ft_now();
-        ps3_ft_span(PS3_FT_JQ_IMAGE, ps3_ft_host_tid(), (uint32_t)image_id,
-                    job_ea, now, now);
+        const uint32_t tid = ps3_ft_host_tid();
+        ps3_ft_span(PS3_FT_JOB_PHASE, tid, fn ? (uint32_t)image_id : UINT32_MAX, 0, ft_lookup, now);
+        ps3_ft_span(PS3_FT_JQ_IMAGE, tid, (uint32_t)image_id, job_ea, now, now);
     }
     if (!fn) {
         if (profile_period)

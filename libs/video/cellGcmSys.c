@@ -2208,9 +2208,13 @@ static int gcm_spu_put_kick_on(void)
 void gcm_note_spu_put(u32 ea, u32 size)
 {
     /* [ea, ea + size) covers the put word (unsigned: a transfer below it wraps). */
-    if (size && GCM_CONTROL_GUEST_ADDR - ea < size && gcm_spu_put_kick_on()) {
-        atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
-        gcm_walker_wake();
+    if (size && GCM_CONTROL_GUEST_ADDR - ea < size) {
+        if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
+            ps3_ft_span(PS3_FT_SPU_PUT, ps3_ft_host_tid(), ea, size, now, now); }
+        if (gcm_spu_put_kick_on()) {
+            atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
+            gcm_walker_wake();
+        }
     }
     if (!size || size > 0x40000u) return;
     u32 room = 0;

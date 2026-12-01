@@ -50,7 +50,8 @@ def load(path):
     with open(path) as f:
         for line in f:
             if line.startswith("#"):
-                header = line.strip()
+                if line.startswith("# ps3_ftrace "):
+                    header = line.strip()
                 continue
             if line.startswith("T "):
                 _, tid, name = line.rstrip("\n").split(" ", 2)
@@ -182,8 +183,11 @@ def main():
         print(f"  Host present spans: {len(present_ends)}, median end interval "
               f"{statistics.median(b-a for a,b in zip(present_ends, present_ends[1:])):.2f} ms "
               "(API return, not scanout)")
-    from jq_trace_report import analyze as analyze_jq, load as load_jq
-    jq = analyze_jq(*load_jq(args.trace))
+    from jq_trace_report import analyze as analyze_jq
+    import re
+    match = re.search(r"\bdropped=(\d+)\b", header)
+    jq = analyze_jq(((k, who, a, b, t0*1000, t1*1000) for k, who, a, b, t0, t1 in spans),
+                    int(match[1]) if match else None)
     print(f"  JQ complete tuples={jq['complete_job_records']}, excluded={jq['excluded_job_keys']}, dropped={jq['dropped']}")
     print("  Run jq_trace_report.py for per-job tuples and queue-delay percentiles; no critical path is inferred.")
 
