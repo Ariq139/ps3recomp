@@ -4,6 +4,8 @@
 #include "rsx_commands.h"
 #include "rsx_primitives.h"
 #include "rsx_index_prepare.h"
+#include "rsx_raw_frequency.h"
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -36,6 +38,48 @@ static u32 rsx_raw_vertex_source(u32 primitive, u32 output, int flat)
 
 #include "rsx_primitive_expand.h"
 
+/* The restart marker is compared against the original index, BEFORE the
+ * 20-bit base-index wrap. Snapshot the unbased values once, then count and
+ * expand each independent segment using the existing raw primitive ordering.
+ * Count-only and emission passes must see the same immutable source. */
+static inline u32 rsx_raw_restart_index_be(const u8* p, unsigned width)
+{
+    return width == 2 ? ((u32)p[0] << 8) | p[1]
+        : ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+
+static inline int rsx_raw_restart_expand(const u32* raw, u32 count,
+    u32 marker, u32 primitive, u32 base, int flat, u32* out, u32 capacity,
+    u32* output_count)
+{
+    if (primitive != RSX_PRIMITIVE_TRIANGLES && primitive != RSX_PRIMITIVE_QUADS &&
+        primitive != RSX_PRIMITIVE_TRIANGLE_STRIP &&
+        primitive != RSX_PRIMITIVE_TRIANGLE_FAN) return 0;
+    u32 total = 0, first = 0;
+    for (u32 i = 0;; ++i) {
+        if (i != count && raw[i] != marker) continue;
+        const u32 length = i - first;
+        /* Match the CPU fallback: drop incomplete lists and restart strip
+         * winding / fan anchor at every marker, including consecutive cuts. */
+        const u64 expanded = primitive == RSX_PRIMITIVE_TRIANGLES
+            ? length / 3u * 3u : primitive == RSX_PRIMITIVE_QUADS
+            ? (u64)(length / 4u) * 6u : length >= 3u
+            ? (u64)(length - 2u) * 3u : 0u;
+        if (expanded > capacity - total) return 0;
+        if (out) {
+            for (u32 j = 0; j < (u32)expanded; ++j) {
+                const u32 source = first + rsx_raw_vertex_source(primitive, j, flat);
+                out[total + j] = (raw[source] + base) & 0x000FFFFFu;
+            }
+        }
+        total += (u32)expanded;
+        if (i == count) break;
+        first = i + 1u;
+    }
+    *output_count = total;
+    return 1;
+}
+
 typedef struct {
     u32 source, size, destination;
 } rsx_raw_vertex_range;
@@ -47,6 +91,16 @@ typedef struct {
     u32 range_count, bytes;
 } rsx_raw_vertex_plan;
 
+static inline int rsx_raw_frequency_range_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_RAW_FREQUENCY_RANGE");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled;
+}
+
 /* Snapshot the union of referenced guest ranges. Interleaved attributes share
  * one copy; descriptors retain their own stride, frequency and byte offset. */
 static int rsx_raw_vertex_prepare_range(const rsx_state* state, u32 mask,
@@ -55,6 +109,7 @@ static int rsx_raw_vertex_prepare_range(const rsx_state* state, u32 mask,
 {
     if (!state || !count || !resolve || !plan) return 0;
     u32 sources[16] = {0};
+    const int tight_frequency = rsx_raw_frequency_range_enabled();
     memset(plan, 0, sizeof(*plan));
     plan->header[0] = RSX_RAW_VERTEX_HEADER_BYTES;
     plan->header[1] = count;
@@ -70,16 +125,9 @@ static int rsx_raw_vertex_prepare_range(const rsx_state* state, u32 mask,
             : (a->type == 4 || a->type == 7) ? 1 : 2;
         const u32 element_bytes = a->type == 6 ? 4 : component * n;
         const u32 modulo = (state->frequency_divider_op >> i) & 1u;
-        u32 first = lo, last = hi;
-        if (a->frequency && (a->frequency != 1 || modulo)) {
-            if (modulo) {
-                first = 0;
-                last = hi < a->frequency ? hi : a->frequency - 1;
-            } else {
-                first /= a->frequency;
-                last /= a->frequency;
-            }
-        }
+        u32 first, last;
+        rsx_raw_frequency_range(lo, hi, a->frequency, modulo,
+            tight_frequency, &first, &last);
         const u32 base = (state->vertex_data_base_offset +
             (a->offset & 0x7FFFFFFFu)) & 0x0FFFFFFFu;
         const u64 begin = (u64)base + (u64)first * a->stride;
@@ -150,6 +198,23 @@ static int rsx_raw_vertex_prepare(const rsx_state* state, u32 mask,
                                         resolve, plan);
 }
 
+/* Bounds are shared with the non-indexed packet fallback. Only mutate
+ * indices or fill the dense ID array after the complete plan fits. */
+static inline int rsx_raw_vertex_indexed_prepare_bounds(const rsx_state* state, u32 mask,
+    u32* indices, u32 count, u32* dense, u32 capacity,
+    u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan, int simd, u32 lo, u32 hi)
+{
+    if (!count || count > capacity / 4u || (u64)hi - lo + 1u >= count) return 0;
+    const u32 dense_count = hi - lo + 1u;
+    const u32 index_bytes = (count * 4u + 15u) & ~15u;
+    if (index_bytes > capacity) return 0;
+    if (!rsx_raw_vertex_prepare_range(state, mask, lo, hi, dense_count,
+            capacity - index_bytes, resolve, plan)) return 0;
+    for (u32 i = 0; i < dense_count; ++i) dense[i] = lo + i;
+    rsx_index_rebase(indices, count, lo, simd);
+    return 1;
+}
+
 static int rsx_raw_vertex_indexed_prepare_simd(const rsx_state* state, u32 mask,
     u32* indices, u32 count, u32* dense, u32 capacity,
     u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan, int simd)
@@ -157,15 +222,24 @@ static int rsx_raw_vertex_indexed_prepare_simd(const rsx_state* state, u32 mask,
     if (!count || count > capacity / 4u) return 0;
     u32 lo, hi;
     rsx_index_bounds(indices, count, &lo, &hi, simd);
-    if ((u64)hi - lo + 1u >= count) return 0;
-    const u32 dense_count = hi - lo + 1u;
-    const u32 index_bytes = (count * 4u + 15u) & ~15u;
-    if (index_bytes > capacity) return 0;
-    for (u32 i = 0; i < dense_count; ++i) dense[i] = lo + i;
-    if (!rsx_raw_vertex_prepare_range(state, mask, lo, hi, dense_count,
-            capacity - index_bytes, resolve, plan)) return 0;
-    rsx_index_rebase(indices, count, lo, simd);
-    return 1;
+    return rsx_raw_vertex_indexed_prepare_bounds(state, mask, indices, count, dense,
+        capacity, resolve, plan, simd, lo, hi);
+}
+
+/* Return 2 for native indexed, 1 for expanded IDs, 0 for CPU fallback.
+ * The precomputed bounds refer to the original IDs; the indexed helper
+ * changes them only on success. */
+static inline int rsx_raw_vertex_prepare_best(const rsx_state* state, u32 mask,
+    u32* indices, u32 count, u32* dense, u32 capacity,
+    u32 (*resolve)(int, u32), rsx_raw_vertex_plan* plan, int indexed, int simd)
+{
+    if (!count || !indices || count > capacity / 4u) return 0;
+    u32 lo, hi;
+    rsx_index_bounds(indices, count, &lo, &hi, simd);
+    if (indexed && rsx_raw_vertex_indexed_prepare_bounds(state, mask, indices,
+            count, dense, capacity, resolve, plan, simd, lo, hi)) return 2;
+    return rsx_raw_vertex_prepare_range(state, mask, lo, hi, count, capacity,
+                                        resolve, plan);
 }
 
 static inline int rsx_raw_vertex_indexed_prepare(const rsx_state* state, u32 mask,

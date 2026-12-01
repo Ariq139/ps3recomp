@@ -157,6 +157,50 @@ int main(void)
            test_gpu_views[2].Texture2D.MipLevels == 1);
     rsx_d3d12_srv_cache_reset(&test_cache);
     assert(test_refs == 0);
-    puts("D3D12 SRV cache: reuse, dimensions, nulls, reset, references, collisions and batching passed");
+    /* Exact table ownership: A/B/A hits a non-adjacent immutable table.
+     * Keep references through lookup; consuming a hit must not drop the
+     * cache's references. A differing mip or resource must miss. */
+    rsx_d3d12_srv_table_cache tables = {0};
+    uint32_t owner = 0;
+    rsx_d3d12_srv_request pending[2] = {0};
+    for (unsigned material = 0; material < 2; ++material) {
+        pending[0].resource = &test_resource;
+        test_addref(&test_resource);
+        pending[0].desc = test_gpu_views[0];
+        pending[0].desc.Texture2D.MipLevels = material + 1;
+        pending[1].desc = test_gpu_views[2];
+        assert(!rsx_d3d12_srv_table_lookup(&tables, pending, 2, &owner));
+        rsx_d3d12_srv_table_store(&tables, pending, 2, 10 + material);
+        assert(!pending[0].resource);
+    }
+    assert(test_refs == 2);
+    pending[0].resource = &test_resource;
+    test_addref(&test_resource);
+    pending[0].desc.Texture2D.MipLevels = 1;
+    assert(rsx_d3d12_srv_table_lookup(&tables, pending, 2, &owner) && owner == 10);
+    assert(!rsx_d3d12_srv_table_lookup(&tables, pending, 1, &owner));
+    rsx_d3d12_srv_request_release(&pending[0]);
+    assert(test_refs == 2);
+    assert(!rsx_d3d12_srv_table_lookup(&tables, pending, 2, &owner));
+    /* Fill and wrap the bounded cache; old identity references are released. */
+    for (unsigned i = 0; i < D3D12_SRV_TABLE_RECENT; ++i) {
+        pending[0].resource = &test_resource;
+        test_addref(&test_resource);
+        pending[0].desc.Texture2D.MipLevels = i + 3;
+        rsx_d3d12_srv_table_store(&tables, pending, 2, 20 + i);
+    }
+    assert(test_refs == D3D12_SRV_TABLE_RECENT);
+    pending[0].resource = &test_resource;
+    test_addref(&test_resource);
+    pending[0].desc.Texture2D.MipLevels = 1;
+    assert(!rsx_d3d12_srv_table_lookup(&tables, pending, 2, &owner));
+    pending[0].desc.Texture2D.MipLevels = 3;
+    assert(rsx_d3d12_srv_table_lookup(&tables, pending, 2, &owner) && owner == 20);
+    rsx_d3d12_srv_request_release(&pending[0]);
+    rsx_d3d12_srv_table_reset(&tables);
+    assert(test_refs == 0);
+    assert(!rsx_d3d12_srv_table_lookup(&tables, pending, 2, &owner));
+    rsx_d3d12_srv_table_reset(&tables);
+    puts("D3D12 SRV cache: reuse, dimensions, nulls, reset, references, collisions, batching and recent tables passed");
     return 0;
 }

@@ -1632,7 +1632,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
  * ===========================================================================*/
 typedef void (*spu_fn)(spu_context*);
 
-typedef struct {
+typedef struct spu_reg_entry {
     uint32_t addr;
     spu_fn   fn;
     int      image_id;   /* which recompiled image this function belongs to */
@@ -1793,16 +1793,16 @@ static inline uint32_t spu_lookup_cache_hash(uint32_t addr, int image_id)
 _Static_assert((PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS &
                (PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS - 1u)) == 0,
                "SPU lookup cache size must be a power of two");
-typedef struct {
-    uint32_t epoch, addr;
-    int image_id;
-    const spu_reg_entry* match;
-} spu_lookup_cache_entry;
+#include "spu_lookup_victim_cache.h"
 static SPU_TLS spu_lookup_cache_entry
     s_lookup_cache[PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS];
+#if PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
+static SPU_TLS spu_lookup_cache_entry
+    s_lookup_victim_cache[PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS];
+#endif
 #endif
 
-spu_fn spu_lookup(uint32_t addr, int image_id)
+static inline const spu_reg_entry* spu_lookup_entry(uint32_t addr, int image_id)
 {
     const spu_reg_entry* match = NULL;
 #if PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS > 0
@@ -1811,11 +1811,19 @@ spu_fn spu_lookup(uint32_t addr, int image_id)
     const uint32_t slot = spu_lookup_cache_hash(addr, image_id) &
                          (PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS - 1u);
     spu_lookup_cache_entry* cache = &s_lookup_cache[slot];
-    if (cache->epoch == epoch && cache->addr == addr &&
-        cache->image_id == image_id) {
+    if (spu_lookup_cache_matches(cache, epoch, addr, image_id)) {
         match = cache->match;
         goto found;
     }
+#if PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
+    const spu_lookup_cache_entry* victim = spu_lookup_victim_probe(
+        s_lookup_victim_cache, PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS - 1u,
+        cache, epoch, addr, image_id);
+    if (victim) {
+        match = victim->match; /* includes cached misses */
+        goto found;
+    }
+#endif
 #endif
     /* First registered match wins, including image-zero wildcards. Cache
      * registry results only; no LS-byte, residency, or SMC check is removed. */
@@ -1834,9 +1842,38 @@ spu_fn spu_lookup(uint32_t addr, int image_id)
     cache->epoch = epoch;
 found:
 #endif
+    return match;
+}
+
+spu_fn spu_lookup(uint32_t addr, int image_id)
+{
+    const spu_reg_entry* match = spu_lookup_entry(addr, image_id);
     if (match && match->image_id != image_id)
         spu_report_cross_image(addr, image_id, match->image_id);
     return match ? match->fn : NULL;
+}
+
+#include "spu_overlay_lookup_cache.h"
+static SPU_TLS spu_overlay_lookup_entry t_overlay_lookup[SPU_OVERLAY_CACHE_SLOTS];
+
+/* Only the musttail dispatcher's existing ordinary registry fast path
+ * calls this. Never substitute it for the full residency-aware resolver. */
+spu_fn spu_lookup_overlay_first(uint32_t addr, int overlay, int base)
+{
+    static int enabled = -1;
+    int mode = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+    if (mode < 0) {
+        const char* e = getenv("SPU_MT_OVERLAY_CACHE");
+        mode = e && !strcmp(e, "1");
+        __atomic_store_n(&enabled, mode, __ATOMIC_RELAXED);
+    }
+    if (!mode || !overlay) {
+        spu_fn fn = overlay ? spu_lookup(addr, overlay) : NULL;
+        return fn ? fn : spu_lookup(addr, base);
+    }
+    const uint32_t epoch = atomic_load_explicit(&s_registry_count, memory_order_acquire) + 1u;
+    return spu_overlay_lookup_cached(t_overlay_lookup, epoch, addr, overlay, base,
+        spu_lookup_entry, spu_report_cross_image);
 }
 
 /* Indirect dispatch resolves the same (address, image) pairs on every guest
@@ -1955,8 +1992,8 @@ static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa
  * admits NULL only without bounded resident code, whose verification can
  * depend on LS bytes. SPU_DISPATCH_CACHE=shadow still resolves every hit. */
 #include "spu_dcache_policy.h"
-#define SPU_DCACHE_ENTRIES 512u
 static SPU_TLS spu_dcache_ent t_dcache[SPU_DCACHE_ENTRIES];
+static SPU_TLS uint8_t t_dcache_next[SPU_DCACHE_SETS];
 static uint32_t s_dcache_next_id;
 static unsigned long long s_dcache_hits, s_dcache_misses, s_dcache_shadow_bad;
 static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
@@ -1968,6 +2005,8 @@ static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
         m = !e ? 1 : (!strcmp(e, "0") || !strcmp(e, "off")) ? 0 : !strcmp(e, "shadow") ? 2 : 1;
         const char* negative = getenv("SPU_DISPATCH_CACHE_MISSES");
         if (m && negative && !strcmp(negative, "1")) m |= SPU_DCACHE_NEGATIVE;
+        const char* assoc = getenv("SPU_DISPATCH_CACHE_ASSOC");
+        if (m && assoc && !strcmp(assoc, "1")) m |= SPU_DCACHE_ASSOC;
         __atomic_store_n(&s_mode, m, __ATOMIC_RELAXED);
     }
     return m;
@@ -1996,9 +2035,11 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
     /* Read before the resolver walks the registry: an entry is never keyed by
      * a count newer than the registry it saw. */
     const uint32_t rgen = atomic_load_explicit(&s_registry_count, memory_order_acquire);
-    spu_dcache_ent* e = &t_dcache[((lsa >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
+    int hit;
+    spu_dcache_ent* e = spu_dcache_probe(t_dcache, t_dcache_next, c,
+        id, lsa, rgen, mode, &hit);
     const int shadow = (mode & 3) == 2;
-    if (spu_dcache_matches(e, c, id, lsa, rgen, mode)) {
+    if (hit) {
         if (e->reloc) c->reloc_delta = e->reloc_delta;
         if (shadow) {
             __atomic_fetch_add(&s_dcache_hits, 1, __ATOMIC_RELAXED);
@@ -2023,7 +2064,8 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
     const spu_lifted_fn fn = spu_lifted_lookup_full(ctx, lsa, &reloc);
     /* A successful resolution can verify a pending slot; snapshot the
      * residency after it. Negative admission rejects every bounded slot. */
-    spu_dcache_store(e, c, id, lsa, rgen, fn, reloc, mode);
+    if (spu_dcache_store(e, c, id, lsa, rgen, fn, reloc, mode))
+        spu_dcache_note_store(t_dcache, t_dcache_next, e, mode);
     return fn;
 }
 

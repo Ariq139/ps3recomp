@@ -326,4 +326,10 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes);
  * same walk; malformed input leaves these at zero and ~0u respectively. */
 u32 rsx_fp_code_hash_ex(const u8* ucode, u32 max_bytes,
                        u32* out_bytes, u32* out_texture_units);
+/* Same code identity and texture walk, also emit inline CONST offsets in
+ * decompiler order without decoding payloads. Size/count remain zero on
+ * malformed input or insufficient offset capacity. */
+u32 rsx_fp_code_hash_layout(const u8* ucode, u32 max_bytes,
+    u32* out_bytes, u32* out_texture_units,
+    u32* offsets, u32 offset_capacity, u32* out_count);
 #endif /* PS3RECOMP_RSX_FP_DECOMPILER_H */

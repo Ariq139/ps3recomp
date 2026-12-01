@@ -31,16 +31,19 @@ with tempfile.TemporaryDirectory(prefix='spu-registry-test-') as directory:
                     '{ return spu_lookup_cache_hash(addr, image_id); }\n', encoding='utf-8')
     fixture = root / 'runtime/spu/tests/test_spu_lookup_cache.c'
     includes = [root / 'include', root / 'runtime/spu']
-    for mix in (0, 1):
-        binary = temp / (f'test-mix-{mix}.exe' if os.name == 'nt' else f'test-mix-{mix}')
+    for mix, victim in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        name = f'test-mix-{mix}-victim-{victim}'
+        binary = temp / (name + '.exe' if os.name == 'nt' else name)
         if os.name == 'nt':
             command = [args.compiler, '/nologo', '/O2', '/UNDEBUG', '/D_CRT_SECURE_NO_WARNINGS',
                        f'/DPS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX={mix}',
+                       f'/DPS3RECOMP_SPU_LOOKUP_VICTIM_CACHE={victim}',
                        *['/I' + str(path) for path in includes], str(fixture), str(unit),
                        '/Fo:' + str(temp) + os.sep, '/Fe:' + str(binary)]
         else:
             command = [args.compiler, '-std=c17', '-O2', '-UNDEBUG',
                        f'-DPS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX={mix}',
+                       f'-DPS3RECOMP_SPU_LOOKUP_VICTIM_CACHE={victim}',
                        *['-I' + str(path) for path in includes], str(fixture), str(unit), '-o', str(binary)]
         subprocess.run(command, check=True)
         subprocess.run([str(binary)], check=True, timeout=10)

@@ -525,6 +525,10 @@ int rsx_replay_skipped_sync_method(u32 subchannel, u32 method, u32 data);
  * (the caller then hands the words to rsx_process_method one by one). */
 int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count);
 
+/* Try a contiguous prefix of one non-incrementing DRAW_INDEX_ARRAY
+ * packet. Return the number of consumed words, or zero for normal dispatch. */
+u32 rsx_try_indexed_draw_run(rsx_state* state, const u8* src, u32 words);
+
 /* Process a command buffer segment.
  * buf:  pointer to command buffer data (host memory)
  * size: size in bytes
@@ -572,6 +576,12 @@ typedef struct rsx_backend {
      * END with a temporary stream valid for the duration of the call. */
     void (*draw_indexed_immediate)(void* userdata, u32 primitive,
                                    const u32* indices, u32 count);
+
+    /* Optional raw-only fast path for a contiguous, triangle-aligned prefix
+     * of one FIFO packet. Return 0 without publishing geometry on rejection.
+     * Other backends keep their existing per-method dispatch. */
+    int (*try_draw_indexed_run)(void* userdata, const rsx_state* state,
+                                u32 first, u32 count, u32 words);
 } rsx_backend;
 
 /* Register a backend. Call before any RSX processing. */
