@@ -51,7 +51,7 @@ import sys
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from register_regions import SPU_PURE_GPR, PureGprLine, promote_register_regions
+from register_regions import SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine, promote_register_regions
 
 try:
     from spu_disasm import SPUInstruction, disassemble_spu, spu_decode, CHANNEL_NAMES
@@ -521,6 +521,8 @@ class SPULifter:
         self.branch_targets: set[int] = set()
         self.unsupported: dict[str, int] = {}
         self.trace = trace
+        self.float_regions = False
+        self.gpr_region_length = 8
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
@@ -573,7 +575,8 @@ class SPULifter:
         # each merged chunk entry hands back to the drain when one is pending.
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
         last_insn = None
-        promote_gprs = os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1" and not self.trace
+        promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace
+        pure = SPU_PURE_GPR | (SPU_FLOAT_GPR if self.float_regions else frozenset())
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
                 continue
@@ -589,7 +592,7 @@ class SPULifter:
                 if self.trace:
                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")
                 emitted = f"    {c}"
-                if promote_gprs and insn.mnemonic in SPU_PURE_GPR:
+                if promote_gprs and insn.mnemonic in pure:
                     emitted = PureGprLine(emitted, "spu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
@@ -1173,8 +1176,9 @@ class SPULifter:
         for f in self.functions:
             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
             body = f.body_lines
-            if os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1" and not self.trace:
-                body = promote_register_regions(body, "spu")
+            if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:
+                body = promote_register_regions(body, "spu", float_regions=self.float_regions,
+                                                max_run=self.gpr_region_length)
             for b in body:
                 lines.append(b if b.endswith(":") else f"    {b}")
             lines.append("}")
@@ -1240,6 +1244,10 @@ def main() -> None:
                         "read from this ELF and the positional <input> arg "
                         "is ignored.")
     p.add_argument("--report", help="Write machine-readable generation diagnostics JSON")
+    p.add_argument("--promote-float-regions", action="store_true",
+                   help="Experimental exact SPU float and integer GPR regions; never cross a context/memory/branch barrier")
+    p.add_argument("--gpr-region-length", type=int, choices=range(2,33), default=8,
+                   help="Bound promoted straight-line region length (2..32)")
     p.add_argument("--trace", action="store_true",
                    help="Emit spu_trace_pc/spu_trace_rt around each instruction "
                         "for §3 diff-vs-RPCS3 validation. Output goes to stderr "
@@ -1410,6 +1418,8 @@ def main() -> None:
     insns = disassemble_spu(data, base)
 
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
+    lifter.float_regions = args.promote_float_regions
+    lifter.gpr_region_length = args.gpr_region_length
     lifter.reloc = args.reloc
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
