@@ -702,6 +702,7 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spu_thread_ls_dma
+          SPU_DMA_FAST_IMAGE=0x5009 /tmp/test_spu_thread_ls_dma
 
       - name: Run isolated speed regressions and actual memory/interpreter checks
         run: |
