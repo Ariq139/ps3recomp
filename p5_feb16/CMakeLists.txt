@@ -335,6 +335,23 @@ endif()
 # lifted files do not inherit the SDK runtime's private SIMD flags. Keep the
 # portable default and allow a local AVX2 build without rebuilding PPU units.
 option(P5_SPU_AVX2 "Use AVX2 helpers in lifted SPU code (requires an AVX2 host)" OFF)
+set(P5_SPU_SIMD "LEGACY" CACHE STRING "Lifted SPU SIMD: LEGACY, SSE, AVX2, AUTO (dual build)")
+set_property(CACHE P5_SPU_SIMD PROPERTY STRINGS LEGACY SSE AVX2 AUTO)
+string(TOUPPER "${P5_SPU_SIMD}" P5_SPU_SIMD_MODE)
+if(NOT P5_SPU_SIMD_MODE MATCHES "^(LEGACY|SSE|AVX2|AUTO)$")
+    message(FATAL_ERROR "Invalid P5_SPU_SIMD")
+endif()
+if(P5_SPU_SIMD_MODE STREQUAL "SSE" OR P5_SPU_SIMD_MODE STREQUAL "AUTO")
+    set(P5_SPU_AVX2 OFF)
+elseif(P5_SPU_SIMD_MODE STREQUAL "AVX2")
+    set(P5_SPU_AVX2 ON)
+endif()
+option(P5_SPU_TRUNC_BITS "Experimental direct SSE binary32 bit construction" OFF)
+if(P5_SPU_TRUNC_BITS)
+    foreach(P5_VECTOR_SOURCE IN LISTS SPU_SOURCES LIBSRE_SPU_SOURCES)
+        set_property(SOURCE ${P5_VECTOR_SOURCE} APPEND PROPERTY COMPILE_DEFINITIONS SPU_FAST_TRUNC_BITS=1)
+    endforeach()
+endif()
 if(P5_SPU_AVX2)
     if(MSVC)
         set(P5_SPU_VECTOR_FLAGS /arch:AVX2)
@@ -393,6 +410,19 @@ if(PORT_ENABLE_SPU AND (NOT P5_SPU_MAIN40_LOOP_MODE STREQUAL "OFF" OR
             p5_job_A96F7BFC_spu_func_00000040 0x2DFC 0x2E00 0x3AD0
             "${P5_SPU_MAIN40_LOOP2_MODE}")
     endif()
+endif()
+
+# Additional verified loops, one selected source per manifest entry. Apply
+# before the optional dual build so each ISA variant sees the same transform.
+set(P5_SPU_VERIFIED_LOOP_MANIFEST "" CACHE FILEPATH "JSON list of captured SPU loop experiments")
+if(P5_SPU_VERIFIED_LOOP_MANIFEST OR P5_SPU_SIMD_MODE STREQUAL "AUTO")
+    include("${PS3RECOMP_DIR}/cmake/PS3RecompSPUExperiments.cmake")
+endif()
+if(P5_SPU_VERIFIED_LOOP_MANIFEST)
+    ps3recomp_verified_spu_loops(${PROJECT_NAME} "${P5_SPU_VERIFIED_LOOP_MANIFEST}")
+endif()
+if(P5_SPU_SIMD_MODE STREQUAL "AUTO")
+    ps3recomp_spu_multiversion(${PROJECT_NAME})
 endif()
 
 target_include_directories(${PROJECT_NAME} PRIVATE

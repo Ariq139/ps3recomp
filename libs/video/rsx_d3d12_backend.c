@@ -11558,6 +11558,7 @@ static int d3d12_raw_vertex_fetch_enabled(void)
     if (enabled < 0) {
         const char* setting = getenv("RSX_GPU_VERTEX_FETCH");
         enabled = (!setting || setting[0] != '0') && !getenv("VP_NOFREQ") &&
+            !getenv("VP_BYPASS") && !getenv("FP_OFF") &&
             !d3d12_setting_vtx_dump() && !getenv("RSX_DBG_VTX") && !getenv("IDX_DBG");
     }
     return enabled;
@@ -11573,9 +11574,18 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     *index_offset = 0;
     if (!d3d12_raw_vertex_fetch_enabled()) { ++s_perf_raw_reject[RAW_REJECT_DISABLED]; return 0; }
     if (!state || !vm_base) { ++s_perf_raw_reject[RAW_REJECT_STATE]; return 0; }
+    static int full_layout=-1;
+    if (full_layout<0) {
+        const char* e=getenv("RSX_RAW_FULL_LAYOUT");
+        full_layout=e && !strcmp(e,"1");
+    }
     if (!state->shader_program || !state->vertex_attribs[0].enabled ||
         vs_idx < 0 || vs_idx >= s_d3d.vp_vs_n ||
-        !s_d3d.vp_vs[vs_idx].raw_vs || s_d3d.vp_upload_stride == VP_VERT_STRIDE) {
+        !s_d3d.vp_vs[vs_idx].raw_vs ||
+        (s_d3d.vp_upload_stride == VP_VERT_STRIDE &&
+         !(full_layout && s_d3d.vp_upload_mask==0xFFFFu &&
+           s_d3d.vp_vs[vs_idx].input_mask==0xFFFFu &&
+           s_d3d.vp_vs[vs_idx].input_stride==VP_VERT_STRIDE))) {
         ++s_perf_raw_reject[RAW_REJECT_SHADER]; return 0;
     }
     if (indexed && state->vertex_data_base_index) {
