@@ -1368,6 +1368,7 @@ SPU__SF_V2(spu_fm_ref, spu__fm_lane(x, y))
 SPU__SF_V3(spu_fma_ref,  spu__fma_lane(x, y, z, 0, 0))
 SPU__SF_V3(spu_fms_ref,  spu__fma_lane(x, y, z, 0, 0x80000000u))
 SPU__SF_V3(spu_fnms_ref, spu__fma_lane(x, y, z, 0x80000000u, 0))
+#include "spu_pair_fma.h"
 /* Compares (always extended range): any two zeros are equal and never greater. Nonzero
  * magnitudes order like their bit patterns. */
 static inline int64_t spu__sf_key(uint32_t x) {

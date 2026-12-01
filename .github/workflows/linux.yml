@@ -154,6 +154,7 @@ jobs:
           for extra in "" "-DSPU_FAST_TRUNC_BITS=1"; do
             ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -O2 -msse4.1 -frounding-math -ffp-contract=off $extra -I runtime/spu -I include runtime/spu/tests/test_spu_float_rounding_modes.c -lm -o /tmp/test_spu_rounding
             /tmp/test_spu_rounding
+            SPU_PAIR_FMA=0 /tmp/test_spu_rounding
           done
           python3 tools/test_xrd664_float_regions.py
           python3 tools/test_spu_region_opts.py
