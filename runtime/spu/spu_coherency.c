@@ -16,6 +16,7 @@
 #include "spu_coh_bitmap.h"
 #include "spu_coh_holder_index.h"
 #include "spu_coh_line_index.h"
+#include "spu_coh_watch_index.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -207,7 +208,18 @@ static inline void spu_coh_prefetch_holder(unsigned i)
 {
     if (i < s_coh_n) __builtin_prefetch(&s_coh_ctxs[i]->resv_valid);
 }
-static spu_coh_watch* s_coh_watches;
+static spu_coh_watch* s_coh_watch_heads[SPU_COH_WATCH_BUCKETS];
+/* Called under the existing lock-line lock; the setting never changes
+ * while caller-owned watches are linked. */
+static int spu_coh_watch_index_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("PS3RECOMP_SPU_WATCH_INDEX");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled;
+}
 
 unsigned long g_spu_lr_raise = 0;
 
@@ -346,24 +358,17 @@ void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
     watch->line = ea & ~127u;
     watch->wake = wake;
     watch->opaque = opaque;
-    watch->next = s_coh_watches;
-    s_coh_watches = watch;
+    spu_coh_watch_link(s_coh_watch_heads, watch, spu_coh_watch_index_enabled());
 }
 
 void spu_coh_watch_remove(spu_coh_watch* watch)
 {
-    for (spu_coh_watch** link = &s_coh_watches; *link; link = &(*link)->next) {
-        if (*link != watch) continue;
-        *link = watch->next;
-        watch->next = NULL;
-        return;
-    }
+    spu_coh_watch_unlink(s_coh_watch_heads, watch, spu_coh_watch_index_enabled());
 }
 
 static void spu_coh_wake_watches(uint32_t line)
 {
-    for (spu_coh_watch* w = s_coh_watches; w; w = w->next)
-        if (w->line == line) w->wake(w->opaque);
+    spu_coh_watch_notify(s_coh_watch_heads, line, spu_coh_watch_index_enabled());
 }
 
 /* Drop a context from the reserving set.

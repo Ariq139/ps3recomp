@@ -16,6 +16,7 @@
 
 #include "rsx_commands.h"
 #include "rsx_vp_upload.h"
+#include "rsx_vp_bulk.h"
 #include "cellGcmSys.h"
 #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
 #include "../../runtime/ppu/ppu_memory.h" /* vm_read32 for label-watch diagnostics */
@@ -619,6 +620,20 @@ static inline void rsx_vp_const_word(rsx_state* state, u32 reg_offset, u32 data)
     }
 }
 
+/* The bulk helper stores little-endian words and preserves diagnostic
+ * handlers by using the scalar path when their startup flags are present. */
+static int rsx_vp_bulk_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("RSX_VP_BULK_UPLOAD");
+        const uint32_t one = 1;
+        enabled = e && !strcmp(e, "1") && *(const uint8_t*)&one &&
+            sizeof(float) == 4 && !getenv("TCONST_DBG") && !getenv("SEQ_DBG");
+    }
+    return enabled;
+}
+
 /* An incrementing run of `count` data words from guest memory (big-endian,
  * `src` at the first) for methods `method`, `method` + 4, ... Vertex-program
  * microcode and constants are most of a frame's words, and every one of them
@@ -639,6 +654,10 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
                                 &state->vp_ucode_write, &state->vp_ucode_bytes,
                                 &state->vp_dirty, src, count))
             return 1;
+        if (rsx_vp_bulk_enabled() &&
+            rsx_vp_bulk_ucode(state->vp_ucode, (u32)sizeof(state->vp_ucode),
+                &state->vp_ucode_write, &state->vp_ucode_bytes, &state->vp_dirty, src, count))
+            return 1;
         for (u32 i = 0; i < count; i++) {
             u32 v; memcpy(&v, src + i * 4, 4);
             rsx_vp_ucode_word(state, __builtin_bswap32(v));
@@ -655,6 +674,14 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
         } else if (method < NV4097_SET_TRANSFORM_CONSTANT) {
             return 0;
         }
+        if (i == count) return 1;
+        if (rsx_vp_bulk_enabled() &&
+            rsx_vp_bulk_constants((uint8_t*)&state->vertex_constants,
+                RSX_MAX_VERTEX_CONSTANTS, state->transform_constant_load,
+                (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4,
+                count - i, src + i * 4u, &state->vertex_constants_lo,
+                &state->vertex_constants_hi, &state->vertex_constants_dirty))
+            return 1;
         for (; i < count; i++) {
             u32 v; memcpy(&v, src + i * 4, 4);
             rsx_vp_const_word(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4, __builtin_bswap32(v));
@@ -662,6 +689,32 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
         return 1;
     }
     return 0;
+}
+
+#include "rsx_draw_run.h"
+
+/* Only a backend explicitly accepting a combined raw packet may consume
+ * these words. A rejection leaves the original FIFO dispatch in charge. */
+u32 rsx_try_indexed_draw_run(rsx_state* state, const u8* src, u32 words)
+{
+    if (!state || !s_backend || !s_backend->try_draw_indexed_run ||
+        !state->in_begin_end || state->primitive_type != RSX_PRIMITIVE_TRIANGLES ||
+        state->restart_index_enable || state->conditional_render_enabled ||
+        state->inline_index_count || state->inline_index_overflow ||
+        !state->shader_program || state->vp_ucode_bytes < 16)
+        return 0;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("RSX_TRACE") != NULL;
+    if (trace) return 0;
+    u32 first, vertices;
+    /* Bound the speculative raw plan to 48 normal 256-element ranges. */
+    const u32 used = rsx_indexed_run_prefix(src, words, 12288u, &first, &vertices);
+    if (!used) return 0;
+    rsx_flush_dirty_state(state);
+    if (!s_backend->try_draw_indexed_run(s_backend->userdata, state,
+            first, vertices, used)) return 0;
+    state->explicit_draw_command = 1;
+    return used;
 }
 
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
