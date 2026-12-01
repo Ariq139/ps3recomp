@@ -835,6 +835,32 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
         spu_ls_write_diag(ctx, lsa, val);
 }
 
+/* Only private host-job LS is eligible; raw SPU/peer/policy LS can
+ * change outside the generated instruction sequence. */
+static inline int spu_private_job_ls(const spu_context* ctx)
+{
+    return ctx->spurs_job_services && !ctx->policy_mode &&
+        !ctx->spu_group_id && ctx->ls==ctx->ls_store;
+}
+static inline int spu_ls_forward_allowed(const spu_context* ctx)
+{
+    return spu_private_job_ls(ctx) && !ctx->int_enable &&
+        g_spu_ls_rdiag==0 && g_spu_ls_wdiag==0;
+}
+static inline int spu_mfc_setup_fast_allowed(const spu_context* ctx)
+{
+    if (!spu_private_job_ls(ctx) || ctx->int_enable) return 0;
+    static int hist=-1;
+    int armed=__atomic_load_n(&hist,__ATOMIC_RELAXED);
+    if (armed<0) {
+        armed=getenv("SPU_CHHIST")!=0;
+        __atomic_store_n(&hist,armed,__ATOMIC_RELAXED);
+    }
+    /* spu_wrch's group-stop check is a no-op for a group-less host job.
+     * The command itself always goes through the original spu_wrch. */
+    return !armed;
+}
+
 /* ---------------------------------------------------------------------------
  * Preferred slot extraction
  *

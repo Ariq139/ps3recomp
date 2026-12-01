@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from register_regions import SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine, promote_register_regions
+from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
 
 try:
     from spu_disasm import SPUInstruction, disassemble_spu, spu_decode, CHANNEL_NAMES
@@ -523,6 +524,9 @@ class SPULifter:
         self.trace = trace
         self.float_regions = False
         self.gpr_region_length = 8
+        self.fuse_mfc_setup = False
+        self.forward_private_ls = False
+        self.pair_fma = False
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
@@ -592,7 +596,8 @@ class SPULifter:
                 if self.trace:
                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")
                 emitted = f"    {c}"
-                if promote_gprs and insn.mnemonic in pure:
+                region = (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma) and not self.trace
+                if (promote_gprs and insn.mnemonic in pure) or (region and insn.mnemonic in REGION_MNEMONICS):
                     emitted = PureGprLine(emitted, "spu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
@@ -1176,6 +1181,9 @@ class SPULifter:
         for f in self.functions:
             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
             body = f.body_lines
+            if not self.trace and (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma):
+                body = optimize_spu_regions(body,dma=self.fuse_mfc_setup,
+                                            ls=self.forward_private_ls,pair=self.pair_fma)
             if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:
                 body = promote_register_regions(body, "spu", float_regions=self.float_regions,
                                                 max_run=self.gpr_region_length)
@@ -1248,6 +1256,12 @@ def main() -> None:
                    help="Experimental exact SPU float and integer GPR regions; never cross a context/memory/branch barrier")
     p.add_argument("--gpr-region-length", type=int, choices=range(2,33), default=8,
                    help="Bound promoted straight-line region length (2..32)")
+    p.add_argument("--fuse-mfc-setup", action="store_true",
+                   help="Fuse proven contiguous MFC latches before the original command")
+    p.add_argument("--forward-private-ls", action="store_true",
+                   help="Forward proven same-address private LS values across bounded pure regions")
+    p.add_argument("--pair-fma", action="store_true",
+                   help="Pair independent adjacent FMA instructions with guarded AVX-512 dispatch")
     p.add_argument("--trace", action="store_true",
                    help="Emit spu_trace_pc/spu_trace_rt around each instruction "
                         "for §3 diff-vs-RPCS3 validation. Output goes to stderr "
@@ -1420,6 +1434,9 @@ def main() -> None:
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
     lifter.float_regions = args.promote_float_regions
     lifter.gpr_region_length = args.gpr_region_length
+    lifter.fuse_mfc_setup = args.fuse_mfc_setup
+    lifter.forward_private_ls = args.forward_private_ls
+    lifter.pair_fma = args.pair_fma
     lifter.reloc = args.reloc
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
