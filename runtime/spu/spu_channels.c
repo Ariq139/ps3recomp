@@ -500,6 +500,16 @@ static void spu_mfc_cache_invalidate(void)
         atomic_store_explicit(&s_mfc_cache_generation, generation + 1, memory_order_release);
 }
 
+static void mfc_trace_acquire(uint64_t t0, const spu_context* ctx, uint32_t reason)
+{
+    if (t0) {
+        const uint64_t t1 = ps3_ft_now();
+        if (t1-t0 >= ps3_ft_min_ns())
+            ps3_ft_span(PS3_FT_MFC_LOCK, ps3_ft_host_tid(), (uint32_t)ctx->image_id,
+                        reason, t0, t1);
+    }
+}
+
 static mfc_engine* mfc_for(spu_context* ctx)
 {
     int cache_enabled = spu_mfc_cache_enabled();
@@ -522,7 +532,9 @@ static mfc_engine* mfc_for(spu_context* ctx)
               if (thread) CloseHandle(thread);
           }
       } }
+    const uint64_t read0 = ps3_ft_locks_on() ? ps3_ft_now() : 0;
     AcquireSRWLockShared(&s_mfc_claim_lock);
+    mfc_trace_acquire(read0, ctx, 1);
     for (spu_mfc_slot* slot = s_mfc_slots; slot; slot = slot->next) {
         if (slot->ctx == ctx) {
             if (cache_enabled) spu_mfc_cache_remember(ctx, &slot->mfc);
@@ -534,7 +546,9 @@ static mfc_engine* mfc_for(spu_context* ctx)
 
     /* A concurrent miss may publish while the read lock is released. Recheck
      * under the writer lock before creating this context's private engine. */
+    const uint64_t write0 = ps3_ft_locks_on() ? ps3_ft_now() : 0;
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
+    mfc_trace_acquire(write0, ctx, 2);
     for (spu_mfc_slot* slot = s_mfc_slots; slot; slot = slot->next) {
         if (slot->ctx == ctx) {
             if (cache_enabled) spu_mfc_cache_remember(ctx, &slot->mfc);
@@ -566,7 +580,13 @@ static mfc_engine* mfc_for(spu_context* ctx)
 void spu_mfc_release(spu_context* ctx)
 {
     if (!ctx) return;
+    const uint64_t t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
+    if (t0) {
+        const uint64_t t1 = ps3_ft_now();
+        if (t1-t0 >= ps3_ft_min_ns())
+            ps3_ft_span(PS3_FT_MFC_LOCK, ps3_ft_host_tid(), (uint32_t)ctx->image_id, 0, t0, t1);
+    }
     for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
         if ((*link)->ctx != ctx) continue;
         spu_mfc_slot* slot = *link;

@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_ftrace.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,7 +43,7 @@ extern "C" {
  * than waiting for the next Sleep(1) interval. Compile-time selection
  * guarantees acquisition and release always use the same implementation. */
 static SRWLOCK g_lockline_srw = SRWLOCK_INIT;
-void spu_lockline_lock(void) { AcquireSRWLockExclusive(&g_lockline_srw); }
+static void spu_lockline_lock_impl(void) { AcquireSRWLockExclusive(&g_lockline_srw); }
 void spu_lockline_unlock(void) { ReleaseSRWLockExclusive(&g_lockline_srw); }
 #elif defined(_MSC_VER)
 #include <intrin.h>
@@ -59,7 +60,7 @@ static volatile long g_lockline = 0;
  * above the holder's priority could keep it off the CPU for tens of milliseconds.
  * A normal wait is far under a microsecond and never gets here.
  * SPU_LOCKLINE_SLEEP=0 keeps the plain spin. */
-void spu_lockline_lock(void)
+static void spu_lockline_lock_impl(void)
 {
     static int s_sleep = -1;
     unsigned spins = 0, rounds = 0;
@@ -79,7 +80,7 @@ void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
 /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
 #include <stdatomic.h>
 static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
-void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
+static void spu_lockline_lock_impl(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
 void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
 #else
 #include <pthread.h>
@@ -115,7 +116,7 @@ static inline void spu_lockline_relax(void)
     __builtin_ia32_pause();
 #endif
 }
-void spu_lockline_lock(void)
+static void spu_lockline_lock_impl(void)
 {
     if (!pthread_mutex_trylock(&g_lockline)) return;
     const uint64_t give_up = spu_lockline_now_ns() + 20000u;
@@ -128,6 +129,17 @@ void spu_lockline_lock(void)
 }
 void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
 #endif
+
+void spu_lockline_lock(void)
+{
+    const uint64_t t0 = ps3_ft_locks_on() ? ps3_ft_now() : 0;
+    spu_lockline_lock_impl();
+    if (t0) {
+        const uint64_t t1 = ps3_ft_now();
+        if (t1-t0 >= ps3_ft_min_ns())
+            ps3_ft_span(PS3_FT_LOCKLINE, ps3_ft_host_tid(), 0, 0, t0, t1);
+    }
+}
 
 /* ===========================================================================
  * The reserved-line bitmap

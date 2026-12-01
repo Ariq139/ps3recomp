@@ -49,6 +49,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_ftrace.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 
 extern uint8_t* vm_base;
@@ -201,6 +202,8 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     if (phases) memset(phases, 0, sizeof(*phases));
     if (!entry || !job_ea) return -1;
     double phase_start = phases ? spu_job_profile_now() : 0.0;
+    uint64_t ft_phase = desc_copy && PS3_FT_ON() ? ps3_ft_now() : 0;
+    const uint32_t ft_tid = ft_phase ? ps3_ft_host_tid() : 0;
 
     /* Diagnostic options are launch settings. Cache even absent options:
      * getenv takes the CRT environment lock on Windows, and this path runs
@@ -278,6 +281,11 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         spu_context_init_job_prefix(ctx, 0, size_bin);
     }
     uint8_t* ls = ctx->ls;
+    if (ft_phase) {
+        const uint64_t now = ps3_ft_now();
+        ps3_ft_span(PS3_FT_JOB_PHASE, ft_tid, (uint32_t)image_id, 1, ft_phase, now);
+        ft_phase = now;
+    }
     if (phases) {
         double now = spu_job_profile_now();
         phases->reset = now - phase_start;
@@ -536,7 +544,17 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         phases->stage = now - phase_start;
         phase_start = now;
     }
+    if (ft_phase) {
+        const uint64_t now = ps3_ft_now();
+        ps3_ft_span(PS3_FT_JOB_PHASE, ft_tid, (uint32_t)image_id, 2, ft_phase, now);
+        ft_phase = now;
+    }
     const int halted = spu_run_with_halt(entry, ctx);
+    if (ft_phase) {
+        const uint64_t now = ps3_ft_now();
+        ps3_ft_span(PS3_FT_JOB_PHASE, ft_tid, (uint32_t)image_id, 3, ft_phase, now);
+        ft_phase = now;
+    }
     if (phases) {
         double now = spu_job_profile_now();
         phases->execute = now - phase_start;
@@ -663,6 +681,11 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     spu_coh_unregister(ctx);   /* remove callbacks before releasing owned state */
     spu_mfc_release(ctx);
     job_context_put(ctx);
+    if (ft_phase) {
+        const uint64_t now = ps3_ft_now();
+        ps3_ft_span(PS3_FT_JOB_PHASE, ft_tid, (uint32_t)image_id, 4, ft_phase, now);
+        ft_phase = now;
+    }
     if (phases) phases->teardown = spu_job_profile_now() - phase_start;
     return completed ? 0 : -1;
 }

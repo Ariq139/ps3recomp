@@ -120,9 +120,11 @@ int main(void)
         if (on) check(took < 200.0, "on: the idle wait ends at the SPU's put write");
         else    check(took >= 390.0, "off: the idle wait runs to its timeout");
     }
-    for (int on = 0; on <= 1; on++) {
+    for (int mode = 0; mode <= 2; mode++) {
+        const int on = mode != 0;
         s_ppu_put_kick = -1;
-        if (on) setenv("PS3RECOMP_GCM_PPU_PUT_KICK", "1", 1); else unsetenv("PS3RECOMP_GCM_PPU_PUT_KICK");
+        if (mode == 2) unsetenv("PS3RECOMP_GCM_PPU_PUT_KICK");
+        else setenv("PS3RECOMP_GCM_PPU_PUT_KICK", on ? "1" : "0", 1);
         const unsigned long long k0 = atomic_load(&s_ppu_put_kicks);
         cellGcm_put_on_store();
         check(atomic_load(&s_ppu_put_kicks) == k0 + (on ? 1u : 0u),

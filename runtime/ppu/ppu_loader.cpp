@@ -2393,6 +2393,8 @@ void vm_write32(uint64_t a, uint32_t v) { barrier_watch_hit((uint32_t)a, v, 4, _
        * walker (PS3RECOMP_GCM_PPU_PUT_KICK). The store side of the ref-poll
        * word's hook in vm_read32; inline stores leave this word to us. */
       if ((uint32_t)a == (VM_HLE_INJECT_BASE + 0x2000u)) {
+          if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
+              ps3_ft_span(PS3_FT_PUT_STORE, ps3_ft_host_tid(), _v, (uint32_t)a, t, t); }
           extern void cellGcm_put_on_store(void);
           cellGcm_put_on_store(); }
       /* Raw SPU problem state: run control, mailboxes and signal notification

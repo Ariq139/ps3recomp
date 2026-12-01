@@ -29,10 +29,15 @@ static inline uint32_t rsx_constant_snapshot_record_split(rsx_constant_snapshot_
     const uint32_t tail_bytes = RSX_CONSTANT_SNAPSHOT_BYTES - bank_bytes;
     if (c->valid && !memcmp(c->bytes + bank_bytes, scratch + bank_bytes, tail_bytes) &&
         !memcmp(c->bytes, bank, bank_bytes)) return c->slot;
-    /* Reuse the caller's staging buffer for the original contiguous upload.
-     * Avoid copying from the newly written cache into the GPU upload buffer. */
-    if (bank != scratch) memcpy(scratch, bank, bank_bytes);
-    return rsx_constant_snapshot_store(c, scratch, slot, upload);
+    /* Copy the two parts directly: neither destination needs a staged copy
+     * of the bank. Preserve the old scratch contents for callers that need
+     * them only when bank already aliases scratch (projection diagnostics). */
+    unsigned char* dst = (unsigned char*)upload + (uint64_t)slot * RSX_CONSTANT_SNAPSHOT_BYTES;
+    memcpy(dst, bank, bank_bytes);
+    memcpy(dst + bank_bytes, scratch + bank_bytes, tail_bytes);
+    memcpy(c->bytes, bank, bank_bytes);
+    memcpy(c->bytes + bank_bytes, scratch + bank_bytes, tail_bytes);
+    c->valid = 1; c->slot = slot; return slot;
 }
 /* Retain the two-part helper for callers without an existing scratch buffer. */
 static inline uint32_t rsx_constant_snapshot_record_parts(rsx_constant_snapshot_cache* c,

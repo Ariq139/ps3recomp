@@ -700,7 +700,7 @@ jobs:
       - name: Run isolated speed regressions and actual memory/interpreter checks
         run: |
           export CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
-          for test in test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload; do
+          for test in test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread "tests/$test.c" -o "/tmp/$test"
             "/tmp/$test"
           done
@@ -711,6 +711,7 @@ jobs:
             /tmp/test_xrd664_jq_defaults
           done
           python3 tools/test_jq_trace_report.py
+          python3 tools/test_frame_latency_report.py
           python3 tools/test_sys_memory_container.py
           python3 tools/test_spu_interpreter_handoff.py
 

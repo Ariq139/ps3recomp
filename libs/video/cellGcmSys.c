@@ -2208,9 +2208,13 @@ static int gcm_spu_put_kick_on(void)
 void gcm_note_spu_put(u32 ea, u32 size)
 {
     /* [ea, ea + size) covers the put word (unsigned: a transfer below it wraps). */
-    if (size && GCM_CONTROL_GUEST_ADDR - ea < size && gcm_spu_put_kick_on()) {
-        atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
-        gcm_walker_wake();
+    if (size && GCM_CONTROL_GUEST_ADDR - ea < size) {
+        if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
+            ps3_ft_span(PS3_FT_SPU_PUT, ps3_ft_host_tid(), ea, size, now, now); }
+        if (gcm_spu_put_kick_on()) {
+            atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
+            gcm_walker_wake();
+        }
     }
     if (!size || size > 0x40000u) return;
     u32 room = 0;
@@ -2429,6 +2433,8 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
         }
     }
     s_ref_q[s_ref_qtail % GCM_REF_QLEN] = v;
+    if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
+        ps3_ft_span(PS3_FT_REF_QUEUE, s_ref_qtail, v, getoff, now, now); }
     ++s_ref_qtail;
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
 }
@@ -2470,6 +2476,8 @@ static int gcm_ref_publish_one(void)
         return 0;
     s_ref_last_pub = now.QuadPart;
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
+    if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
+        ps3_ft_span(PS3_FT_REF_PUBLISH, h, s_ref_q[h % GCM_REF_QLEN], 0, t, t); }
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
      * timeline. Same stream = same ordering. */
@@ -2545,23 +2553,28 @@ static void gcm_walker_wake(void)
     if (wake) wake();
 }
 
-/* PS3RECOMP_GCM_PPU_PUT_KICK=1 (default off; read once): a PPU store to the
+/* PS3RECOMP_GCM_PPU_PUT_KICK=1 (default on; 0 disables): a PPU store to the
  * control register's put word wakes the FIFO walker. libgcm's flush is inlined
  * into the title, so a plain store of put is the only sign that commands are
  * ready; without a wake the walker sleeps out its idle wait first. The RSX
  * sees put whoever writes it. The runtime's out-of-line vm_write32 calls this
  * after the store has landed, for every 32-bit guest store to the word;
  * lifted code's inline stores leave that word to it. */
-static int s_ppu_put_kick = -1;
+static _Atomic int s_ppu_put_kick = -1;
 static _Atomic unsigned long long s_ppu_put_kicks;
 void cellGcm_put_on_store(void)
 {
-    if (s_ppu_put_kick < 0) {
+    int on = atomic_load_explicit(&s_ppu_put_kick, memory_order_acquire);
+    if (on < 0) {
         const char* e = getenv("PS3RECOMP_GCM_PPU_PUT_KICK");
-        s_ppu_put_kick = e && !strcmp(e, "1");
-        if (s_ppu_put_kick) fprintf(stderr, "[gcm] a PPU store of the put word wakes the FIFO walker\n");
+        const int requested = !e || !strcmp(e, "1");
+        if (atomic_compare_exchange_strong_explicit(&s_ppu_put_kick, &on,
+                requested, memory_order_acq_rel, memory_order_acquire)) {
+            on = requested;
+            if (on) fprintf(stderr, "[gcm] a PPU store of the put word wakes the FIFO walker\n");
+        }
     }
-    if (!s_ppu_put_kick) return;
+    if (!on) return;
     atomic_fetch_add_explicit(&s_ppu_put_kicks, 1ull, memory_order_relaxed);
     gcm_walker_wake();
 }
@@ -2576,8 +2589,12 @@ void cellGcm_fifo_kick_wait(unsigned ms)
     static int on = -1;
     if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
     HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
-    if (ev) WaitForSingleObject(ev, ms);
+    const uint64_t t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+    DWORD result = WAIT_TIMEOUT;
+    if (ev) result = WaitForSingleObject(ev, ms);
     else    Sleep(ms);
+    if (t0) ps3_ft_span(PS3_FT_FIFO_IDLE, ps3_ft_host_tid(), result,
+                        ms, t0, ps3_ft_now());
 }
 
 
@@ -3014,6 +3031,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
     }
 
     u32 start_off = s_fifo_getoff;
+    if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
+        ps3_ft_span(PS3_FT_FIFO_BEGIN, ps3_ft_host_tid(), start_off, put, t, t); }
     /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
     static int s_drain_every = -1;
     if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
@@ -3849,6 +3868,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                              gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
       } else { stuck = 0; last = s_fifo_getoff; } }
 
+    if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
+        ps3_ft_span(PS3_FT_FIFO_END, ps3_ft_host_tid(), s_fifo_getoff, put, t, t); }
     /* Publish progress: get chases put; ref advances at most ONE queued fence
      * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
      * value stays observable to equality-waiters. The wrap recycle path polls

@@ -6612,7 +6612,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
      * c[0] can legitimately be negative for a game's coordinate convention;
      * replacing c[0..3] based on its sign destroys the guest transform. Keep
      * that old diagnostic available only when explicitly requested. */
-    if (getenv("VP_FIXPROJ")) {
+    if (d3d_flag_VP_FIXPROJ()) {
         if (bank != snapshot) memcpy(snapshot, bank, bank_bytes);
         bank = snapshot;
         float* c = (float*)snapshot;
@@ -9779,7 +9779,12 @@ skip_dump_consider: ;
     if (s_present_this_frame) {
         const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         const HRESULT hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
-        if (ft0) ps3_ft_span(PS3_FT_PRESENT, ps3_ft_host_tid(), 0, 0, ft0, ps3_ft_now());
+        if (ft0) {
+            const uint64_t t = ps3_ft_now();
+            const uint32_t tid = ps3_ft_host_tid();
+            ps3_ft_span(PS3_FT_PRESENT, tid, 0, 0, ft0, t);
+            ps3_ft_span(PS3_FT_D3D12_PRESENT_RESULT, tid, (u32)hr, s_d3d.frame_index, t, t);
+        }
         if (FAILED(hr)) {
             fprintf(stderr, "[D3D12] Present failed (0x%08lX)\n", (long)hr);
             d3d12_sync_stop("Present", s_d3d.last_fence_value, hr);

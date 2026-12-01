@@ -71,6 +71,22 @@ enum ps3_ft_kind {
     PS3_FT_JQ_COMPLETE = 26, /* who = queue slot, a = job id, b = status */
     PS3_FT_JQ_FLAGS    = 27, /* who = queue slot, a = job id, b = admission flags */
     PS3_FT_RSX_IDLE    = 28, /* a = guest RSX method that requested idle */
+    PS3_FT_JQ_PREP     = 29, /* who = host tid, a = queue slot, b = original descriptor EA */
+    PS3_FT_JQ_CAPACITY = 30, /* successful admission: lock + capacity wait, same keys as PREP */
+    PS3_FT_PUT_STORE   = 31, /* who = host tid, a = actual stored PUT value, b = guest EA */
+    PS3_FT_FIFO_IDLE   = 32, /* who = host tid, a = wait result, b = requested timeout ms */
+    PS3_FT_FIFO_BEGIN  = 33, /* who = host tid, a = initial GET offset, b = sampled PUT */
+    PS3_FT_FIFO_END    = 34, /* who = host tid, a = final walker offset, b = sampled PUT */
+    PS3_FT_REF_QUEUE   = 35, /* who = queue serial low32, a = REF, b = GET offset */
+    PS3_FT_REF_PUBLISH = 36, /* who = same serial, a = REF, b = 0 */
+    PS3_FT_MFC_LOCK    = 37, /* who = host tid, a = image id, b = 0 release / 1 read / 2 write */
+    PS3_FT_JOB_PHASE   = 38, /* who = host tid, a = image id, b = 0 lookup / 1 reset / 2 stage / 3 run / 4 teardown */
+    PS3_FT_LOCKLINE    = 39, /* who = host tid, contended lock acquisition */
+    PS3_FT_SPU_PUT     = 40, /* who = host tid, a = DMA EA, b = DMA size; overlaps PUT word */
+    PS3_FT_JQ_LIFETIME = 41, /* who = queue slot, a = handle EA, b = 1 create / 0 destroy */
+    PS3_FT_JQ_DESC_ALLOC = 42, /* who = host tid, a = queue slot, b = original descriptor EA */
+    PS3_FT_JQ_SYNC_LOCK  = 43, /* who = host tid, a = queue slot, b = original tag mask */
+    PS3_FT_D3D12_PRESENT_RESULT = 44, /* who = host tid, a = HRESULT, b = backbuffer index */
 };
 
 /* selectany (a COMDAT "any": one definition kept, every object sees the same
@@ -91,6 +107,7 @@ enum { PS3_FT_TIDS = 256 };
 typedef struct {
     int on;              /* 0 unknown, 1 initialising, 2 recording, 3 off/done */
     int dumped;
+    int lock_spans;      /* opt-in high-frequency lock instrumentation */
     uint32_t n, cap, dropped;
     uint64_t base, start, end, min, merge;
     ps3_ft_rec* buf;
@@ -135,7 +152,8 @@ static inline void ps3_ft_dump(void)
     FILE* f = fopen(s->path, "w");
     if (!f) { fprintf(stderr, "[ftrace] cannot write %s\n", s->path); return; }
     fprintf(f, "# ps3_ftrace start_us=%.3f end_us=%.3f spans=%u dropped=%u\n",
-            (double)(s->start - s->base) / 1e3, (double)(s->end - s->base) / 1e3, n, s->dropped);
+            (double)(s->start - s->base) / 1e3, (double)(s->end - s->base) / 1e3, n,
+            __atomic_load_n(&s->dropped, __ATOMIC_RELAXED));
     for (uint32_t t = 0; t < PS3_FT_TIDS; t++)
         if (s->names[t][0]) fprintf(f, "T %u %s\n", t, s->names[t]);
     uint32_t unpublished = 0;
@@ -146,9 +164,12 @@ static inline void ps3_ft_dump(void)
         fprintf(f, "%u %u %x %x %.3f %.3f\n", kind, r->who, r->a, r->b,
                 (double)(r->t0 - s->base) / 1e3, (double)(r->t1 - s->base) / 1e3);
     }
+    const uint32_t dropped = __atomic_load_n(&s->dropped, __ATOMIC_RELAXED);
+    fprintf(f, "# ps3_ftrace_end written=%u dropped=%u unpublished=%u\n",
+            n - unpublished, dropped, unpublished);
     fclose(f);
     fprintf(stderr, "[ftrace] wrote %u spans (%u dropped, %u unpublished) to %s\n",
-            n - unpublished, s->dropped, unpublished, s->path);
+            n - unpublished, dropped, unpublished, s->path);
 }
 
 static inline void ps3_ft_dump_atexit(void) { ps3_ft_dump(); }
@@ -172,6 +193,8 @@ static inline int ps3_ft_init(void)
             snprintf(s->path, sizeof s->path, "%s", e + used);
             const char* m = getenv("PS3_FTRACE_MIN_US");
             s->min = (m ? strtoull(m, 0, 10) : 20ull) * 1000ull;
+            const char* locks = getenv("PS3_FTRACE_LOCKS");
+            s->lock_spans = locks && !strcmp(locks, "1");
             const char* g = getenv("PS3_FTRACE_MERGE_US");
             s->merge = (g ? strtoull(g, 0, 10) : 300ull) * 1000ull;
             const char* c = getenv("PS3_FTRACE_CAP");
@@ -196,12 +219,16 @@ static inline int ps3_ft_init(void)
 /* The hook guard: one load when off. */
 static inline int ps3_ft_on(void)
 {
-    const int on = __atomic_load_n(&g_ps3_ft.on, __ATOMIC_RELAXED);
+    const int on = __atomic_load_n(&g_ps3_ft.on, __ATOMIC_ACQUIRE);
     if (__builtin_expect(on == 2, 0)) return 1;
     if (__builtin_expect(on != 0, 1)) return 0;
     return ps3_ft_init();
 }
 #define PS3_FT_ON() ps3_ft_on()
+static inline int ps3_ft_locks_on(void)
+{
+    return PS3_FT_ON() && g_ps3_ft.lock_spans;
+}
 
 static inline uint64_t ps3_ft_min_ns(void) { return g_ps3_ft.min; }
 
