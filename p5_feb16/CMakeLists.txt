@@ -373,6 +373,11 @@ if(P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS)
         PS3RECOMP_P5_HOST_OPTIMIZATION_DEFAULTS=1)
 endif()
 
+# Set flags before source-pinned native transforms and AUTO variants copy
+# the source properties. No target-wide fast-math or host-specific ISA flags.
+include("${PS3RECOMP_DIR}/cmake/PS3RecompSPUHotBuild.cmake")
+ps3recomp_spu_hot_build(${PROJECT_NAME} ${SPU_LIFTED} ${LIBSRE_SPU_SOURCES})
+
 # This image/function has been replayed against a real input/output capture.
 # Only the build-cache copy is transformed; OFF compiles the original lift.
 option(P5_SPU_NATIVE_CULL "Use the verified guarded SPU culling kernel" ON)

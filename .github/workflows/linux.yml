@@ -158,6 +158,7 @@ jobs:
           done
           python3 tools/test_xrd664_float_regions.py
           python3 tools/test_spu_region_opts.py
+          CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} CXX=${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} python3 tools/test_spu_hot_build.py
           CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} python3 tools/test_spu_multiversion.py
 
       # runtime/spu/tests/test_spu_int_x86.c checks #512's SSE4.1 and AVX2 integer

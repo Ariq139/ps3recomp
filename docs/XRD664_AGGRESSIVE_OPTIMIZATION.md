@@ -89,3 +89,7 @@ No additional FPS result is claimed. Native game assets/generated sources,
 Windows build/PDB and title-specific loop-state captures are needed to
 complete game validation. The new features are experiments, not a reason to
 change guest synchronization.
+
+## DMA and compiler follow-up
+
+See [XRD664_DMA_AND_COMPILER_EXPERIMENTS.md](XRD664_DMA_AND_COMPILER_EXPERIMENTS.md) for the six additional experiments and validation constraints.
