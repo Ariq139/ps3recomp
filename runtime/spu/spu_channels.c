@@ -566,7 +566,13 @@ static mfc_engine* mfc_for(spu_context* ctx)
 void spu_mfc_release(spu_context* ctx)
 {
     if (!ctx) return;
+    const uint64_t t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
+    if (t0) {
+        const uint64_t t1 = ps3_ft_now();
+        if (t1-t0 >= ps3_ft_min_ns())
+            ps3_ft_span(PS3_FT_MFC_LOCK, ps3_ft_host_tid(), (uint32_t)ctx->image_id, 0, t0, t1);
+    }
     for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
         if ((*link)->ctx != ctx) continue;
         spu_mfc_slot* slot = *link;

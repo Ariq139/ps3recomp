@@ -24,7 +24,14 @@ import sys
 
 (SYSCALL, USLEEP, SPU_WAIT, SPU_BUSY, SEMA, SEMA_GAVEUP, DRAIN, FLIP_FIFO, FLIP_REQ, PRESENT,
  GPU_ENCODE, GPU_WAIT, READBACK, GPU_EXEC, HLE) = range(1, 16)
-GPU_WAIT_KIND = {0: "gpu wait (flush)", 1: "gpu wait (present)", 2: "gpu wait (in-flight)"}
+GPU_WAIT_KINDS = {
+    "metal": {0: "gpu wait (flush)", 1: "gpu wait (present)", 2: "gpu wait (in-flight)"},
+    "d3d12": {0: "gpu wait (idle)", 1: "gpu wait (submission slot)", 2: "gpu wait (backbuffer)"},
+    "unknown": {i: f"gpu wait (reason {i})" for i in range(3)},
+}
+JQ_ADMIT, JQ_SERIAL, JQ_EXEC, JQ_IMAGE, JQ_SYNC, JQ_TARGET = range(16, 22)
+JQ_COMPLETE, JQ_FLAGS = 26, 27
+JQ_PREP, JQ_CAPACITY, PUT_STORE, FIFO_IDLE, FIFO_BEGIN, FIFO_END, REF_QUEUE, REF_PUBLISH = range(29, 37)
 
 SYSCALL_NAMES = {   # runtime/syscalls/lv2_syscall_table.h
     43: "thread_yield", 44: "thread_join", 85: "event_flag_wait", 92: "semaphore_wait",
@@ -65,7 +72,14 @@ def main():
     ap.add_argument("--frames", type=int, default=3, help="frames drawn as a timeline")
     ap.add_argument("--ms-per-col", type=float, default=1.0)
     ap.add_argument("--threads", default="", help="PPU tids to draw (default: the six least blocked)")
+    ap.add_argument("--backend", choices=GPU_WAIT_KINDS, default="unknown",
+                    help="GPU wait reason encoding; specify the actual renderer")
     args = ap.parse_args()
+    wait_kinds = GPU_WAIT_KINDS[args.backend]
+    rsx_rows = tuple(x for x in RSX_ROWS if not x.startswith("gpu wait")) + tuple(wait_kinds.values()) + ("gpu wait (other)", "fifo idle")
+    jq_rows = collections.defaultdict(lambda: collections.defaultdict(float))
+    jq_labels = {JQ_EXEC: "execution wall", JQ_SYNC: "snapshot wait",
+                 JQ_PREP: "preparation", JQ_CAPACITY: "admission lock/capacity"}
 
     header, names, spans = load(args.trace)
     print(header)
@@ -98,6 +112,11 @@ def main():
             o = overlap(t0, t1, f0, f1)
             if o <= 0 and k not in (FLIP_FIFO,):
                 continue
+            if k in jq_labels:
+                # Queue is a for spans, not who (host tid).
+                jq_rows[a][jq_labels[k]] += o
+            if k == FIFO_IDLE:
+                acc[("rsx", "fifo idle")] += o
             if k == USLEEP:
                 acc[("ppu", who, "usleep", b)] += o
             elif k == SYSCALL:
@@ -115,7 +134,7 @@ def main():
             elif k == GPU_ENCODE:
                 acc[("rsx", "encode (present)" if a else "encode (flush)")] += o
             elif k == GPU_WAIT:
-                acc[("rsx", GPU_WAIT_KIND.get(a, "gpu wait"))] += o
+                acc[("rsx", wait_kinds.get(a, "gpu wait (other)"))] += o
             elif k == READBACK:
                 acc[("rsx", "readback")] += o
         for t in tids:
@@ -124,7 +143,7 @@ def main():
                 ppu[t][(key[2], key[3])].append(acc[key])
         for sp in spus:
             spu_busy[sp].append(acc[("spu", sp)])
-        for what in RSX_ROWS:
+        for what in rsx_rows:
             rsx[what].append(acc[("rsx", what)])
         lo = f0
 
@@ -153,8 +172,20 @@ def main():
     print("    " + ", ".join(f"wid {w:#x} {100 * v / tot:.0f}%" for w, v in sorted(spu_wid.items(), key=lambda x: -x[1])[:8]))
     print("    " + ", ".join(f"img {i} {100 * v / tot:.0f}%" for i, v in sorted(spu_img.items(), key=lambda x: -x[1])[:8]))
     print("  RSX / present thread:")
-    for what in RSX_ROWS:
-        print(f"    {what:20s} {mean(rsx[what]):5.1f}")
+    for what in rsx_rows:
+        print(f"    {what:28s} {mean(rsx[what]):5.1f}")
+    print("  Job queues (summed wall ms per guest flip interval; overlaps are possible):")
+    for q, metrics in sorted(jq_rows.items()):
+        print(f"    queue {q}: " + ", ".join(f"{k}={v/n:.3f}" for k,v in sorted(metrics.items())))
+    present_ends = sorted(s[5] for s in spans if s[0] == PRESENT and flips[0] <= s[5] <= flips[-1])
+    if len(present_ends) >= 2:
+        print(f"  Host present spans: {len(present_ends)}, median end interval "
+              f"{statistics.median(b-a for a,b in zip(present_ends, present_ends[1:])):.2f} ms "
+              "(API return, not scanout)")
+    from jq_trace_report import analyze as analyze_jq, load as load_jq
+    jq = analyze_jq(*load_jq(args.trace))
+    print(f"  JQ complete tuples={jq['complete_job_records']}, excluded={jq['excluded_job_keys']}, dropped={jq['dropped']}")
+    print("  Run jq_trace_report.py for per-job tuples and queue-delay percentiles; no critical path is inferred.")
 
     # GPU execution per command buffer (headless commits wait for each one).
     ex = [s for s in spans if s[0] == GPU_EXEC and flips[0] <= s[5] <= flips[-1]]

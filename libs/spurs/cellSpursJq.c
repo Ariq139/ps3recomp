@@ -69,6 +69,9 @@ typedef struct { int in_use; u32 port_ea, queue_slot; } JqPortState;
 
 static JqState s_queues[CELL_SPURS_JQ_MAX_QUEUES];
 static JqPortState s_ports[CELL_SPURS_JQ_MAX_PORTS];
+/* Pool-lock protected, validated direct-mapped hints. Collisions are misses;
+ * table entries are authoritative, including after destroy/rebind/reuse. */
+static unsigned char s_port_hint[128];
 static atomic_uint s_active_job_dispatches;
 static atomic_int s_queue_shutdown_requested;
 static atomic_uint_fast64_t s_tag_submitted[CELL_SPURS_JQ_MAX_QUEUES][32];
@@ -263,9 +266,6 @@ static void jq_finish_locked(JqTask* t, s32 status)
 {
     JqState* q = &s_queues[t->queue_slot];
     jq_pending_remove(q, t);
-    if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
-        ps3_ft_span(PS3_FT_JQ_COMPLETE, t->queue_slot, t->id,
-                    (u32)status, now, now); }
     q->completedIds[q->completedHead] = t->id;
     q->completionCodes[q->completedHead] = status;
     q->completedHead = (q->completedHead + 1u) % CELL_SPURS_JQ_MAX_JOBS;
@@ -275,6 +275,11 @@ static void jq_finish_locked(JqTask* t, s32 status)
     atomic_fetch_sub_explicit(&s_active_job_dispatches, 1,
                               memory_order_acq_rel);
     jq_notify();
+    /* Completion is recorded after publishing the state and notifying waiters.
+     * Waiters still have to reacquire the pool lock before returning. */
+    if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
+        ps3_ft_span(PS3_FT_JQ_COMPLETE, t->queue_slot, t->id,
+                    (u32)status, now, now); }
 }
 extern int32_t ps3_guest_memory_alloc(uint32_t, uint32_t, uint32_t*);
 extern int32_t ps3_guest_memory_free(uint32_t);
@@ -677,13 +682,18 @@ static int jq_port_slot(u32 port_ea)
     if (!vm_base || !port_ea || port_ea > UINT32_MAX - 4u) return -1;
     jq_lock();
     int result = -1;
-    for (int i = 0; i < CELL_SPURS_JQ_MAX_PORTS; ++i) {
-        if (s_ports[i].in_use && s_ports[i].port_ea == port_ea) {
-            u32 slot = s_ports[i].queue_slot;
-            if (slot < CELL_SPURS_JQ_MAX_QUEUES && s_queues[slot].in_use)
-                result = (int)slot;
-            break;
-        }
+    const unsigned bucket = ((port_ea >> 7) ^ (port_ea >> 14) ^
+                             (port_ea >> 21)) & 127u;
+    int i = (int)s_port_hint[bucket] - 1;
+    if (i < 0 || !s_ports[i].in_use || s_ports[i].port_ea != port_ea) {
+        for (i = 0; i < CELL_SPURS_JQ_MAX_PORTS; ++i)
+            if (s_ports[i].in_use && s_ports[i].port_ea == port_ea) break;
+    }
+    if (i < CELL_SPURS_JQ_MAX_PORTS) {
+        s_port_hint[bucket] = (unsigned char)(i + 1);
+        const u32 slot = s_ports[i].queue_slot;
+        if (slot < CELL_SPURS_JQ_MAX_QUEUES && s_queues[slot].in_use)
+            result = (int)slot;
     }
     jq_unlock();
     return result;
@@ -956,7 +966,10 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
         if(atomic_fetch_add_explicit(&records,1,memory_order_relaxed)<32)
             fprintf(stderr,"[jq-order] queue=%u tag=%u flags=%u copy=%d job=%08X\n",slot,tag,flags,copy_push,job_ea);
     }
+    const uint64_t prep0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     JqTask* t = jq_prepare(job_ea, jobSize);
+    if (prep0) ps3_ft_span(PS3_FT_JQ_PREP, ps3_ft_host_tid(), slot,
+                            job_ea, prep0, ps3_ft_now());
     if (!t) return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
     static atomic_int async_copy_enabled = ATOMIC_VAR_INIT(-1);
     int async_copy = atomic_load_explicit(&async_copy_enabled, memory_order_acquire);
@@ -978,6 +991,7 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
         }
     }
     const int synchronous_copy = copy_push && !t->owned_descriptor;
+    const uint64_t capacity0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     jq_lock();
     JqState* q = &s_queues[slot];
     /* A copied descriptor has an owned guest EA, so ordinary SPU DMA sees
@@ -1003,6 +1017,8 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
         jq_note_rejected_locked(t, flags, (s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL);
         jq_unlock(); jq_free_task(t); return (s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
     }
+    if (capacity0) ps3_ft_span(PS3_FT_JQ_CAPACITY, ps3_ft_host_tid(), slot,
+                                job_ea, capacity0, ps3_ft_now());
     if (synchronous_copy) q->copy_sync_active = 1;
     t->queue_slot = slot;
     t->flags=flags;

@@ -71,6 +71,15 @@ enum ps3_ft_kind {
     PS3_FT_JQ_COMPLETE = 26, /* who = queue slot, a = job id, b = status */
     PS3_FT_JQ_FLAGS    = 27, /* who = queue slot, a = job id, b = admission flags */
     PS3_FT_RSX_IDLE    = 28, /* a = guest RSX method that requested idle */
+    PS3_FT_JQ_PREP     = 29, /* who = host tid, a = queue slot, b = original descriptor EA */
+    PS3_FT_JQ_CAPACITY = 30, /* successful admission: lock + capacity wait, same keys as PREP */
+    PS3_FT_PUT_STORE   = 31, /* who = host tid, a = actual stored PUT value, b = guest EA */
+    PS3_FT_FIFO_IDLE   = 32, /* who = host tid, a = wait result, b = requested timeout ms */
+    PS3_FT_FIFO_BEGIN  = 33, /* who = host tid, a = initial GET offset, b = sampled PUT */
+    PS3_FT_FIFO_END    = 34, /* who = host tid, a = final walker offset, b = sampled PUT */
+    PS3_FT_REF_QUEUE   = 35, /* who = queue serial low32, a = REF, b = GET offset */
+    PS3_FT_REF_PUBLISH = 36, /* who = same serial, a = REF, b = 0 */
+    PS3_FT_MFC_LOCK    = 37, /* who = host tid, a = image id, b = 0 release lock */
 };
 
 /* selectany (a COMDAT "any": one definition kept, every object sees the same

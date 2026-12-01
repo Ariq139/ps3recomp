@@ -201,6 +201,19 @@ int main(int argc,char** argv) {
  entered_c=CreateEvent(NULL,TRUE,FALSE,NULL);entered_other=CreateEvent(NULL,TRUE,FALSE,NULL);
  assert(jq_create_state(0x1000,3)==0 && jq_create_state(0x2000,3)==1);
  assert(jq_register_port(0x1200,0)==0 && jq_register_port(0x2200,1)==0);
+ /* Warm hints, rebind, invalidate a port, reuse the slot, and compare again. */
+ assert(jq_port_slot(0x1200)==0 && jq_port_slot(0x2200)==1);
+ assert(jq_register_port(0x1200,1)==0 && jq_port_slot(0x1200)==1);
+ assert(jq_register_port(0x1200,0)==0 && jq_port_slot(0x1200)==0);
+ assert(jq_register_port(0x3200,1)==0 && jq_port_slot(0x3200)==1);
+ jq_lock();
+ for (int i=0;i<CELL_SPURS_JQ_MAX_PORTS;++i)
+     if (s_ports[i].in_use && s_ports[i].port_ea==0x3200)
+         memset(&s_ports[i],0,sizeof(s_ports[i]));
+ jq_unlock();
+ assert(jq_port_slot(0x3200)==-1);
+ assert(jq_register_port(0x4200,0)==0 && jq_port_slot(0x4200)==0);
+ assert(jq_port_slot(0x3200)==-1);
  for(unsigned ea=0x1400;ea<=0x1700;ea+=0x100){vm_write64(ea,0x1800);vm_write16(ea+8,1);}
  submit(0x1200,0x1400,0);assert(WaitForSingleObject(entered_a,1000)==WAIT_OBJECT_0);
  submit(0x1200,0x1500,argc>1 ? JQ_FLAG_EXCLUSIVE_JOB : JQ_FLAG_SYNC_JOB);submit(0x1200,0x1600,0);
