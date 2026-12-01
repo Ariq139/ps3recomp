@@ -76,17 +76,22 @@ int main(int argc,char** argv) {
  if (!strcmp(mode,"--persist")) {
   assert(_putenv_s("SPURS_JQ_SHARE_IMAGES","1")==0);
   assert(_putenv_s("SPURS_JQ_PERSIST_IMAGES","1")==0);
+  assert(_putenv_s("SPURS_JQ_ALLOC_RECYCLE","1")==0);
   vm_write64(0x1400,0x1800);vm_write16(0x1408,1);guest[0x1800]=0x11;
   JqTask* a=jq_prepare(0x1400,128);assert(a && a->image);
   JqImage* image=a->image; unsigned slot=image->slot;
   jq_free_task(a);assert(s_jq_images[slot]==image && image->refs==0);
+  assert(s_alloc_count[JQ_ALLOC_HEADER_CLASS]==1);
   JqTask* b=jq_prepare(0x1400,128);assert(b && b->image==image && image->refs==1);
+  assert(s_alloc_count[JQ_ALLOC_HEADER_CLASS]==0);
   guest[0x1800]=0x22;
   JqTask* c=jq_prepare(0x1400,128);assert(c && c->image!=image && b->binary[0]==0x11 && c->binary[0]==0x22);
   jq_free_task(b);jq_free_task(c);
   assert(s_jq_images[slot] && !s_jq_images[slot]->refs);
+  assert(s_alloc_count[JQ_ALLOC_HEADER_CLASS]==JQ_ALLOC_PER_CLASS);
   assert(cellSpursShutdownJobQueue()==0);
   for(unsigned i=0;i<JQ_IMAGE_SLOTS;++i)assert(!s_jq_images[i]);
+  for(unsigned i=0;i<JQ_ALLOC_CLASSES;++i)assert(!s_alloc_free[i] && !s_alloc_count[i]);
   puts("CopyPush persistent immutable images passed");return 0;
  }
  if (!strcmp(mode,"--share")) {

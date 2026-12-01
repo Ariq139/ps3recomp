@@ -151,6 +151,17 @@ int main(void)
     (void)cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
     const uint32_t ctrl = (uint32_t)(uintptr_t)cellGcmGetControlRegister();
 
+    /* Exercise the actual FIFO preflight with a packet straddling two pages. */
+    check(gcm_fifo_method_packet_ready(PAGE2 - 8, PAGE2 + 8, 3),
+          "mapped arguments crossing an IO page are ready");
+    check(!gcm_fifo_method_packet_ready(PAGE2 - 8, PAGE2 + 4, 3),
+          "partially published crossing packet is not ready");
+    const u16 saved_mapping = s_ea_address_table[PAGE2 >> 20];
+    s_ea_address_table[PAGE2 >> 20] = 0xFFFFu;
+    check(!gcm_fifo_method_packet_ready(PAGE2 - 8, PAGE2 + 8, 3),
+          "crossing packet with an unmapped second page is not ready");
+    s_ea_address_table[PAGE2 >> 20] = saved_mapping;
+
     /* Pass 1: probe 0, 50 NOPs, a two-word incrementing run, 3 NOPs, and put
      * five words into the zeros that follow. */
     u32 io = put_probe(0, 0);

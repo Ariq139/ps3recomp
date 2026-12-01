@@ -15,6 +15,7 @@
  */
 
 #include "rsx_commands.h"
+#include "rsx_vp_upload.h"
 #include "rsx_vp_bulk.h"
 #include "cellGcmSys.h"
 #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
@@ -649,6 +650,10 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     if (tr || !count) return 0;
     const u32 end = method + count * 4;
     if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
+        if (rsx_vp_upload_words(state->vp_ucode, sizeof(state->vp_ucode),
+                                &state->vp_ucode_write, &state->vp_ucode_bytes,
+                                &state->vp_dirty, src, count))
+            return 1;
         if (rsx_vp_bulk_enabled() &&
             rsx_vp_bulk_ucode(state->vp_ucode, (u32)sizeof(state->vp_ucode),
                 &state->vp_ucode_write, &state->vp_ucode_bytes, &state->vp_dirty, src, count))

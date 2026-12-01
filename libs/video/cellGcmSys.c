@@ -12,6 +12,7 @@
 #include "rsx_draw_engine.h"
 #include "rsx_tiling.h"
 #include "gcm_report_clock.h"
+#include "gcm_fifo_packet_map.h"
 #include "ps3emu/ps3_env_once.h"
 #include "cellGcmSys.h"
 #include "../../runtime/platform/win32_compat.h"
@@ -1368,13 +1369,9 @@ static int gcm_fifo_method_packet_ready(u32 get, u32 put, u32 count)
     }
 
     /* Reject incomplete mappings before executing any side effects from the
-     * packet. This also catches a malformed packet that runs off mapped FIFO
-     * memory instead of letting its data become later command headers. */
-    for (u32 i = 0; i < count; ++i)
-        if (!gcm_io2ea(get + 4u + i * 4u))
-            return 0;
-
-    return 1;
+     * packet. A mapped IO page preserves every argument's low address bits;
+     * validate its first argument instead of translating each word. */
+    return gcm_fifo_arguments_mapped(get, count, gcm_io2ea);
 }
 
 /* ---------------------------------------------------------------------------

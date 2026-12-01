@@ -52,3 +52,64 @@ directory the guest filesystem should resolve against:
 
 Graphics come up on Direct3D 12 on Windows and Metal on macOS with no extra
 configuration; see [docs/BUILDING.md](../../docs/BUILDING.md#graphics-backends).
+
+### Job queue service capacity (XRD664)
+
+With `P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS=ON` (the existing default), this
+runner defaults to `SPURS_JQ_WORKERS=2` instead of the SDK's single worker.
+Explicit environment settings win: use `SPURS_JQ_WORKERS=1` to restore the
+serial async lane or `0` for synchronous compatibility. The retail P5 runner
+and standalone SDK are unchanged. A second worker can overlap independent
+jobs, including jobs in the same queue; barrier, exclusive-job and tag
+snapshot predicates are unchanged. The reported single-worker capture was
+nearly saturated during queue-0 target dispatch delays. Earlier two-worker
+audio observations motivate this limited experiment; there is no verified
+FPS improvement or title-wide concurrency proof. Compare representative
+scenes for correctness, audio holes and frame times before release.
+
+### Additional service-cost fast paths
+
+The same host-optimization option enables four existing, independently
+reversible paths for XRD664:
+
+- `SPURS_JQ_ALLOC_RECYCLE=1`: bounded task/header recycling.
+- `SPURS_JQ_PERSIST_IMAGES=1`: retain idle immutable snapshots of at most
+  64 KiB in the 64-slot image directory (up to 4 MiB of idle image bytes).
+  Full guest-byte comparison still precedes reuse.
+- `SPURS_JQ_SHARED_FINGERPRINT=1`: reuse the exact fingerprint of a pinned
+  shared image rather than re-comparing a per-worker cache entry.
+- `SPU_JOB_RESET_RANGES=1`: skip clearing validated LS ranges that staging
+  unconditionally overwrites. Unqualified jobs retain the ordinary reset.
+
+Set any one to `0` to disable it. Image persistence and shared fingerprints
+use the existing `SPURS_JQ_SHARE_IMAGES` path. These are service-cost
+optimizations, not evidence of a measured gameplay speedup. The GCM FIFO
+preflight also checks mapped pages rather than each argument word; published
+PUT/ring bounds and command execution are unchanged. No changes are made to
+guest tag/barrier or image-dispatch ABI semantics.
+
+### Further dispatch and vertex-program fast paths
+
+- Untraced JQ synchronization snapshots only currently pending selected
+  tags and takes the newest outstanding serial under the queue lock.
+  Out-of-order retirements and later admissions retain the original
+  wait semantics. Traced waits keep the full submitted watermark.
+- `SPU_MFC_LOOKUP_CACHE=1` and `SPU_MFC_RECYCLE=1` select the existing
+  generation-checked engine lookup and bounded detached-slot reuse.
+  Both remain individually reversible with explicit zero overrides.
+- Full 32-word contiguous legacy VP uploads decode and compare the 128
+  bytes as a batch and update the cursor/high-water/dirty state once.
+  Short, out-of-range, mirrored and traced packets retain their existing
+  paths. No vertex-program or guest synchronization semantics change.
+
+The batch size was selected using an isolated local host microbenchmark:
+short changed packets regressed, whereas 32-word packets improved in the
+sampled GCC and Clang tests. This is not a measured title or renderer
+throughput improvement. Run the existing real registry and FIFO/VP
+integration tests before release.
+
+**Concurrency release gate:** captured GFD job registrations set a fixed
+Context2 worker-slot/tag value of zero, whereas the second JQ lane gets a
+distinct SPU ID. The slot is not assumed interchangeable with that ID.
+Validate actual guest resource isolation before releasing two-worker mode;
+the scheduler fixture alone cannot establish this.

@@ -256,6 +256,8 @@ static int jq_pending_tag_before(u32 slot, u32 mask, const uint64_t target[32])
     }
     return 0;
 }
+#include "jq_sync_snapshot.h"
+
 /* Both sync and async completions use this path under the lock. */
 static void jq_finish_locked(JqTask* t, s32 status)
 {
@@ -402,6 +404,8 @@ static JqTask* jq_alloc_task(u32 bytes)
     jq_unlock();
     return t ? t : (JqTask*)malloc(sizeof(JqTask) + (c == JQ_ALLOC_HEADER_CLASS ? 0u : (256u << c)));
 }
+#include "jq_task_retire.h"
+
 static void jq_free_task(JqTask* t)
 {
     if (!t) return;
@@ -410,24 +414,24 @@ static void jq_free_task(JqTask* t)
             ps3_guest_memory_free_descriptor(t->owned_descriptor, t->descriptor_slot_hint);
         else ps3_guest_memory_free(t->owned_descriptor);
     }
-    const int has_shared_image = t->image != NULL;
-    jq_image_release(t->image);
-    /* Shared-image headers use their own bounded class, never the
-     * inline binary classes. Keep the old launch-time recycling gate. */
-    if (jq_recycle_enabled()) {
-        const unsigned c = jq_alloc_class(has_shared_image ? 0u : t->binary_size);
-        jq_lock();
-        if (!atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire) &&
-            s_alloc_count[c] < JQ_ALLOC_PER_CLASS) {
-            t->next = s_alloc_free[c];
-            s_alloc_free[c] = t;
-            ++s_alloc_count[c];
-            jq_unlock();
-            return;
-        }
-        jq_unlock();
+    JqImage* image = t->image;
+    const int recycle = jq_recycle_enabled();
+    if (!image && !recycle) {
+        free(t);
+        return;
     }
-    free(t);
+    /* Shared-image headers have their own size class. Release the image
+     * reference and recycle the private task in one pool-lock acquisition. */
+    const unsigned c = recycle ? jq_alloc_class(image ? 0u : t->binary_size) : 0u;
+    jq_lock();
+    const unsigned retired = jq_retire_locked(t, c, recycle,
+        image && jq_persist_images(),
+        atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
+    jq_unlock();
+    /* No access to a recycled task after unlocking. Free only objects
+     * whose ownership was returned by the retirement operation. */
+    if (retired & JQ_RETIRE_FREE_IMAGE) free(image);
+    if (!(retired & JQ_RETIRE_RECYCLED)) free(t);
 }
 static void jq_release_recycled_locked(void)
 {
@@ -601,16 +605,24 @@ static void jq_wait_for_tag_mask(u32 slot, u32 mask)
     jq_lock();
     const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     const uint32_t host_tid = ft0 ? ps3_ft_host_tid() : 0;
-    for (u32 tag = 0; tag < 32; ++tag)
-        if (mask & (1u << tag)) {
-            target[tag] = atomic_load_explicit(&s_tag_submitted[slot][tag],
-                                                 memory_order_acquire);
-            if (ft0 && target[tag]) {
-                const uint64_t now = ps3_ft_now();
-                ps3_ft_span(PS3_FT_JQ_TARGET, host_tid, slot * 32u + tag,
-                            (u32)target[tag], now, now);
+    if (!ft0) {
+        /* Only currently pending tags can delay this snapshot. Later
+         * admissions have larger serials and cannot extend the wait. */
+        mask = jq_snapshot_pending(&s_queues[slot], mask, target);
+    } else {
+        /* Trace consumers need the submitted watermark, including tags
+         * whose last submitted job already retired. Keep it unchanged. */
+        for (u32 tag = 0; tag < 32; ++tag)
+            if (mask & (1u << tag)) {
+                target[tag] = atomic_load_explicit(&s_tag_submitted[slot][tag],
+                                                     memory_order_acquire);
+                if (target[tag]) {
+                    const uint64_t now = ps3_ft_now();
+                    ps3_ft_span(PS3_FT_JQ_TARGET, host_tid, slot * 32u + tag,
+                                (u32)target[tag], now, now);
+                }
             }
-        }
+    }
     while (jq_pending_tag_before(slot, mask, target)) jq_await();
     if (ft0) ps3_ft_span(PS3_FT_JQ_SYNC, host_tid, slot, mask, ft0, ps3_ft_now());
     jq_unlock();
