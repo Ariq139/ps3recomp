@@ -712,7 +712,7 @@ jobs:
       - name: Run isolated speed regressions and actual memory/interpreter checks
         run: |
           export CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
-          for test in test_ppu_vmx_permute test_spu_overlay_sig_index test_spu_dma_list_runs test_jq_completion_wait test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
+          for test in test_rsx_raw_plan_cache test_ppu_vmx_permute test_spu_overlay_sig_index test_spu_dma_list_runs test_jq_completion_wait test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread "tests/$test.c" -o "/tmp/$test"
             "/tmp/$test"
           done

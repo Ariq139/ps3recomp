@@ -26,6 +26,7 @@
 #include "rsx_raw_layout_guard.h"
 #include "rsx_draw_run_extended.h"
 #include "rsx_raw_upload_cache.h"
+#include "rsx_raw_plan_cache.h"
 #include "rsx_fp_decompiler.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_texture_layout.h"
@@ -861,6 +862,9 @@ static rsx_raw_upload_cache* d3d12_raw_cache(void)
 static u32 s_perf_raw_reused, s_perf_raw_indexed;
 static u32* s_raw_vertex_ids;
 static u32 s_raw_vertex_id_capacity;
+static rsx_raw_plan_cache s_raw_plan_cache;
+static u8 s_raw_plan_index_snapshot[RSX_RAW_PLAN_CACHE_MAX_IDS * 4u];
+static u64 s_perf_raw_plan_hits, s_perf_raw_plan_attempts;
 static u32* s_raw_restart_indices;
 static u32 s_raw_restart_capacity;
 static u32 s_perf_raw_draws, s_perf_raw_restart_draws;
@@ -9903,6 +9907,10 @@ static void render_frame(void)
         fprintf(stderr, "[PERF-RAW-PERSISTENT] %llu prior-submission hits | enabled %d\n",
                 (unsigned long long)s_perf_raw_prior_hits, s_raw_upload_persistent);
         s_perf_raw_prior_hits = 0;
+        fprintf(stderr, "[PERF-RAWPLAN] %llu hits / %llu eligible attempts\n",
+                (unsigned long long)s_perf_raw_plan_hits,
+                (unsigned long long)s_perf_raw_plan_attempts);
+        s_perf_raw_plan_hits = s_perf_raw_plan_attempts = 0;
         fprintf(stderr, "[PERF-RAWFALLBACK] restart GPU %u | disabled %u state %u restart %u shader %u capacity %u small %u frequency %u merge %u alloc %u plan %u\n",
                 s_perf_raw_restart_draws,
                 s_perf_raw_reject[RAW_REJECT_DISABLED], s_perf_raw_reject[RAW_REJECT_STATE],
@@ -11729,52 +11737,6 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         const char* e = getenv("RSX_RAW_PRIMITIVE_SIMD");
         primitive_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
     }
-    if (restart) {
-        u32 emitted;
-        if (!rsx_raw_restart_expand(s_raw_restart_indices, count, marker, primitive,
-                state->vertex_data_base_index, state->shade_mode == CELL_GCM_FLAT,
-                s_raw_vertex_ids, output_count, &emitted) || emitted != output_count) {
-            return raw_reject(RAW_REJECT_RESTART,count);
-        }
-    } else if (primitive_simd && output_count >= 24 && !indexed) {
-        rsx_expand_sources(s_raw_vertex_ids, output_count, first, primitive,
-            state->shade_mode == CELL_GCM_FLAT, 1);
-    } else if (primitive_simd && output_count >= 24 && indexed && !immediate &&
-        (primitive != RSX_PRIMITIVE_TRIANGLES || state->shade_mode == CELL_GCM_FLAT) &&
-        (u64)first + count <= 0x100000000ull) {
-        /* All referenced source vertices are contiguous; decode each once.
-         * Truncated quads do not read their unused final one to three indices.
-         * The existing second-half dense scratch is large enough and is not
-         * needed by raw indexed preparation until after this gather. */
-        const u32 source_count = primitive == RSX_PRIMITIVE_QUADS ? count / 4 * 4 : count;
-        u32* source_ids = s_raw_vertex_ids + output_count;
-        rsx_index_decode_be(source_ids, index_data + (u64)first * index_size,
-            source_count, index_size, state->vertex_data_base_index, 1);
-        rsx_expand_sources(s_raw_vertex_ids, output_count, 0, primitive,
-            state->shade_mode == CELL_GCM_FLAT, 1);
-        for (u32 i = 0; i < output_count; ++i)
-            s_raw_vertex_ids[i] = source_ids[s_raw_vertex_ids[i]];
-    } else if (index_simd && indexed && !immediate && primitive == RSX_PRIMITIVE_TRIANGLES &&
-        state->shade_mode != CELL_GCM_FLAT && (u64)first + output_count <= 0x100000000ull) {
-        rsx_index_decode_be(s_raw_vertex_ids, index_data + (u64)first * index_size,
-            output_count, index_size, state->vertex_data_base_index, 1);
-    } else {
-        for (u32 i = 0; i < output_count; ++i) {
-            const u32 source = first + rsx_raw_vertex_source(primitive, i,
-                state->shade_mode == CELL_GCM_FLAT);
-            u32 vertex = source;
-            if (indexed) {
-                if (immediate) vertex = immediate[source];
-                else {
-                    const u8* p = index_data + (u64)source * index_size;
-                    vertex = index_size == 2 ? ((u32)p[0] << 8) | p[1]
-                        : ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
-                }
-                vertex = (vertex + state->vertex_data_base_index) & 0x000FFFFFu;
-            }
-            s_raw_vertex_ids[i] = vertex;
-        }
-    }
     u32 capacity = MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset;
     const u32 converted_bytes = output_count * s_d3d.vp_upload_stride;
     if (capacity > converted_bytes) capacity = converted_bytes;
@@ -11792,18 +11754,136 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         associative_upload = setting && !strcmp(setting, "1");
     }
     u32* dense = s_raw_vertex_ids + output_count;
-    int prepared;
-    if (shared_bounds) {
-        prepared = rsx_raw_vertex_prepare_best(state, s_d3d.vp_upload_mask,
-            s_raw_vertex_ids, output_count, dense, capacity, cellGcmResolveLocated,
-            &plan, indexed_enabled, index_simd);
-    } else if (indexed_enabled && rsx_raw_vertex_indexed_prepare_simd(state,
-            s_d3d.vp_upload_mask, s_raw_vertex_ids, output_count, dense,
-            capacity, cellGcmResolveLocated, &plan, index_simd)) {
-        prepared = 2;
-    } else {
-        prepared = rsx_raw_vertex_prepare(state, s_d3d.vp_upload_mask, s_raw_vertex_ids,
-            output_count, capacity, cellGcmResolveLocated, &plan);
+    /* A preparation cache hit is independent of GPU packet residency. The
+     * first experiment covers only LOCAL vertex attributes and LOCAL indices:
+     * cellGcmResolveLocated(1, x) is localAddress+x, so the current local base
+     * plus exact state is a complete mapping key. MAIN mappings, restart and
+     * immediate indices retain the old path. Snapshot the index bytes BEFORE
+     * decoding on a miss so the cached plan describes exactly those bytes.
+     * Payload data is still checked/copied by rsx_raw_upload_reuse_mode. */
+    static int plan_cache_enabled = -1;
+    if (plan_cache_enabled < 0) {
+        const char* e = getenv("RSX_RAW_PLAN_CACHE");
+        plan_cache_enabled = e && !strcmp(e, "1");
+    }
+    struct {
+        uintptr_t vm;
+        u32 local_base, mask, primitive, first, count, output_count, capacity;
+        u32 indexed, index_size, index_dma, index_offset, base_index, base_offset;
+        u32 frequency, shade, indexed_mode, shared_bounds, index_simd, primitive_simd;
+        rsx_vertex_attrib attribs[16];
+        float constants[16][4];
+    } plan_key;
+    const u8* cache_input = NULL;
+    size_t cache_input_bytes = 0;
+    int eligible = plan_cache_enabled && !restart && !immediate &&
+                   output_count <= RSX_RAW_PLAN_CACHE_MAX_IDS;
+    if (eligible) {
+        for (u32 a = 0; a < 16; ++a)
+            if ((s_d3d.vp_upload_mask & (1u << a)) && state->vertex_attribs[a].enabled &&
+                (state->vertex_attribs[a].offset & 0x80000000u)) eligible = 0;
+    }
+    if (eligible && indexed) {
+        const u32 used = primitive == RSX_PRIMITIVE_QUADS ? count / 4u * 4u : count;
+        const u64 bytes = (u64)used * index_size;
+        const u64 offset = (u64)first * index_size;
+        const u32 ea = cellGcmResolveLocated(1, state->index_array_offset);
+        if ((state->index_array_dma & 0xFu) != 0 || ea == 0xFFFFFFFFu ||
+            (u64)first + used > 0x100000000ull ||
+            bytes > sizeof(s_raw_plan_index_snapshot) ||
+            (u64)ea + offset + bytes > 0x100000000ull ||
+            index_data != vm_base + ea) eligible = 0;
+        else {
+            cache_input_bytes = (size_t)bytes;
+            memcpy(s_raw_plan_index_snapshot, index_data + offset, cache_input_bytes);
+            cache_input = s_raw_plan_index_snapshot;
+        }
+    }
+    int prepared = 0;
+    if (eligible) {
+        memset(&plan_key, 0, sizeof plan_key);
+        plan_key.vm = (uintptr_t)vm_base;
+        plan_key.local_base = cellGcmResolveLocated(1, 0);
+        plan_key.mask = s_d3d.vp_upload_mask;
+        plan_key.primitive = primitive; plan_key.first = first;
+        plan_key.count = count; plan_key.output_count = output_count; plan_key.capacity = capacity;
+        plan_key.indexed = indexed; plan_key.index_size = index_size;
+        plan_key.index_dma = state->index_array_dma; plan_key.index_offset = state->index_array_offset;
+        plan_key.base_index = state->vertex_data_base_index; plan_key.base_offset = state->vertex_data_base_offset;
+        plan_key.frequency = state->frequency_divider_op; plan_key.shade = state->shade_mode;
+        plan_key.indexed_mode = indexed_enabled; plan_key.shared_bounds = shared_bounds;
+        plan_key.index_simd = index_simd; plan_key.primitive_simd = primitive_simd;
+        memcpy(plan_key.attribs, state->vertex_attribs, sizeof plan_key.attribs);
+        memcpy(plan_key.constants, state->vertex_data4f, sizeof plan_key.constants);
+        ++s_perf_raw_plan_attempts;
+        prepared = rsx_raw_plan_cache_lookup(&s_raw_plan_cache, &plan_key, sizeof plan_key,
+            cache_input, cache_input_bytes, &plan, sizeof plan, s_raw_vertex_ids, dense, output_count);
+        if (prepared) ++s_perf_raw_plan_hits;
+    }
+    if (!prepared) {
+        if (restart) {
+            u32 emitted;
+            if (!rsx_raw_restart_expand(s_raw_restart_indices, count, marker, primitive,
+                    state->vertex_data_base_index, state->shade_mode == CELL_GCM_FLAT,
+                    s_raw_vertex_ids, output_count, &emitted) || emitted != output_count) {
+                return raw_reject(RAW_REJECT_RESTART,count);
+            }
+        } else if (primitive_simd && output_count >= 24 && !indexed) {
+            rsx_expand_sources(s_raw_vertex_ids, output_count, first, primitive,
+                state->shade_mode == CELL_GCM_FLAT, 1);
+        } else if (primitive_simd && output_count >= 24 && indexed && !immediate &&
+            (primitive != RSX_PRIMITIVE_TRIANGLES || state->shade_mode == CELL_GCM_FLAT) &&
+            (u64)first + count <= 0x100000000ull) {
+            /* All referenced source vertices are contiguous; decode each once.
+             * Truncated quads do not read their unused final one to three indices.
+             * The existing second-half dense scratch is large enough and is not
+             * needed by raw indexed preparation until after this gather. */
+            const u32 source_count = primitive == RSX_PRIMITIVE_QUADS ? count / 4 * 4 : count;
+            u32* source_ids = s_raw_vertex_ids + output_count;
+            rsx_index_decode_be(source_ids, (cache_input ? cache_input : index_data + (u64)first * index_size),
+                source_count, index_size, state->vertex_data_base_index, 1);
+            rsx_expand_sources(s_raw_vertex_ids, output_count, 0, primitive,
+                state->shade_mode == CELL_GCM_FLAT, 1);
+            for (u32 i = 0; i < output_count; ++i)
+                s_raw_vertex_ids[i] = source_ids[s_raw_vertex_ids[i]];
+        } else if (index_simd && indexed && !immediate && primitive == RSX_PRIMITIVE_TRIANGLES &&
+            state->shade_mode != CELL_GCM_FLAT && (u64)first + output_count <= 0x100000000ull) {
+            rsx_index_decode_be(s_raw_vertex_ids, (cache_input ? cache_input : index_data + (u64)first * index_size),
+                output_count, index_size, state->vertex_data_base_index, 1);
+        } else {
+            for (u32 i = 0; i < output_count; ++i) {
+                const u32 source = first + rsx_raw_vertex_source(primitive, i,
+                    state->shade_mode == CELL_GCM_FLAT);
+                u32 vertex = source;
+                if (indexed) {
+                    if (immediate) vertex = immediate[source];
+                    else {
+                        const u8* p = cache_input ? cache_input + (u64)(source - first) * index_size
+                            : index_data + (u64)source * index_size;
+                        vertex = index_size == 2 ? ((u32)p[0] << 8) | p[1]
+                            : ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+                    }
+                    vertex = (vertex + state->vertex_data_base_index) & 0x000FFFFFu;
+                }
+                s_raw_vertex_ids[i] = vertex;
+            }
+        }
+        if (shared_bounds) {
+            prepared = rsx_raw_vertex_prepare_best(state, s_d3d.vp_upload_mask,
+                s_raw_vertex_ids, output_count, dense, capacity, cellGcmResolveLocated,
+                &plan, indexed_enabled, index_simd);
+        } else if (indexed_enabled && rsx_raw_vertex_indexed_prepare_simd(state,
+                s_d3d.vp_upload_mask, s_raw_vertex_ids, output_count, dense,
+                capacity, cellGcmResolveLocated, &plan, index_simd)) {
+            prepared = 2;
+        } else {
+            prepared = rsx_raw_vertex_prepare(state, s_d3d.vp_upload_mask, s_raw_vertex_ids,
+                output_count, capacity, cellGcmResolveLocated, &plan);
+        }
+        if (eligible && prepared)
+            rsx_raw_plan_cache_store(&s_raw_plan_cache, &plan_key, sizeof plan_key,
+                cache_input, cache_input_bytes, &plan, sizeof plan, s_raw_vertex_ids, dense,
+                output_count, prepared == 2 ? plan.header[1] : 0u, prepared);
     }
     const int native_indexed = prepared == 2;
     if (native_indexed) *index_offset = plan.bytes;
@@ -12788,6 +12868,7 @@ void rsx_d3d12_backend_shutdown(void)
     rsx_vertex_workers_stop();
     rsx_raw_upload_destroy(&s_raw_upload_cache[0]);
     rsx_raw_upload_destroy(&s_raw_upload_cache[1]);
+    rsx_raw_plan_cache_destroy(&s_raw_plan_cache);
     free(s_raw_vertex_ids);
     s_raw_vertex_ids = NULL; s_raw_vertex_id_capacity = 0;
     free(s_raw_restart_indices);
