@@ -605,6 +605,32 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
 #define spu_shufb_ref spu_shufb
 #endif
 
+/* Compile-time selectors are already converted to host byte order.
+ * High bit disables a PSHUFB lane (and is out of range for NEON TBL).
+ * The scalar / baseline-profile macro retains the original control register. */
+static inline u128 spu_shufb_mask_words(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    u128 r; r._u32[0]=a; r._u32[1]=b; r._u32[2]=c; r._u32[3]=d; return r;
+}
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE && SPU_X86
+static inline u128 spu_shufb_predecoded(u128 a, u128 b, u128 ma, u128 mb, u128 fill) {
+    return spu__xs(_mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(spu__xl(a),spu__xl(ma)),
+                                           _mm_shuffle_epi8(spu__xl(b),spu__xl(mb))),spu__xl(fill)));
+}
+#define SPU_SHUFB_CONST(a,b,c,ma,mb,fill) spu_shufb_predecoded(a,b,ma,mb,fill)
+#define SPU_SHUFB_WORD(a,b,c,src,imm,ma,mb,fill) spu__xs(_mm_shuffle_epi32(spu__xl(src),imm))
+#elif defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE && defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+static inline u128 spu_shufb_predecoded(u128 a, u128 b, u128 ma, u128 mb, u128 fill) {
+    const uint8x16_t x = vqtbl1q_u8(vld1q_u8(a._u8),vld1q_u8(ma._u8));
+    const uint8x16_t y = vqtbl1q_u8(vld1q_u8(b._u8),vld1q_u8(mb._u8));
+    u128 r; vst1q_u8(r._u8,vorrq_u8(vorrq_u8(x,y),vld1q_u8(fill._u8))); return r;
+}
+#define SPU_SHUFB_CONST(a,b,c,ma,mb,fill) spu_shufb_predecoded(a,b,ma,mb,fill)
+#define SPU_SHUFB_WORD(a,b,c,src,imm,ma,mb,fill) spu_shufb_predecoded(a,b,ma,mb,fill)
+#else
+#define SPU_SHUFB_CONST(a,b,c,ma,mb,fill) spu_shufb(a,b,c)
+#define SPU_SHUFB_WORD(a,b,c,src,imm,ma,mb,fill) spu_shufb(a,b,c)
+#endif
+
 /* ---- shift / rotate immediate (word lanes) ---- */
 #if defined(__SSSE3__) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 #include <tmmintrin.h>

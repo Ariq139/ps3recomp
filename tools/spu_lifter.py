@@ -53,6 +53,7 @@ from dataclasses import dataclass, field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from register_regions import SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine, promote_register_regions
 from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
+from spu_const_shuffle import ShuffleFacts
 from spu_opt_flags import add_spu_optimization_arguments, apply_spu_optimization_arguments
 
 try:
@@ -580,11 +581,15 @@ class SPULifter:
         # each merged chunk entry hands back to the drain when one is pending.
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
         last_insn = None
+        shuffle_facts = ShuffleFacts()
         promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace
         pure = SPU_PURE_GPR | (SPU_FLOAT_GPR if self.float_regions else frozenset())
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
                 continue
+            if (last_insn is None or last_insn.addr + 4 != insn.addr
+                    or insn.addr in internal or insn.addr in merged_starts):
+                shuffle_facts.clear()
             if insn.addr in internal or insn.addr in merged_starts:
                 func.body_lines.append(f"loc_{insn.addr:08X}:")
             if insn.addr in merged_starts:
@@ -593,6 +598,8 @@ class SPULifter:
                     f"{{ ctx->pc = {self._pc(insn.addr)}; g_spu_trampoline_fn = "
                     f"{self.prefix}spu_func_{insn.addr:08X}; return; }}")
             c = self._translate(insn, func)
+            if not self.trace:
+                c = shuffle_facts.rewrite(insn.mnemonic, c, SPU_PURE_GPR | SPU_FLOAT_GPR)
             if c:
                 if self.trace:
                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")

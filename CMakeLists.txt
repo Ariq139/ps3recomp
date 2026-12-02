@@ -1057,6 +1057,15 @@ if(PS3RECOMP_BUILD_TESTS)
     add_executable(test_ppu_paged_registry tests/test_ppu_paged_registry.cpp)
     target_compile_options(test_ppu_paged_registry PRIVATE -UNDEBUG)
     add_test(NAME ppu_paged_registry COMMAND test_ppu_paged_registry)
+    add_executable(test_spu_const_shuffle tests/test_spu_const_shuffle.c)
+    target_compile_options(test_spu_const_shuffle PRIVATE -UNDEBUG)
+    if(PS3RECOMP_HAS_MSSE41)
+        target_compile_options(test_spu_const_shuffle PRIVATE -msse4.1)
+    endif()
+    if(NOT WIN32)
+        target_link_libraries(test_spu_const_shuffle PRIVATE m)
+    endif()
+    add_test(NAME spu_const_shuffle COMMAND test_spu_const_shuffle)
     set_tests_properties(vmx_fmaf PROPERTIES TIMEOUT 120)
 
     # Current colors are explicit shader inputs even when they equal the
@@ -1086,6 +1095,8 @@ if(PS3RECOMP_BUILD_TESTS)
 
     find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME spu_const_shuffle_proof
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_const_shuffle.py")
         add_test(NAME ppu_hle_toc
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_hle_toc.py")
