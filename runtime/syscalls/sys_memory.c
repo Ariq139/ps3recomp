@@ -7,6 +7,7 @@
 #include "sys_memory_active_index.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -987,7 +988,7 @@ void sys_memory_init(lv2_syscall_table* tbl)
     memset(s_desc_size,0,sizeof(s_desc_size));
     memset(s_desc_generation,0,sizeof(s_desc_generation));
     const char* index=getenv("PS3RECOMP_SYS_MEMORY_INDEX");
-    const char* arena=getenv("PS3RECOMP_DESCRIPTOR_ARENA");
+    const char* arena=ps3_opt_env("PS3RECOMP_DESCRIPTOR_ARENA");
     const char* profile=getenv("PS3RECOMP_SYS_MEMORY_PROFILE");
     s_index_enabled=index && !strcmp(index,"1");
     s_arena_enabled=arena && !strcmp(arena,"1");

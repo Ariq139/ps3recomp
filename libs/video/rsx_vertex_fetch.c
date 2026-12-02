@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <string.h>
 
 float rsx_rd_bef(const u8* p)
@@ -103,7 +104,7 @@ static void rsx_fetch_attrib_internal(const rsx_state* st, int idx, u32 vi, floa
         static int enabled = -1;
         int simd = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
         if (simd < 0) {
-            const char* e = getenv("RSX_LEGACY_VERTEX_SIMD");
+            const char* e = ps3_opt_env("RSX_LEGACY_VERTEX_SIMD");
             simd = e && !strcmp(e, "1");
             __atomic_store_n(&enabled, simd, __ATOMIC_RELAXED);
         }

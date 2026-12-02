@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <setjmp.h>
 #include <stdatomic.h>
 /* setjmp/longjmp also save and restore the signal mask on POSIX: one
@@ -418,7 +419,7 @@ static int spu_mfc_recycle_enabled(void)
 {
     static int cached = -1; /* registry writer lock serializes access */
     if (cached < 0) {
-        const char* e = getenv("SPU_MFC_RECYCLE");
+        const char* e = ps3_opt_env("SPU_MFC_RECYCLE");
         cached = e && !strcmp(e, "1");
     }
     return cached;
@@ -480,7 +481,7 @@ static int spu_mfc_cache_enabled(void)
     static atomic_int cached;
     int value = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!value) {
-        const char* flag = getenv("SPU_MFC_LOOKUP_CACHE");
+        const char* flag = ps3_opt_env("SPU_MFC_LOOKUP_CACHE");
         value = flag && !strcmp(flag, "1") ? 2 : 1;
         atomic_store_explicit(&cached, value, memory_order_relaxed);
     }
@@ -1681,7 +1682,7 @@ static int spu_image_index_enabled(void)
     static atomic_int cached = ATOMIC_VAR_INIT(-1);
     int mode = atomic_load_explicit(&cached, memory_order_relaxed);
     if (mode < 0) {
-        const char* e = getenv("SPU_REGISTRY_IMAGE_INDEX");
+        const char* e = ps3_opt_env("SPU_REGISTRY_IMAGE_INDEX");
         mode = e && !strcmp(e, "1");
         atomic_store_explicit(&cached, mode, memory_order_relaxed);
     }
@@ -1915,7 +1916,7 @@ spu_fn spu_lookup_overlay_first(uint32_t addr, int overlay, int base)
     static int enabled = -1;
     int mode = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
     if (mode < 0) {
-        const char* e = getenv("SPU_MT_OVERLAY_CACHE");
+        const char* e = ps3_opt_env("SPU_MT_OVERLAY_CACHE");
         mode = e && !strcmp(e, "1");
         __atomic_store_n(&enabled, mode, __ATOMIC_RELAXED);
     }
@@ -2062,7 +2063,7 @@ static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
         m = !e ? 1 : (!strcmp(e, "0") || !strcmp(e, "off")) ? 0 : !strcmp(e, "shadow") ? 2 : 1;
         const char* negative = getenv("SPU_DISPATCH_CACHE_MISSES");
         if (m && negative && !strcmp(negative, "1")) m |= SPU_DCACHE_NEGATIVE;
-        const char* assoc = getenv("SPU_DISPATCH_CACHE_ASSOC");
+        const char* assoc = ps3_opt_env("SPU_DISPATCH_CACHE_ASSOC");
         if (m && assoc && !strcmp(assoc, "1")) m |= SPU_DCACHE_ASSOC;
         __atomic_store_n(&s_mode, m, __ATOMIC_RELAXED);
     }
@@ -2151,7 +2152,7 @@ static int spu_ovl_sig_index_enabled(void)
     static atomic_int mode = ATOMIC_VAR_INIT(-1);
     int enabled = atomic_load_explicit(&mode, memory_order_acquire);
     if (enabled < 0) {
-        const char* e = getenv("SPU_OVERLAY_SIG_INDEX");
+        const char* e = ps3_opt_env("SPU_OVERLAY_SIG_INDEX");
         enabled = e && !strcmp(e, "1");
         atomic_store_explicit(&mode, enabled, memory_order_release);
     }

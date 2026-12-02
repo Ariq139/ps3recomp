@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <math.h>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1207,7 +1208,7 @@ static HWND create_window(u32 width, u32 height, const char* title)
  * budget query, or allocation failure retains the original upload heap. */
 static uint64_t d3d12_gpu_upload_budget(IDXGIAdapter1* adapter)
 {
-    const char* e = getenv("RSX_GPU_UPLOAD_HEAPS");
+    const char* e = ps3_opt_env("RSX_GPU_UPLOAD_HEAPS");
     if (!e || strcmp(e, "1")) return 0;
 #if defined(PS3RECOMP_D3D12_GPU_UPLOAD) && PS3RECOMP_D3D12_GPU_UPLOAD
     D3D12_FEATURE_DATA_D3D12_OPTIONS16 options = {0};
@@ -2003,7 +2004,7 @@ static int init_d3d12(u32 width, u32 height)
         /* Persistently mapped vertex and constant buffers. GPU_UPLOAD is
          * optional and leaves frame parity and fence lifetime unchanged. */
         const int gpu_constants = gpu_upload_allowance != 0;
-        const char* vertex_setting = getenv("RSX_GPU_UPLOAD_VERTEX");
+        const char* vertex_setting = ps3_opt_env("RSX_GPU_UPLOAD_VERTEX");
         const int gpu_vertices = gpu_constants && vertex_setting && !strcmp(vertex_setting, "1");
         D3D12_RESOURCE_DESC bd = {0};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
@@ -3884,7 +3885,7 @@ static int d3d12_sampler_index_enabled(void)
 {
     static int enabled = -1;
     if (enabled < 0) {
-        const char* e = getenv("RSX_D3D12_SAMPLER_TABLE_INDEX");
+        const char* e = ps3_opt_env("RSX_D3D12_SAMPLER_TABLE_INDEX");
         enabled = e && !strcmp(e, "1");
     }
     return enabled;
@@ -3971,9 +3972,9 @@ static int d3d12_sampler_table_for_draw(const D3D12DrawRecord* dr,
 {
     static int cache = -1, recent = 0;
     if (cache < 0) {
-        const char* e = getenv("RSX_D3D12_SAMPLER_KEY_CACHE");
+        const char* e = ps3_opt_env("RSX_D3D12_SAMPLER_KEY_CACHE");
         cache = e && !strcmp(e, "1");
-        e = getenv("RSX_D3D12_SAMPLER_KEY_RECENT");
+        e = ps3_opt_env("RSX_D3D12_SAMPLER_KEY_RECENT");
         recent = e && !strcmp(e, "1");
     }
     rsx_sampler_draw_key key;
@@ -6600,7 +6601,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
         };
         static int reuse_fp = -1;
         if (reuse_fp < 0) {
-            const char* e = getenv("RSX_D3D12_FP_CONSTANT_REUSE");
+            const char* e = ps3_opt_env("RSX_D3D12_FP_CONSTANT_REUSE");
             reuse_fp = e && !strcmp(e, "1");
         }
         if (reuse_fp && dr && metadata && fp_buffered_constants()) {
@@ -7111,7 +7112,7 @@ static void srv_batch_reset(void)
 static void srv_batch_begin(u32 first)
 {
     static int enabled = -1;
-    if (enabled < 0) { const char* e = getenv("RSX_D3D12_SRV_BATCH"); enabled = e && !strcmp(e, "1"); }
+    if (enabled < 0) { const char* e = ps3_opt_env("RSX_D3D12_SRV_BATCH"); enabled = e && !strcmp(e, "1"); }
     s_srv_first = first;
     s_srv_mask = 0;
     s_srv_batch_active = enabled;
@@ -11829,12 +11830,12 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
             (state->index_array_dma & 0xFu) == 0, state->index_array_offset);
     static int index_simd = -1;
     if (index_simd < 0) {
-        const char* e = getenv("RSX_RAW_INDEX_SIMD");
+        const char* e = ps3_opt_env("RSX_RAW_INDEX_SIMD");
         index_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
     }
     static int primitive_simd = -1;
     if (primitive_simd < 0) {
-        const char* e = getenv("RSX_RAW_PRIMITIVE_SIMD");
+        const char* e = ps3_opt_env("RSX_RAW_PRIMITIVE_SIMD");
         primitive_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
     }
     u32 capacity = MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset;
@@ -11846,11 +11847,11 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     if (indexed_enabled < 0) {
         const char* setting = getenv("RSX_RAW_INDEXED");
         indexed_enabled = !setting || setting[0] != '0';
-        setting = getenv("RSX_RAW_UPLOAD_REUSE");
+        setting = ps3_opt_env("RSX_RAW_UPLOAD_REUSE");
         reuse_enabled = !setting || setting[0] != '0';
         setting = getenv("RSX_RAW_SHARED_BOUNDS");
         shared_bounds = setting && !strcmp(setting, "1");
-        setting = getenv("RSX_RAW_UPLOAD_ASSOC");
+        setting = ps3_opt_env("RSX_RAW_UPLOAD_ASSOC");
         associative_upload = setting && !strcmp(setting, "1");
     }
     u32* dense = s_raw_vertex_ids + output_count;
@@ -11863,7 +11864,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
      * Payload data is still checked/copied by rsx_raw_upload_reuse_mode. */
     static int plan_cache_enabled = -1;
     if (plan_cache_enabled < 0) {
-        const char* e = getenv("RSX_RAW_PLAN_CACHE");
+        const char* e = ps3_opt_env("RSX_RAW_PLAN_CACHE");
         plan_cache_enabled = e && !strcmp(e, "1");
     }
     struct {
@@ -12548,7 +12549,7 @@ static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
     extern u32 cellGcmResolveLocated(int, u32);
     static int preflight = -1;
     if (preflight < 0) {
-        const char* e = getenv("RSX_RAW_COALESCE_PREFLIGHT");
+        const char* e = ps3_opt_env("RSX_RAW_COALESCE_PREFLIGHT");
         preflight = e && !strcmp(e, "1");
     }
     /* Every early condition is required again by the original raw draw.
@@ -12602,7 +12603,7 @@ static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
 
 static int d3d12_raw_coalesce_enabled(void)
 {
-    const char* e = getenv("RSX_RAW_COALESCE");
+    const char* e = ps3_opt_env("RSX_RAW_COALESCE");
     const char* raw = getenv("RSX_GPU_VERTEX_FETCH");
     if (!e || strcmp(e, "1") || (raw && raw[0] == '0')) return 0;
     /* These diagnostics depend on original draw boundaries. The general
@@ -12875,15 +12876,15 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     const char* raw_cache_slots = getenv("RSX_RAW_UPLOAD_CACHE_SLOTS");
     const u32 raw_slots = raw_cache_slots && !strcmp(raw_cache_slots, "64") ? 64u :
         raw_cache_slots && !strcmp(raw_cache_slots, "32") ? 32u : 16u;
-    const char* persistent = getenv("RSX_RAW_UPLOAD_PERSISTENT");
+    const char* persistent = ps3_opt_env("RSX_RAW_UPLOAD_PERSISTENT");
     /* The diagnostic triangle writes outside the ordinary upload cursor. */
     s_raw_upload_persistent = persistent && !strcmp(persistent, "1") && !getenv("VP_TESTTRI");
     rsx_raw_upload_configure(&s_raw_upload_cache[0], raw_slots);
     if (s_raw_upload_persistent) rsx_raw_upload_configure(&s_raw_upload_cache[1], raw_slots);
     else rsx_raw_upload_destroy(&s_raw_upload_cache[1]);
-    const char* srv_sparse_reset = getenv("RSX_D3D12_SRV_SPARSE_RESET");
-    const char* srv_table_index = getenv("RSX_D3D12_SRV_TABLE_INDEX");
-    const char* srv_batch_pinset = getenv("RSX_D3D12_SRV_BATCH_PINSET");
+    const char* srv_sparse_reset = ps3_opt_env("RSX_D3D12_SRV_SPARSE_RESET");
+    const char* srv_table_index = ps3_opt_env("RSX_D3D12_SRV_TABLE_INDEX");
+    const char* srv_batch_pinset = ps3_opt_env("RSX_D3D12_SRV_BATCH_PINSET");
     s_srv_cache.batch_pinset = srv_batch_pinset && !strcmp(srv_batch_pinset, "1");
     rsx_d3d12_srv_cache_configure(&s_srv_cache, srv_sparse_reset && !strcmp(srv_sparse_reset, "1"));
     rsx_d3d12_srv_table_configure(&s_srv_tables, srv_table_index && !strcmp(srv_table_index, "1"));

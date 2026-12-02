@@ -15,6 +15,7 @@
 #include "ps3emu/ps3_ftrace.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <string.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -88,7 +89,7 @@ static int jq_selective_wake(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char* e = getenv("SPURS_JQ_SELECTIVE_WAKE");
+        const char* e = ps3_opt_env("SPURS_JQ_SELECTIVE_WAKE");
         cached = e && !strcmp(e, "1");
     }
     return cached;
@@ -300,7 +301,7 @@ static int jq_descriptor_recycle_enabled(void)
     static atomic_int cached;
     int mode = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!mode) {
-        const char* e = getenv("SPURS_JQ_DESCRIPTOR_RECYCLE");
+        const char* e = ps3_opt_env("SPURS_JQ_DESCRIPTOR_RECYCLE");
         mode = e && !strcmp(e, "1") ? 2 : 1;
         atomic_store_explicit(&cached, mode, memory_order_relaxed);
     }
@@ -324,7 +325,7 @@ static int jq_persist_images(void)
     static atomic_int cached;
     int on = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!on) {
-        const char* e = getenv("SPURS_JQ_PERSIST_IMAGES");
+        const char* e = ps3_opt_env("SPURS_JQ_PERSIST_IMAGES");
         on = e && !strcmp(e, "1") ? 2 : 1;
         atomic_store_explicit(&cached, on, memory_order_relaxed);
     }
@@ -336,7 +337,7 @@ static int jq_share_images(void)
     static atomic_int cached;
     int on = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!on) {
-        const char* e = getenv("SPURS_JQ_SHARE_IMAGES");
+        const char* e = ps3_opt_env("SPURS_JQ_SHARE_IMAGES");
         on = e && !strcmp(e, "1") ? 2 : 1;
         atomic_store_explicit(&cached, on, memory_order_relaxed);
     }
@@ -463,7 +464,7 @@ static int jq_shared_fingerprint_enabled(void)
     static atomic_int cached = ATOMIC_VAR_INIT(-1);
     int value = atomic_load_explicit(&cached, memory_order_acquire);
     if (value < 0) {
-        const char* e = getenv("SPURS_JQ_SHARED_FINGERPRINT");
+        const char* e = ps3_opt_env("SPURS_JQ_SHARED_FINGERPRINT");
         value = e && !strcmp(e, "1");
         atomic_store_explicit(&cached, value, memory_order_release);
     }

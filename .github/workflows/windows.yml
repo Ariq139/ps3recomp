@@ -284,3 +284,9 @@ jobs:
           Remove-Item Env:SPURS_JQ_TARGETED_WAKE
           Remove-Item Env:SPURS_JQ_DISPATCH_HEADS
           Remove-Item Env:SPURS_JQ_SELECTIVE_WAKE
+          $env:SPURS_JQ_WAKE_OPT = "1"
+          .\test_jq_sync.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_jq_ordering.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item Env:SPURS_JQ_WAKE_OPT

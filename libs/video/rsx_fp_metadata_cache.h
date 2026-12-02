@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 
 #define RSX_FP_METADATA_BYTES 4096u
 /* Every constant follows a 16-byte instruction, so at most 128 payloads
@@ -104,13 +105,13 @@ static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* ca
     if (!code) return NULL;
     static int associative = -1, partial_refresh = -1, lazy_constants = -1, indexed_dirty = -1;
     if (associative < 0) {
-        const char* mode = getenv("RSX_FP_METADATA_ASSOC");
+        const char* mode = ps3_opt_env("RSX_FP_METADATA_ASSOC");
         associative = mode && !strcmp(mode, "1");
-        mode = getenv("RSX_FP_METADATA_PARTIAL_REFRESH");
+        mode = ps3_opt_env("RSX_FP_METADATA_PARTIAL_REFRESH");
         partial_refresh = mode && !strcmp(mode, "1");
-        mode = getenv("RSX_FP_METADATA_LAZY_CONSTANTS");
+        mode = ps3_opt_env("RSX_FP_METADATA_LAZY_CONSTANTS");
         lazy_constants = mode && !strcmp(mode, "1");
-        mode = getenv("RSX_FP_METADATA_DIRTY_MASK");
+        mode = ps3_opt_env("RSX_FP_METADATA_DIRTY_MASK");
         indexed_dirty = mode && !strcmp(mode, "1");
     }
     const int decode_now = need_constants || !lazy_constants;

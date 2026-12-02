@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <string.h>
 
 #if !defined(RSX_NO_SIMD)
@@ -992,7 +993,7 @@ static int rsx_vertex_blocks_enabled(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char* e = getenv("RSX_VERTEX_COMPACT_BLOCKS");
+        const char* e = ps3_opt_env("RSX_VERTEX_COMPACT_BLOCKS");
         cached = e && !strcmp(e, "1");
     }
     return cached;
@@ -1048,7 +1049,7 @@ static int s_remap_fast_env = -1;
 static int rsx_vertex_remap_fast_on(void)
 {
     if (s_remap_fast_env < 0) {
-        const char* e = getenv("PS3RECOMP_REMAP_FAST");
+        const char* e = ps3_opt_env("PS3RECOMP_REMAP_FAST");
         s_remap_fast_env = e && *e && strcmp(e, "0") != 0 ? 1 : 0;
     }
     return s_remap_fast_env;
@@ -1064,7 +1065,7 @@ static int s_remap_direct_env = -1;
 static int rsx_vertex_remap_direct_on(void)
 {
     if (s_remap_direct_env < 0) {
-        const char* e = getenv("PS3RECOMP_REMAP_DIRECT");
+        const char* e = ps3_opt_env("PS3RECOMP_REMAP_DIRECT");
         s_remap_direct_env = e && *e && strcmp(e, "0") != 0 ? 1 : 0;
     }
     return s_remap_direct_env;
@@ -1079,7 +1080,7 @@ static int s_remap_flat_env = -1;
 static int rsx_vertex_remap_flat_on(void)
 {
     if (s_remap_flat_env < 0) {
-        const char* e = getenv("PS3RECOMP_REMAP_FLAT");
+        const char* e = ps3_opt_env("PS3RECOMP_REMAP_FLAT");
         s_remap_flat_env = e && *e && strcmp(e, "0") != 0 ? 1 : 0;
     }
     return s_remap_flat_env;

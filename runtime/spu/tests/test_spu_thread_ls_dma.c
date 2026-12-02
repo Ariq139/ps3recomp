@@ -144,7 +144,7 @@ int main(void)
         spu_ls_write32(&job,0x1010,16); spu_ls_write32(&job,0x1014,0x10130);
         uint32_t next=0;
         const char* list=getenv("SPU_DMA_LIST_RUNS");
-        const int enabled=fast && !strcmp(fast,"0x5009") && list && !strcmp(list,"1");
+        const int enabled=fast && !strcmp(fast,"0x5009") && (!list || !strcmp(list,"1"));
         CHECK(mfc_try_list_get_run(&job,0x1000,3,0x400,0,MFC_GET_CMD,&next)==(enabled?3u:0u));
         if (enabled) {
             CHECK(next==0x440);

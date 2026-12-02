@@ -46,6 +46,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <stdatomic.h>
 #include <string.h>
 #include "ps3emu/log_first.h"
@@ -252,9 +253,9 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
      * descriptor. The original copy order and all LS layout math below stay. */
     static SPURS_JOB_TLS int reset_mode, reset_tail_mode;
     if (!reset_mode) {
-        const char* e = getenv("SPU_JOB_RESET_RANGES");
+        const char* e = ps3_opt_env("SPU_JOB_RESET_RANGES");
         reset_mode = e && !strcmp(e, "1") ? 2 : 1;
-        e = getenv("SPU_JOB_RESET_TAIL");
+        e = ps3_opt_env("SPU_JOB_RESET_TAIL");
         reset_tail_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
     spu_job_reset_plan reset_plan;
@@ -325,7 +326,7 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     uint32_t io_cur = io_ls, io_used = 0;
     static SPURS_JOB_TLS int coalesce_mode;
     if (!coalesce_mode) {
-        const char* e = getenv("SPU_JOB_COALESCE_DMA");
+        const char* e = ps3_opt_env("SPU_JOB_COALESCE_DMA");
         coalesce_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
     spu_stage_plan copies;

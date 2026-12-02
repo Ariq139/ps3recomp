@@ -1141,7 +1141,11 @@ static inline int mfc_list_runs_enabled(void)
     int enabled = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (enabled < 0) {
         const char* e = getenv("SPU_DMA_LIST_RUNS");
-        enabled = e && !strcmp(e, "1") && !getenv("SPU_DUMP_OVL") &&
+        /* The selected private image is already an explicit fast-path
+         * opt-in. Its list runs follow that choice unless independently
+         * disabled. Never infer an image ID from an umbrella flag. */
+        enabled = (!e || !strcmp(e, "1")) && mfc_fast_image() >= 0 &&
+            !getenv("SPU_DUMP_OVL") &&
             !getenv("SPU_DMA_FAST_STATS") && !getenv("SPU_WATCHEA") &&
             !getenv("SPU_WATCHLSA");
         __atomic_store_n(&cached, enabled, __ATOMIC_RELEASE);

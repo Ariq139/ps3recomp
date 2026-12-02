@@ -31,6 +31,7 @@ static u32 s_gcm_context_ea = 0;
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <stdint.h>
 #include "ps3emu/log_first.h"
 #include "../../runtime/ps3_log.h"   /* ps3_log_verbose: the per-call tile/zcull lines */
@@ -2978,7 +2979,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
     }
     static int pair_enabled = -1;
     if (pair_enabled < 0) {
-        const char* e = getenv("RSX_RAW_COALESCE_PAIR");
+        const char* e = ps3_opt_env("RSX_RAW_COALESCE_PAIR");
         pair_enabled = e && !strcmp(e, "1") && !getenv("TCONST_FIFO");
     }
     const int live_draw = rsx_live_draw_enabled();

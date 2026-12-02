@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <string.h>
 #include <assert.h>
 #ifdef _WIN32
@@ -34,7 +35,7 @@ static int jq_targeted_wake_enabled(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char* e = getenv("SPURS_JQ_TARGETED_WAKE");
+        const char* e = ps3_opt_env("SPURS_JQ_TARGETED_WAKE");
         cached = e && !strcmp(e, "1");
     }
     return cached;

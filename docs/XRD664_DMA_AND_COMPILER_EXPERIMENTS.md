@@ -245,3 +245,47 @@ fresh and repeated configure, legacy overrides, P5 baseline defaults,
 simulated platform selection, ISA rejection, diagnostics scope, actual
 selective source compilation and AUTO+LTO rejection. Full runtime/title
 builds, Windows-specific behavior and gameplay remain unverified.
+
+
+## Grouped runtime switches
+
+Prefer the following launch settings over specifying each experimental flag
+separately. They only supply values for unset legacy flags; an explicitly
+provided old value, including 0, still wins. Unset/invalid group values
+preserve previous defaults. Set all variables before title startup.
+P5's automatic reviewed defaults respect explicit group settings.
+
+| Group | Members / behavior |
+| --- | --- |
+| `RSX_REMAP=HASH/FAST/DIRECT/FLAT/AUTO` | AUTO tries flat then direct, with the recent duplicate memo on the hash fallback. HASH (or OFF) selects the baseline. |
+| `RSX_VERTEX_SIMD=1` | Raw index decode and primitive expansion, legacy vertex SIMD, register-file block compaction. Existing ISA checks and distinct conversion semantics stay. |
+| `RSX_RAW_CACHE=1` | Raw upload reuse, associativity, persistent reuse and local-memory CPU plan cache. Capacity remains separately tunable. |
+| `RSX_RAW_DRAW_BATCH=1` | Raw coalescing, preflight and pair coalescing. Original draw/diagnostic guards remain. |
+| `RSX_FP_CACHE=1` | Fragment metadata associativity, partial refresh, lazy constants, dirty mask and D3D12 constant reuse. |
+| `RSX_D3D12_DESCRIPTOR_CACHE=1` | Sampler key/recent/table indexes plus SRV batch, sparse reset, table index and pinset. |
+| `RSX_GPU_UPLOAD=OFF/CONSTANTS/ALL` | OFF keeps system-memory uploads; CONSTANTS tries GPU upload heaps for constants; ALL additionally tries vertices. Still requires budget, SDK and driver support. |
+| `SPURS_JQ_IMAGE_CACHE=1` | Immutable image sharing, idle retention and shared fingerprints. |
+| `SPURS_JQ_WAKE_OPT=1` | Selective worker wakes and predicate-targeted completion wakes. Worker count and dispatch order remain separate. |
+| `SPURS_JQ_DESCRIPTOR_MODE=LEGACY/RECYCLE/ARENA` | RECYCLE uses descriptor allocation/release hints; ARENA also enables the precommitted arena, with its original guest-EA/charge tradeoff. |
+| `SPU_JOB_STAGING=1` | Proven-range and tail reset skipping plus coalesced input staging. |
+| `SPU_MFC_CACHE=1` | Detached MFC slot recycling and generation-validated last-engine lookup. |
+| `SPU_LOOKUP_OPT=1` | Composite image registry, overlay signature index, associative dispatch cache and overlay-first memo. Does not select a different resolver or enable negative caching. |
+
+Boolean group value 0 disables its members unless individually overridden.
+For example, `RSX_REMAP=AUTO PS3RECOMP_REMAP_FLAT=0` retains direct and
+memo paths without the flat table. Existing individual values continue to
+work. The exact mapping lives in `include/ps3emu/ps3_opt_env.h`.
+
+The explicitly selected `SPU_DMA_FAST_IMAGE=0x5009` now also enables
+eligible GET list runs by default. Use `SPU_DMA_LIST_RUNS=0` to retain
+the former ordinary-transfer-only experiment. No image is selected
+automatically. All private-context, bounds, overlay, commitment and
+diagnostic guards remain. This is the only activation-default change
+for a previously supplied legacy fast-path setting.
+
+The standalone resolver test passed GCC and Clang with ASan/UBSan,
+and C++ builds with G++ and Clang++. It covers all 44 mappings, every
+enum mode, invalid and absent groups, explicit 0/empty/custom values
+and unrelated flags. CI adds group-mode vertex, fragment metadata,
+JobQueue and DMA fallback fixture invocations plus P5 default-precedence
+assertions. Full native integration and gameplay performance are unverified.

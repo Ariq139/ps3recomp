@@ -451,6 +451,8 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
           /tmp/test_vertex_fetch_plan
           RSX_VERTEX_COMPACT_BLOCKS=1 /tmp/test_vertex_fetch_plan
+          RSX_VERTEX_SIMD=1 RSX_REMAP=AUTO /tmp/test_vertex_fetch_plan
+          RSX_REMAP=AUTO PS3RECOMP_REMAP_FLAT=0 /tmp/test_vertex_fetch_plan
           for mode in FAST DIRECT FLAT; do
             env PS3RECOMP_REMAP_$mode=1 /tmp/test_vertex_fetch_plan
           done
@@ -720,12 +722,13 @@ jobs:
           /tmp/test_spu_thread_ls_dma
           SPU_DMA_FAST_IMAGE=0x5009 /tmp/test_spu_thread_ls_dma
           SPU_DMA_FAST_IMAGE=0x5009 SPU_DMA_LIST_RUNS=1 /tmp/test_spu_thread_ls_dma
+          SPU_DMA_FAST_IMAGE=0x5009 SPU_DMA_LIST_RUNS=0 /tmp/test_spu_thread_ls_dma
           SPU_DMA_LIST_RUNS=1 /tmp/test_spu_thread_ls_dma
 
       - name: Run isolated speed regressions and actual memory/interpreter checks
         run: |
           export CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
-          for test in test_rsx_legacy_vertex_simd test_spu_registry_image_index test_rsx_gpu_upload_policy test_rsx_raw_plan_cache test_ppu_vmx_permute test_spu_overlay_sig_index test_spu_dma_list_runs test_jq_completion_wait test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
+          for test in test_opt_env_groups test_rsx_legacy_vertex_simd test_spu_registry_image_index test_rsx_gpu_upload_policy test_rsx_raw_plan_cache test_ppu_vmx_permute test_spu_overlay_sig_index test_spu_dma_list_runs test_jq_completion_wait test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread "tests/$test.c" -o "/tmp/$test"
             "/tmp/$test"
           done
@@ -775,6 +778,7 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -UNDEBUG -I include libs/video/tests/test_fp_metadata_assoc.c libs/video/rsx_fp_decompiler.c -o /tmp/test_fp_metadata_assoc
           RSX_FP_METADATA_ASSOC=0 /tmp/test_fp_metadata_assoc
           RSX_FP_METADATA_ASSOC=1 /tmp/test_fp_metadata_assoc
+          RSX_FP_CACHE=1 /tmp/test_fp_metadata_assoc
 
       - name: Extra texture, mixed DMA PUT and event ring parity
         run: |
