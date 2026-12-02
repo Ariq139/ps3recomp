@@ -850,8 +850,11 @@ static inline int spu_private_job_ls(const spu_context* ctx)
 }
 static inline int spu_ls_forward_allowed(const spu_context* ctx)
 {
+    /* With probes compiled out, these accesses cannot produce diagnostics.
+     * The shared gates may still be -1 (uninitialized), or used by other
+     * translation units which retain probes. Never mutate them here. */
     return spu_private_job_ls(ctx) && !ctx->int_enable &&
-        g_spu_ls_rdiag==0 && g_spu_ls_wdiag==0;
+        (!SPU_LS_PROBES || (g_spu_ls_rdiag==0 && g_spu_ls_wdiag==0));
 }
 static inline int spu_mfc_setup_fast_allowed(const spu_context* ctx)
 {

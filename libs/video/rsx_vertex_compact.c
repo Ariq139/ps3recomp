@@ -29,6 +29,7 @@
 #define RSX_HAVE_NEON 1
 #endif
 #endif
+#include "rsx_vertex_normalize.h"
 
 static float rsx_compact_be_f32(const u8* p)
 {
@@ -500,18 +501,8 @@ static RSX_ALWAYS_INLINE u32 rsx_loop_f16(const rsx_fetch_slot* s, const u32* el
 }
 RSX_FETCH_LOOP_PAIR(rsx_loop_f16)
 
-static inline __m128 rsx_div255(__m128 x)
-{
-    return _mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(0x1p-8f)),
-                      _mm_mul_ps(x, _mm_set1_ps(0x1.010102p-16f)));
-}
-
-static inline __m128 rsx_div32767(__m128 x)
-{
-    return _mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(0x1p-15f)),
-                      _mm_mul_ps(x, _mm_set1_ps(0x1.0002p-30f)));
-}
-
+/* The normalization helpers use actual division to preserve directed
+ * rounding as well as the usual round-to-nearest. */
 static RSX_ALWAYS_INLINE u32 rsx_loop_unorm8(const rsx_fetch_slot* s, const u32* elem, u32 nb,
                                              u8* dst, u32 ostride, u32* slow, const int checked)
 {
@@ -639,18 +630,7 @@ static RSX_ALWAYS_INLINE u32 rsx_loop_f16(const rsx_fetch_slot* s, const u32* el
 }
 RSX_FETCH_LOOP_PAIR(rsx_loop_f16)
 
-static inline float32x4_t rsx_div255_neon(float32x4_t x)
-{
-    return vaddq_f32(vmulq_f32(x, vdupq_n_f32(0x1p-8f)),
-                     vmulq_f32(x, vdupq_n_f32(0x1.010102p-16f)));
-}
-
-static inline float32x4_t rsx_div32767_neon(float32x4_t x)
-{
-    return vaddq_f32(vmulq_f32(x, vdupq_n_f32(0x1p-15f)),
-                     vmulq_f32(x, vdupq_n_f32(0x1.0002p-30f)));
-}
-
+/* See rsx_vertex_normalize.h for rounding-preserving division. */
 static RSX_ALWAYS_INLINE u32 rsx_loop_unorm8(const rsx_fetch_slot* s, const u32* elem, u32 nb,
                                              u8* dst, u32 ostride, u32* slow, const int checked)
 {

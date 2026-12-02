@@ -2357,24 +2357,24 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_sig_lock);
     while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
-        if (!SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock, (DWORD)poll_ms, 0) &&
-            !spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId) &&
-            spu_signal_wait_tick(wait_start, &secs, taskId, taskset_ea, drain)) {
+        /* Check the elapsed time even after a successful unrelated wake.
+         * The loop predicate gives a real guest signal priority over drain. */
+        if (spu_signal_wait_tick(wait_start, &secs, taskId, taskset_ea, drain)) {
             drained = 1; break;
         }
+        SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock, (DWORD)poll_ms, 0);
     }
     ReleaseSRWLockExclusive(&s_sig_lock);
 #else
     pthread_mutex_lock(&s_sig_lock);
     while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
+        if (spu_signal_wait_tick(wait_start, &secs, taskId, taskset_ea, drain)) {
+            drained = 1; break;
+        }
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += (long)poll_ms * 1000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ++ts.tv_sec; }
-        if (pthread_cond_timedwait(&s_sig_cv, &s_sig_lock, &ts) != 0 &&
-            !spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId) &&
-            spu_signal_wait_tick(wait_start, &secs, taskId, taskset_ea, drain)) {
-            drained = 1; break;
-        }
+        pthread_cond_timedwait(&s_sig_cv, &s_sig_lock, &ts);
     }
     pthread_mutex_unlock(&s_sig_lock);
 #endif

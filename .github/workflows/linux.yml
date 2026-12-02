@@ -595,6 +595,7 @@ jobs:
             -lpthread -lm
           /tmp/test_spu_taskset_wake
           PS3RECOMP_SPU_SIGNAL_POLL_MS=2 /tmp/test_spu_taskset_wake
+          LBP_WS_DRAIN=1 PS3RECOMP_SPU_SIGNAL_POLL_MS=1000 /tmp/test_spu_taskset_wake --drain-unrelated
 
       # The host setting or consuming a task's signal bit against an SPU commit
       # to the same word. The read was outside the lock-line lock, so a commit
@@ -731,9 +732,20 @@ jobs:
           if grep -qw ssse3 /proc/cpuinfo; then
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -mssse3 -DPPU_VMX_ENABLE_NATIVE_PERMUTE=1 tests/test_ppu_vmx_permute.c -o /tmp/test_ppu_vmx_permute_native
             /tmp/test_ppu_vmx_permute_native
+            PS3RECOMP_TEST_VMX_NATIVE_PERMUTE=ssse3 python3 tools/test_ppu_vmx_lanes.py
           elif [ "$(uname -m)" = aarch64 ]; then
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -DPPU_VMX_ENABLE_NATIVE_PERMUTE=1 tests/test_ppu_vmx_permute.c -o /tmp/test_ppu_vmx_permute_native
             /tmp/test_ppu_vmx_permute_native
+            PS3RECOMP_TEST_VMX_NATIVE_PERMUTE=neon python3 tools/test_ppu_vmx_lanes.py
+          else
+            python3 tools/test_ppu_vmx_lanes.py
+          fi
+          if grep -qw sse4_1 /proc/cpuinfo; then
+            "$CC" -std=c11 -O2 -msse4.1 -frounding-math -ffp-contract=off -Wall -Wextra -Werror tests/test_rsx_vertex_normalize.c -lm -o /tmp/test_rsx_vertex_normalize
+            /tmp/test_rsx_vertex_normalize
+          elif [ "$(uname -m)" = aarch64 ]; then
+            "$CC" -std=c11 -O2 -frounding-math -ffp-contract=off -Wall -Wextra -Werror tests/test_rsx_vertex_normalize.c -lm -o /tmp/test_rsx_vertex_normalize
+            /tmp/test_rsx_vertex_normalize
           fi
           for mode in 0 1; do
             defs=()

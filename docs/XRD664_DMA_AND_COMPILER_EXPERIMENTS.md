@@ -197,3 +197,32 @@ unique ascending and wrapped lists after earlier duplicate lists) and add
 the LS-probe-disabled drain variant to CI. These integration runs are added,
 not claimed to have executed locally. No whole scheduler or asynchronous
 draw-skipping changes are included.
+
+
+### Code review follow-up
+
+- Replace split reciprocal arithmetic in the register-file SIMD compaction
+  decoder with native vector division (SSE4.1 and AArch64 NEON), preserving
+  scalar results under directed rounding. This may cost some throughput;
+  the legacy D3D12 SSE2 path is unchanged. Do not use fast-math for parity.
+- With `SPU_LS_PROBES=0`, private LS forwarding no longer depends on the
+  shared probe gates having initialized to zero. It still requires a private
+  host-job LS and disabled interrupts. Other translation units retain their
+  probe configuration; no shared gate is overwritten.
+- Check the WAIT_SIGNAL diagnostic elapsed-time deadline at every predicate
+  recheck, not only after timed-out waits. A real signal wins over the
+  diagnostic drain, and the guest bit remains authoritative.
+- Reject failed or incomplete generated VMX executions before comparing
+  values. The generated native vperm fixture explicitly requires the native
+  SSSE3/NEON selection macro; it cannot silently pass using scalar fallback.
+
+Local GCC and Clang runs of the exact normalization helper/test, with
+AddressSanitizer, UndefinedBehaviorSanitizer, rounding-math and contraction
+disabled, each passed all 263168 bit comparisons (every UNORM8 and SNORM16
+value across four rounding modes). CI additions exercise the runtime LS
+forwarding guard in both probe builds, repeated unrelated wakeups during
+a drain wait, VMX output failure controls and generated native permutation.
+The full repository build, those runtime/generated integration tests, NEON
+execution, and XRD664 performance are unverified locally. The Linux workflow
+is configured for master/main pushes or manual dispatch, so a feature-branch
+update alone does not establish a CI pass.
