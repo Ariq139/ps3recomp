@@ -335,6 +335,15 @@ static inline void vm_write64_inl(uint64_t a, uint64_t v) { const ppu_mm m = ppu
 extern "C"
 #endif
 void lv2_syscall(ppu_context* ctx);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+#ifdef __cplusplus
+extern "C"
+#endif
+void lv2_syscall_at(ppu_context* ctx, uint32_t guest_function, uint32_t guest_pc);
+#define PPU_LV2_SYSCALL_AT(ctx, fn, pc) lv2_syscall_at(ctx, fn, pc)
+#else
+#define PPU_LV2_SYSCALL_AT(ctx, fn, pc) lv2_syscall(ctx)
+#endif
 
 /* Thread-local storage qualifier. The runtime's boot scaffold declares the
  * same objects the generated code does (g_active_ctx, g_trampoline_fn), so
@@ -600,6 +609,12 @@ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target);
  * instead of running the literal `load OPD ptr; bctrl` trampoline (whose import
  * pointer table the recomp never fills). See --hle-stubs. */
 extern "C" void ps3_hle_call(unsigned int nid, ppu_context* ctx);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+extern "C" void ps3_hle_call_at(unsigned int nid, ppu_context* ctx, uint32_t stub);
+#define PPU_HLE_CALL_AT(nid, ctx, stub) ps3_hle_call_at(nid, ctx, stub)
+#else
+#define PPU_HLE_CALL_AT(nid, ctx, stub) ps3_hle_call(nid, ctx)
+#endif
 
 /* Trampoline function pointer for cross-fragment branches (TLS).
  * PPU_THREAD_LOCAL comes from ppu_recomp.h, included above. */
@@ -682,7 +697,7 @@ _CS_ADDR_OF_RE = re.compile(
     r'ctx->gpr\[\d+\] = ctx->gpr\[1\] \+ \(int64_t\)\((-?0x[0-9A-Fa-f]+|-?\d+)\);')
 
 
-_CS_CALL_RE = re.compile(r'\bfunc_[0-9A-Fa-f]+\(ctx\)|ps3_indirect_call|ps3_hle_call')
+_CS_CALL_RE = re.compile(r'\bfunc_[0-9A-Fa-f]+\(ctx\)|ps3_indirect_call|ps3_hle_call|PPU_HLE_CALL_AT')
 
 
 _CS_COND_RETURN_RE = re.compile(r'^if \(.*\) return;(?:\s*/\*.*\*/)?$')
@@ -970,7 +985,7 @@ def _fuse_cr(body_lines: list[str]) -> list[str]:
             if re.search(r"ctx->cr", lj) and re.search(r"& ~\(0xFu", lj) is None and f">> {shift}" in lj:
                 safe = False
                 break
-            if "func_" in lj or "ps3_indirect_call" in lj or "g_trampoline_fn" in lj or "lv2_syscall" in lj:
+            if "func_" in lj or "ps3_indirect_call" in lj or "g_trampoline_fn" in lj or "lv2_syscall" in lj or "PPU_LV2_SYSCALL_AT" in lj or "PPU_HLE_CALL_AT" in lj:
                 safe = False
                 break
         # Past the target: both the taken and the fall-through paths continue from the
@@ -1169,7 +1184,7 @@ class PPULifter:
         nid = self.hle_stub_nids.get(start)
         if nid is not None:
             func.body_lines.append(
-                f"    ps3_hle_call(0x{nid:08X}u, ctx); return;  /* import stub */")
+                f"    PPU_HLE_CALL_AT(0x{nid:08X}u, ctx, 0x{start:08X}u); return;  /* import stub */")
             self.functions.append(func)
             return func
 
@@ -2423,7 +2438,7 @@ class PPULifter:
 
         # ------- Syscall -------
         if mn == "sc":
-            return "lv2_syscall(ctx);"
+            return f"PPU_LV2_SYSCALL_AT(ctx, 0x{func.start_addr:08X}u, 0x{addr:08X}u);"
 
         # ------- Floating-point loads/stores -------
         # Update forms (lfsu/lfdu/stfsu/stfdu) write EA back to rA like their

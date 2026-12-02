@@ -157,6 +157,10 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+# Share the existing opt-in profile with generated PPU/SPU code and runtime.
+if(PS3RECOMP_OPTIMIZE)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_OPTIMIZE=1)
+endif()
 if(PS3RECOMP_SPU_DRAIN_FAST_RETURN)
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPU_DRAIN_FAST_RETURN=1)
 endif()

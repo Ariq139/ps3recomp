@@ -349,7 +349,18 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
     for (int j = 0; j < ht_used; j++) ht_n[j] = 0;
 }
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
+static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
+                              uint32_t guest_stub, void* caller_ra);
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+{
+    ps3_hle_call_impl(nid, ctx, false, 0, __builtin_return_address(0));
+}
+extern "C" void ps3_hle_call_at(uint32_t nid, ppu_context* ctx, uint32_t guest_stub)
+{
+    ps3_hle_call_impl(nid, ctx, true, guest_stub, __builtin_return_address(0));
+}
+static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
+                              uint32_t guest_stub, void* caller_ra)
 {
     if (const hle_fast_fn f = hle_fast(nid)) {
         /* The lifted import stub does not save r2, but its caller still runs
@@ -427,7 +438,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         return;
     }
     /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    ppu_prof_stamp(ctx, known ? guest_stub : ppu_prof_resolve_host(caller_ra));
     g_last_hle_nid = nid;
     /* Stamp the NAME here too, not only where a handler is found below.
      *
