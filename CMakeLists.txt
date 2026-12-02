@@ -1043,6 +1043,13 @@ if(PS3RECOMP_BUILD_TESTS)
         target_link_libraries(test_vmx_fmaf PRIVATE m)
     endif()
     add_test(NAME vmx_fmaf COMMAND test_vmx_fmaf)
+    add_executable(test_vmx_msum tests/test_vmx_msum.c)
+    target_compile_options(test_vmx_msum PRIVATE -UNDEBUG)
+    add_test(NAME vmx_msum COMMAND test_vmx_msum)
+    add_executable(test_vmx_msum_scalar tests/test_vmx_msum.c)
+    target_compile_definitions(test_vmx_msum_scalar PRIVATE PPU_VMX_FORCE_SCALAR=1)
+    target_compile_options(test_vmx_msum_scalar PRIVATE -UNDEBUG)
+    add_test(NAME vmx_msum_scalar COMMAND test_vmx_msum_scalar)
     set_tests_properties(vmx_fmaf PROPERTIES TIMEOUT 120)
 
     # Current colors are explicit shader inputs even when they equal the
