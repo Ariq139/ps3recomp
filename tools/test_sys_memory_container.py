@@ -21,7 +21,8 @@ def main():
    results.append(next(line for line in result.stdout.splitlines() if line.startswith("placement digest=")))
   if results[0]!=results[1]:
    raise AssertionError("indexed allocator changed guest placement")
-  if os.environ.get("PS3RECOMP_DESCRIPTOR_ARENA")=="1":
+  arena = os.environ.get("PS3RECOMP_DESCRIPTOR_ARENA")
+  if arena=="1" or (arena is None and os.environ.get("SPURS_JQ_DESCRIPTOR_MODE")=="ARENA"):
    subprocess.run([str(exe)],check=True,timeout=30)
  return 0
 if __name__=='__main__':raise SystemExit(main())

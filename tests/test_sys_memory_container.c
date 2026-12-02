@@ -5,6 +5,7 @@
  * A container with live allocations could be destroyed and its slot reused, and freeing the old allocation then
  * underflowed the new container's used_size. */
 #include "../runtime/syscalls/sys_memory.h"
+#include "../include/ps3emu/ps3_opt_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +77,7 @@ int main(void) {
 
  /* Full initialization and retirement must retain normal first-fit and accounting. */
  uint8_t desc[256]; memset(desc,0xA5,sizeof(desc));
- const char* arena_mode=getenv("PS3RECOMP_DESCRIPTOR_ARENA");
+ const char* arena_mode=ps3_opt_env("PS3RECOMP_DESCRIPTOR_ARENA");
  const int arena_on=arena_mode && !strcmp(arena_mode,"1");
  const uint32_t charge=arena_on?65536u:128u;
  uint32_t ea=0,hint=0,again=0;

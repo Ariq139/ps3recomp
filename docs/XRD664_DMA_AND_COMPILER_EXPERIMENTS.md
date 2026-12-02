@@ -321,3 +321,10 @@ tests (including reconfigure, precedence, invalid modes and conflicts).
 The manifest source transformation and full native builds remain unverified.
 Whole-port IPO/PGO and selected-image compiler tuning remain independent
 because their scopes, profile artifacts and compatibility checks differ.
+
+
+Review follow-up: the fragment metadata and allocator integration fixtures
+now use the same effective setting resolver as their runtime code instead
+of interpreting absent legacy variables as disabled. CI includes the
+grouped descriptor arena and an explicit fragment-associativity override.
+These are scheduled integration checks, not local native test results.
