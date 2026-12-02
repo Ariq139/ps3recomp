@@ -136,6 +136,42 @@ int main(void)
         CHECK(!mfc_try_fast_transfer(&job,0x300,0x10100,64,MFC_GETL_CMD));
         const char* fast=getenv("SPU_DMA_FAST_IMAGE");
         CHECK(mfc_try_fast_transfer(&job,0x300,0x10100,64,MFC_GET_CMD)==(fast && !strcmp(fast,"0x5009")));
+
+        /* Three contiguous elements, preserving each original entry's size.
+         * Compare the actual list dispatcher, not only the pure planner. */
+        spu_ls_write32(&job,0x1000,16); spu_ls_write32(&job,0x1004,0x10100);
+        spu_ls_write32(&job,0x1008,32); spu_ls_write32(&job,0x100c,0x10110);
+        spu_ls_write32(&job,0x1010,16); spu_ls_write32(&job,0x1014,0x10130);
+        uint32_t next=0;
+        const char* list=getenv("SPU_DMA_LIST_RUNS");
+        const int enabled=fast && !strcmp(fast,"0x5009") && list && !strcmp(list,"1");
+        CHECK(mfc_try_list_get_run(&job,0x1000,3,0x400,0,MFC_GET_CMD,&next)==(enabled?3u:0u));
+        if (enabled) {
+            CHECK(next==0x440);
+            CHECK(!memcmp(job.ls+0x400,guest_memory+0x10100,64));
+        }
+        memset(job.ls+0x400,0,64);
+        CHECK(mfc_run_list(&job,0x1000,3,0x400,0,MFC_GET_CMD,2)==0);
+        CHECK(!memcmp(job.ls+0x400,guest_memory+0x10100,64));
+        CHECK(!mfc_try_list_get_run(&job,0x1000,3,0x1000,0,MFC_GET_CMD,&next));
+        CHECK(!mfc_try_list_get_run(&job,0x1000,3,0x400,0,MFC_PUT_CMD,&next));
+        CHECK(!mfc_try_list_get_run(&job,0x1000,3,0x400,1ull<<32,MFC_GET_CMD,&next));
+        /* Stalled list retains the parked cursor and reads edited descriptors
+         * only after acknowledgement, on both scalar and run paths. */
+        spu_ls_write32(&job,0x1010,0x80000010u);
+        spu_ls_write32(&job,0x1018,16); spu_ls_write32(&job,0x101c,0x10100);
+        memset(job.ls+0x500,0,80);
+        CHECK(mfc_run_list(&job,0x1000,4,0x500,0,MFC_GET_CMD,2)==0);
+        CHECK(job.list_stall_mask & (1u<<2));
+        CHECK(job.list_stall_elem_lsa[2]==0x1018 && job.list_stall_remaining[2]==1);
+        CHECK(job.list_stall_dest_lsa[2]==0x540);
+        CHECK(!memcmp(job.ls+0x500,guest_memory+0x10100,64));
+        spu_ls_write32(&job,0x101c,0x10120);
+        mfc_engine list_engine;
+        mfc_engine_init(&list_engine);
+        CHECK(mfc_list_stall_ack(&list_engine,&job,2)==0);
+        CHECK(!(job.list_stall_mask & (1u<<2)) && (list_engine.tag_completed & (1u<<2)));
+        CHECK(!memcmp(job.ls+0x540,guest_memory+0x10120,16));
     }
 
     spu_run_policy_module(spu0_entry, 1, k_pm, sizeof k_pm, 0, 0, SPURS_EA, 0);

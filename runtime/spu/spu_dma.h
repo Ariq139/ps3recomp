@@ -20,6 +20,7 @@
 #include "spu_coherency.h"
 #include "spu_coh_bitmap.h"
 #include "spu_dma_put_runs.h"
+#include "spu_dma_list_runs.h"
 #include "spu_dma_poll_wait.h"
 #include <stdint.h>
 #include <string.h>
@@ -591,8 +592,8 @@ static inline int mfc_fast_image(void)
     return id;
 }
 
-static inline int mfc_try_fast_transfer(spu_context* spu,uint32_t lsa,uint64_t ea,
-                                        uint32_t size,uint32_t cmd)
+static inline int mfc_fast_eligible(spu_context* spu,uint32_t lsa,uint64_t ea,
+                                    uint32_t size,uint32_t cmd)
 {
     const int image=mfc_fast_image();
     if (image<0 || spu->image_id!=image || !spu->spurs_job_services ||
@@ -608,6 +609,14 @@ static inline int mfc_try_fast_transfer(spu_context* spu,uint32_t lsa,uint64_t e
     int nwatch=0;
     (void)spu_ls_watch_list(&nwatch);
     if (nwatch || g_barrier_sync_watch || !mfc_ea_range_committed(ea,size)) return 0;
+    return 1;
+}
+
+static inline int mfc_try_fast_transfer(spu_context* spu,uint32_t lsa,uint64_t ea,
+                                        uint32_t size,uint32_t cmd)
+{
+    if (!mfc_fast_eligible(spu,lsa,ea,size,cmd)) return 0;
+    lsa &= SPU_LS_MASK;
     uint8_t* ls_ptr=spu->ls+lsa;
     uint8_t* ea_ptr=vm_base+(uint32_t)ea;
     if (cmd==MFC_GET_CMD) {
@@ -1121,12 +1130,81 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
  * SPU event 0x2 (MFC DMA list stall-and-notify) and returns -- the WWS
  * jobmanager's interrupt handler processes the arrived portion and writes
  * MFC_WrListStallAck to resume the rest (mfc_list_stall_ack below). */
+/* Explicitly selected private host-job image only. The fast-image contract
+ * requires the caller to synchronize payloads and not expose the LS to peers
+ * while the list runs. Keep PUTs, barriers/fences, and diagnostics scalar.
+ * A single copy is followed by the ORIGINAL per-element overlay hooks in
+ * order: passing the combined byte count would change signature recognition. */
+static inline int mfc_list_runs_enabled(void)
+{
+    static int cached = -1;
+    int enabled = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (enabled < 0) {
+        const char* e = getenv("SPU_DMA_LIST_RUNS");
+        enabled = e && !strcmp(e, "1") && !getenv("SPU_DUMP_OVL") &&
+            !getenv("SPU_DMA_FAST_STATS") && !getenv("SPU_WATCHEA") &&
+            !getenv("SPU_WATCHLSA");
+        __atomic_store_n(&cached, enabled, __ATOMIC_RELEASE);
+    }
+    return enabled;
+}
+
+static inline unsigned mfc_try_list_get_run(spu_context* spu, uint32_t el,
+        uint32_t remaining, uint32_t dest_lsa, uint64_t ea_base,
+        uint32_t base_cmd, uint32_t* next_lsa)
+{
+    if (!mfc_list_runs_enabled() || base_cmd != MFC_GET_CMD || (ea_base >> 32) ||
+        mfc_fast_image() != spu->image_id || spu->image_id < 0x5000 ||
+        !spu->spurs_job_services || spu->policy_mode || spu->spu_group_id ||
+        spu->ls != spu->ls_store) return 0;
+    spu_dma_list_run run;
+    unsigned count = spu_dma_plan_get_run(spu->ls, SPU_LS_SIZE, el,
+                                          remaining, dest_lsa, &run);
+    if (!count || !mfc_fast_eligible(spu,run.lsa,run.ea,run.bytes,base_cmd))
+        return 0;
+    /* Each planned entry is valid and in the first entry's 64 KiB VM
+     * commitment-cache region. No skipped per-element commitment failure.
+     * The planner excludes LS wrap and all remaining descriptor overlap. */
+    memcpy(spu->ls + run.lsa, vm_base + run.ea, run.bytes);
+    extern void spu_overlay_note_get(spu_context*,uint32_t,const uint8_t*,uint32_t);
+    uint32_t offset = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        spu_overlay_note_get(spu, run.ea + offset, spu->ls + run.lsa + offset,
+                             run.sizes[i]);
+        offset += run.sizes[i];
+    }
+    *next_lsa = run.lsa + run.bytes;
+    static int profile = -1;
+    int stats = __atomic_load_n(&profile, __ATOMIC_RELAXED);
+    if (stats < 0) {
+        const char* e = getenv("SPU_DMA_LIST_STATS");
+        stats = e && !strcmp(e, "1");
+        __atomic_store_n(&profile, stats, __ATOMIC_RELAXED);
+    }
+    if (stats) {
+        static SPU_THREAD_LOCAL uint64_t runs, elements, bytes;
+        ++runs; elements += count; bytes += run.bytes;
+        if ((runs & 1023u) == 0)
+            fprintf(stderr, "[dma-list-runs] img=%d runs=%llu elements=%llu bytes=%llu (thread cumulative)\n",
+                spu->image_id, (unsigned long long)runs,
+                (unsigned long long)elements, (unsigned long long)bytes);
+    }
+    return count;
+}
+
 static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
+    const int runs = base_cmd == MFC_GET_CMD && mfc_list_runs_enabled() &&
+                     mfc_fast_image() == spu->image_id;
     for (uint32_t i = 0; i < num_left; i++) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
+        if (runs && num_left - i >= 2u) {
+            unsigned count = mfc_try_list_get_run(spu, el, num_left - i,
+                                         dest_lsa, ea_base, base_cmd, &dest_lsa);
+            if (count) { i += count - 1u; continue; }
+        }
         uint32_t size_and_flags = spu_ls_read32(spu, el);
         uint32_t eal = spu_ls_read32(spu, el + 4);
 
