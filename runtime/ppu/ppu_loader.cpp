@@ -35,6 +35,7 @@
 
 #include "ppu_thread_lifetime.h"
 #include "ppu_lookup_cache.h"
+#include "ppu_paged_registry.h"
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #include "ps3emu/aio_service.h"
 #include "../ps3_console.h"
@@ -2484,6 +2485,16 @@ static uint32_t g_addr[PPU_HASH_SIZE];
 static ppu_fn   g_fn[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 static uint32_t g_fn_gen = 0;   /* bumped by every registration; see ppu_lookup_icall */
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+static PpuPagedRegistry<ppu_fn> g_paged_registry;
+#endif
+static inline void ppu_publish_registration(uint32_t a, ppu_fn fn)
+{
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    g_paged_registry.record(a, fn);
+#endif
+    __atomic_fetch_add(&g_fn_gen, 1u, __ATOMIC_RELEASE);
+}
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
@@ -2493,9 +2504,9 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
         if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++;
-                                  __atomic_fetch_add(&g_fn_gen, 1u, __ATOMIC_RELEASE); return; }
+                                  ppu_publish_registration(a, fn); return; }
         if (g_addr[i] == a) { g_fn[i] = fn;   /* overwrite */
-                              __atomic_fetch_add(&g_fn_gen, 1u, __ATOMIC_RELEASE); return; }
+                              ppu_publish_registration(a, fn); return; }
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2589,6 +2600,9 @@ static ppu_fn ppu_lookup_icall(uint32_t a)
 
 static ppu_fn ppu_lookup(uint32_t a)
 {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    if (ppu_fn direct = g_paged_registry.lookup(a)) return direct;
+#endif
     uint32_t i = ppu_hash_home(a);
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
         if (g_fn[i] == nullptr) return nullptr;

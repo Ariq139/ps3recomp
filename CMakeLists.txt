@@ -1054,6 +1054,9 @@ if(PS3RECOMP_BUILD_TESTS)
     target_compile_definitions(test_vmx_msum_scalar PRIVATE PPU_VMX_FORCE_SCALAR=1)
     target_compile_options(test_vmx_msum_scalar PRIVATE -UNDEBUG)
     add_test(NAME vmx_msum_scalar COMMAND test_vmx_msum_scalar)
+    add_executable(test_ppu_paged_registry tests/test_ppu_paged_registry.cpp)
+    target_compile_options(test_ppu_paged_registry PRIVATE -UNDEBUG)
+    add_test(NAME ppu_paged_registry COMMAND test_ppu_paged_registry)
     set_tests_properties(vmx_fmaf PROPERTIES TIMEOUT 120)
 
     # Current colors are explicit shader inputs even when they equal the
