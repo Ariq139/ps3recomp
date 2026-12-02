@@ -1,10 +1,25 @@
 import json
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
+
+
+def cmake_fixture_flags():
+    # Match CI's Ninja + clang-cl build on Windows rather than defaulting
+    # to Visual Studio/cl.exe (which cannot export compile_commands.json).
+    if os.name == "nt":
+        cc = shutil.which("clang-cl")
+        if not cc or not shutil.which("ninja"):
+            raise RuntimeError("CMake fixture needs clang-cl and Ninja on Windows")
+        return ["-G", "Ninja", "-DCMAKE_C_COMPILER=" + cc,
+                "-DCMAKE_CXX_COMPILER=" + cc]
+    return ["-G", "Ninja"] if shutil.which("ninja") else ["-G", "Unix Makefiles"]
+
 class HotBuild(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
@@ -27,7 +42,7 @@ class HotBuild(unittest.TestCase):
 
     def configure(self,*args,failure=None):
         result=subprocess.run(["cmake","-S",str(self.d),"-B",str(self.d/"build"),
-                               "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",*args],
+                               "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",*cmake_fixture_flags(),*args],
                               capture_output=True,text=True,timeout=60)
         if failure:
             self.assertNotEqual(result.returncode,0)
@@ -44,7 +59,7 @@ class HotBuild(unittest.TestCase):
         self.assertIn("-ffp-contract=off",self.selected)
         self.assertNotIn("-O3",self.other)
         subprocess.run(["cmake","--build",str(self.d/"build")],check=True,timeout=60)
-        subprocess.run([str(self.d/"build/hot")],check=True,timeout=10)
+        subprocess.run([str(self.d/("build/hot.exe" if os.name=="nt" else "build/hot"))],check=True,timeout=10)
 
     def test_profile_and_reconfigure(self):
         self.configure()
@@ -64,7 +79,7 @@ class HotBuild(unittest.TestCase):
         self.configure("-DP5_SPU_OPT_LEVEL=O3",failure="selected no generated sources")
         self.configure("-UP5_SPU_OPT_LEVEL","-DTEST_NO_HOT=OFF",
                        "-DP5_SPU_SIMD_MODE=AUTO","-DP5_SPU_LTO=ON",
-                       failure="dual-ISA dispatch boundary")
+                       failure="GNU-style compiler/link driver" if os.name=="nt" else "dual-ISA dispatch boundary")
 
 if __name__=="__main__":
     unittest.main()

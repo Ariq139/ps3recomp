@@ -1,11 +1,26 @@
 """Exercise shared CMake policy with real configure/reconfigure and source flags."""
 from pathlib import Path
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def cmake_fixture_flags():
+    # Match CI's Ninja + clang-cl build on Windows rather than defaulting
+    # to Visual Studio/cl.exe (which cannot export compile_commands.json).
+    if os.name == "nt":
+        cc = shutil.which("clang-cl")
+        if not cc or not shutil.which("ninja"):
+            raise RuntimeError("CMake fixture needs clang-cl and Ninja on Windows")
+        return ["-G", "Ninja", "-DCMAKE_C_COMPILER=" + cc,
+                "-DCMAKE_CXX_COMPILER=" + cc]
+    return ["-G", "Ninja"] if shutil.which("ninja") else ["-G", "Unix Makefiles"]
+
 CPU = ["PS3RECOMP_SPU_DRAIN_FAST_RETURN", "PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX",
        "PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE", "PS3RECOMP_PPU_VMX_SSE2",
        "PS3RECOMP_PPU_VMX_NATIVE_PERMUTE", "PS3RECOMP_AUDIO_SSE2_MIX",
@@ -21,7 +36,7 @@ class OptimizationOptions(unittest.TestCase):
         (self.d / "main.c").write_text("int main(void) { return 0; }\n")
         (self.d / "lift.c").write_text("int lift(void) { return 1; }\n")
         (self.d / "CMakeLists.txt").write_text(
-            'cmake_minimum_required(VERSION 3.20)\nproject(opt C)\n'
+            'cmake_minimum_required(VERSION 3.20)\nproject(opt C CXX)\n'
             f'include("{(ROOT / "cmake/PS3RecompOptimization.cmake").as_posix()}")\n'
             'if(TEST_P5)\n  set(_ps3_p5_victim_default ON)\nendif()\n'
             'add_subdirectory(sdk)\n'
@@ -44,7 +59,7 @@ class OptimizationOptions(unittest.TestCase):
 
     def configure(self, *args, failure=None):
         r = subprocess.run(["cmake", "-S", str(self.d), "-B", str(self.d / "build"),
-                            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *args],
+                            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *cmake_fixture_flags(), *args],
                            capture_output=True, text=True, timeout=60)
         if failure:
             self.assertNotEqual(r.returncode, 0)
