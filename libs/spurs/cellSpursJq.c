@@ -261,6 +261,14 @@ static int jq_pending_tag_before(u32 slot, u32 mask, const uint64_t target[32])
 }
 #include "jq_sync_snapshot.h"
 
+static int jq_completion_pending(uint32_t slot, uint32_t mask,
+                                 const uint64_t* target, uint32_t id)
+{
+    return id ? jq_pending_id(&s_queues[slot], id) :
+                jq_pending_tag_before(slot, mask, target);
+}
+#include "jq_completion_wait.h"
+
 /* Both sync and async completions use this path under the lock. */
 static void jq_finish_locked(JqTask* t, s32 status)
 {
@@ -274,6 +282,7 @@ static void jq_finish_locked(JqTask* t, s32 status)
                               memory_order_release);
     atomic_fetch_sub_explicit(&s_active_job_dispatches, 1,
                               memory_order_acq_rel);
+    jq_notify_targeted(t->queue_slot, t->id, t->tag, t->tag_serial);
     jq_notify();
     /* Completion is recorded after publishing the state and notifying waiters.
      * Waiters still have to reacquire the pool lock before returning. */
@@ -630,7 +639,7 @@ static void jq_wait_for_tag_mask(u32 slot, u32 mask)
                 }
             }
     }
-    while (jq_pending_tag_before(slot, mask, target)) jq_await();
+    jq_wait_completion_locked(slot, mask, target, 0);
     if (ft0) ps3_ft_span(PS3_FT_JQ_SYNC, host_tid, slot, mask, ft0, ps3_ft_now());
     jq_unlock();
 }
@@ -663,6 +672,7 @@ static int jq_create_state(u32 handle_ea, u32 max_jobs)
     if (slot < 0) slot = jq_alloc();
     if (slot >= 0 && !s_queues[slot].in_use) {
         JqState* q = &s_queues[slot];
+        jq_completion_generation_advance((u32)slot);
         memset(q, 0, sizeof(*q));
         q->in_use = q->accepting = 1;
         q->handle_ea = handle_ea;
@@ -834,6 +844,7 @@ s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
     jq_notify_producers();
     while (q->jobCount) jq_await();
     q->in_use = 0;
+    jq_completion_generation_advance(slot);
     if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
         ps3_ft_span(PS3_FT_JQ_LIFETIME, slot, jq_ea, 0, now, now); }
     for (int i = 0; i < CELL_SPURS_JQ_MAX_PORTS; ++i)
@@ -1209,8 +1220,9 @@ s32 cellSpursJobQueueWait(CellSpursJobQueue* jq, CellSpursJobId id)
     jq_lock();
     JqState* q = &s_queues[slot];
     if (!q->in_use) { jq_unlock(); return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT; }
-    while (jq_pending_id(q, id)) jq_await();
-    s32 result = jq_status_for_id(q, id);
+    const int same_queue = jq_wait_completion_locked(slot, 0, NULL, id);
+    s32 result = same_queue ? jq_status_for_id(q, id)
+                            : (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
     jq_unlock();
     return result;
 }
