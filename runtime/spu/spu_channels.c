@@ -1670,6 +1670,23 @@ typedef struct spu_reg_entry {
 #define SPU_FN_REGISTRY_MAX 262144
 static spu_reg_entry s_registry[SPU_FN_REGISTRY_MAX];
 static _Atomic(uint32_t) s_registry_count = 0;
+#include "spu_registry_image_index.h"
+#define SPU_IMAGE_INDEX_SLOTS (2u * SPU_FN_REGISTRY_MAX)
+_Static_assert((SPU_IMAGE_INDEX_SLOTS & (SPU_IMAGE_INDEX_SLOTS - 1u)) == 0,
+               "SPU image index size must be a power of two");
+static uint32_t s_image_index[SPU_IMAGE_INDEX_SLOTS];
+static atomic_int s_image_index_failed;
+static int spu_image_index_enabled(void)
+{
+    static atomic_int cached = ATOMIC_VAR_INIT(-1);
+    int mode = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (mode < 0) {
+        const char* e = getenv("SPU_REGISTRY_IMAGE_INDEX");
+        mode = e && !strcmp(e, "1");
+        atomic_store_explicit(&cached, mode, memory_order_relaxed);
+    }
+    return mode && !atomic_load_explicit(&s_image_index_failed, memory_order_acquire);
+}
 
 /* Accessor for the sampling profiler in ppu_loader.cpp. Its address->function
  * map is built from the PPU table alone, which leaves the SPU-lifted bodies as
@@ -1744,6 +1761,9 @@ void spu_register_function(uint32_t addr, spu_fn fn)
     else
         s_hash_next[s_hash_tail[h] - 1] = i + 1;
     s_hash_tail[h] = i + 1;
+    if (spu_image_index_enabled() &&
+        !spu_registry_pair_insert(s_image_index, SPU_IMAGE_INDEX_SLOTS - 1u, s_registry, i))
+        atomic_store_explicit(&s_image_index_failed, 1, memory_order_release);
     /* Published after the entry is linked: the dispatch cache keys its entries
      * by this count, so a lookup that sees the new count also finds the entry. */
     atomic_store_explicit(&s_registry_count, i + 1, memory_order_release);
@@ -1848,12 +1868,23 @@ static inline const spu_reg_entry* spu_lookup_entry(uint32_t addr, int image_id)
 #endif
     /* First registered match wins, including image-zero wildcards. Cache
      * registry results only; no LS-byte, residency, or SMC check is removed. */
-    for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
-        const spu_reg_entry* e = &s_registry[n - 1];
-        if (e->addr == addr &&
-            (image_id == 0 || e->image_id == 0 || e->image_id == image_id)) {
-            match = e;
-            break;
+    if (image_id != 0 && spu_image_index_enabled()) {
+#if PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS > 0
+        const uint32_t count = epoch - 1u;
+#else
+        const uint32_t count = atomic_load_explicit(&s_registry_count, memory_order_acquire);
+#endif
+        const uint32_t link = spu_registry_pair_dispatch(s_image_index,
+            SPU_IMAGE_INDEX_SLOTS - 1u, s_registry, count, addr, image_id);
+        match = link ? &s_registry[link - 1u] : NULL;
+    } else {
+        for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
+            const spu_reg_entry* e = &s_registry[n - 1];
+            if (e->addr == addr &&
+                (image_id == 0 || e->image_id == 0 || e->image_id == image_id)) {
+                match = e;
+                break;
+            }
         }
     }
 #if PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS > 0
@@ -1946,6 +1977,11 @@ int spu_have_function(uint32_t addr)
 /* Exact-image probe used by SPU thread startup. */
 int spu_have_function_in_image(uint32_t addr, int image_id)
 {
+    if (spu_image_index_enabled()) {
+        const uint32_t count = atomic_load_explicit(&s_registry_count, memory_order_acquire);
+        return spu_registry_pair_find(s_image_index, SPU_IMAGE_INDEX_SLOTS - 1u,
+                                      s_registry, count, addr, image_id) != 0;
+    }
     for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
         const spu_reg_entry* e = &s_registry[n - 1];
         if (e->addr == addr && e->image_id == image_id) return 1;

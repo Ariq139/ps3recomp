@@ -140,3 +140,23 @@ MaChInEgUn3, petralithic and DriifterSelf).
 These are source adaptations, not native integration results. Rebuild and
 run the existing direct/drain, taskset wake, coherency, event, condition and
 LS diagnostic fixtures in both modes; verify rendering and audio in XRD664.
+
+
+### Image-qualified SPU registry index (inspired by upstream #891)
+
+`SPU_REGISTRY_IMAGE_INDEX=1` adds a bounded 2 MiB open-addressed table of
+first registration indices, keyed by the full address and signed image ID
+(including 0x5009). For a nonzero image, compare exact and image-zero wildcard
+indices and choose the earliest, rather than unconditionally preferring the
+exact match. Any-image queries retain the original address walk. This changes
+only the underlying registry lookup on cache misses; resident-span authority,
+byte verification, relocation, cross-image diagnostics, memoization and
+generation invalidation remain in their existing callers. No new registry
+writer concurrency is assumed. Publication is release/acquire and lookup is
+bounded by the captured registry count; a failed insert disables the index.
+
+The exact standalone helper/test files passed GCC and Clang with ASan/UBSan:
+50,000 differential queries against registration-order scans, including
+duplicates, earlier/later wildcard entries, historical count snapshots and
+large/negative image IDs. The actual interpreter handoff is added to CI with
+the option enabled. Native integration and performance remain unverified.
