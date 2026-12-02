@@ -15,6 +15,8 @@ UNITS = ['spu_channels', 'spu_lockstep', 'spu_coherency', 'spu_workload',
          'spurs_policy_blob_weak', 'spu_interp']
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutants', action='store_true')
+parser.add_argument('--fast-return', action='store_true')
+parser.add_argument('--no-ls-probes', action='store_true')
 args = parser.parse_args()
 env = {k: v for k, v in os.environ.items()
        if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
@@ -56,6 +58,10 @@ with tempfile.TemporaryDirectory(prefix='spu-drain-launch-') as td:
         flags = ['-std=gnu17', '-O0' if debug else '-O2', '-UNDEBUG',
                  '-I' + str(ROOT / 'include'), '-I' + str(SPU),
                  '-I' + str(ROOT / 'runtime/platform')]
+        if args.fast_return:
+            flags += ['-DPS3RECOMP_SPU_DRAIN_FAST_RETURN=1']
+        if args.no_ls_probes:
+            flags += ['-DSPU_LS_PROBES=0']
         if sanitize:
             flags += ['-fsanitize=undefined', '-fno-sanitize-recover=all']
         command = [cc, *flags, str(SPU / 'tests/test_spu_drain_launch.c'), str(path),

@@ -293,10 +293,40 @@ static void test_unmatched_remove_keeps_bookkeeping(void)
     pthread_join(th, NULL);
 }
 
-int main(void)
+/* Run separately with LBP_WS_DRAIN=1 and the normal 1000 ms fallback.
+ * Unrelated broadcasts every 10 ms keep resetting a relative timed wait.
+ * The old timeout-only implementation cannot drain while they continue. */
+static void test_drain_despite_unrelated_wakes(void)
+{
+    TEST("the diagnostic drain deadline survives unrelated wakeups");
+    clear_guest();
+    waiter w; pthread_t th;
+    const uint64_t start=now_ms();
+    park(&w, &th, TASKSET_A, WAITER);
+    while (now_ms()-start < 1800u &&
+           !__atomic_load_n(&w.returned, __ATOMIC_ACQUIRE)) {
+        spu_taskset_signal_task(TASKSET_A, OTHER);
+        sleep_ms(10);
+    }
+    const int returned=__atomic_load_n(&w.returned, __ATOMIC_ACQUIRE);
+    CHECK(returned);
+    if (returned) CHECK(w.returned_ms-start >= 900u);
+    /* Always join, even for the timeout-only bug control. */
+    if (!returned) spu_taskset_signal_task(TASKSET_A, WAITER);
+    pthread_join(th, NULL);
+    CHECK(!signalled(TASKSET_A, WAITER));
+    CHECK(signalled(TASKSET_A, OTHER));
+}
+
+int main(int argc, char** argv)
 {
     printf("SPURS task wake on an SPU-side signal\n");
     spu_context_init(&g_spu, 0);   /* points ls at its own store */
+    if (argc == 2 && !strcmp(argv[1], "--drain-unrelated")) {
+        test_drain_despite_unrelated_wakes();
+        printf("SPURS drain deadline: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
     test_putllc_signal_wakes();
     test_putlluc_signal_wakes();
     test_other_task_stays_parked();

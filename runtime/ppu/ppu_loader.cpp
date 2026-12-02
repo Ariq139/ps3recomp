@@ -35,6 +35,7 @@
 
 #include "ppu_thread_lifetime.h"
 #include "ppu_lookup_cache.h"
+#include "ppu_paged_registry.h"
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #include "ps3emu/aio_service.h"
 #include "../ps3_console.h"
@@ -2484,6 +2485,16 @@ static uint32_t g_addr[PPU_HASH_SIZE];
 static ppu_fn   g_fn[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 static uint32_t g_fn_gen = 0;   /* bumped by every registration; see ppu_lookup_icall */
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+static PpuPagedRegistry<ppu_fn> g_paged_registry;
+#endif
+static inline void ppu_publish_registration(uint32_t a, ppu_fn fn)
+{
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    g_paged_registry.record(a, fn);
+#endif
+    __atomic_fetch_add(&g_fn_gen, 1u, __ATOMIC_RELEASE);
+}
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
@@ -2493,9 +2504,9 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
         if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++;
-                                  __atomic_fetch_add(&g_fn_gen, 1u, __ATOMIC_RELEASE); return; }
+                                  ppu_publish_registration(a, fn); return; }
         if (g_addr[i] == a) { g_fn[i] = fn;   /* overwrite */
-                              __atomic_fetch_add(&g_fn_gen, 1u, __ATOMIC_RELEASE); return; }
+                              ppu_publish_registration(a, fn); return; }
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2589,6 +2600,9 @@ static ppu_fn ppu_lookup_icall(uint32_t a)
 
 static ppu_fn ppu_lookup(uint32_t a)
 {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    if (ppu_fn direct = g_paged_registry.lookup(a)) return direct;
+#endif
     uint32_t i = ppu_hash_home(a);
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
         if (g_fn[i] == nullptr) return nullptr;
@@ -3608,7 +3622,20 @@ extern "C" ppu_context* g_sc_contexts[PS3_SC_INFLIGHT_MAX] = { nullptr };
 /* GPIO device pin state (sys_gpio_set / sys_gpio_get). */
 static uint64_t s_gpio_dev[8] = { 0 };
 
+/* The legacy ABI remains callable by old generated code and runtime callers.
+ * Capture the real caller before entering the common implementation. */
+static void lv2_syscall_impl(ppu_context* ctx, bool known, uint32_t guest_function,
+                             uint32_t guest_pc, void* caller_ra);
 extern "C" void lv2_syscall(ppu_context* ctx)
+{
+    lv2_syscall_impl(ctx, false, 0, 0, __builtin_return_address(0));
+}
+extern "C" void lv2_syscall_at(ppu_context* ctx, uint32_t guest_function, uint32_t guest_pc)
+{
+    lv2_syscall_impl(ctx, true, guest_function, guest_pc, __builtin_return_address(0));
+}
+static void lv2_syscall_impl(ppu_context* ctx, bool known, uint32_t guest_function,
+                             uint32_t guest_pc, void* caller_ra)
 {
     /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
      * waiting for a store watch to fire. Armed here because lv2_syscall runs
@@ -3658,7 +3685,9 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* Guest-PC breadcrumb for the sampling profiler: record the syscall
      * callsite (lr) in the runtime-side thread info. cia itself is the thread
      * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    /* The sampling profiler consumes function entries, not instruction PCs.
+     * Keep LR/FTRACE and CIA unchanged; the precise PC is available to diagnostics. */
+    ppu_prof_stamp(ctx, known ? guest_function : ppu_prof_resolve_host(caller_ra));
     /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
      * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
      * it never registers handlers / loads assets. */
@@ -3670,7 +3699,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
      * (num=141 r3=0x64), so we can inspect its lifted arg setup (is mode=garbage a
      * lift bug or a real uninit-object field?). */
     if (num==141 && (uint32_t)ctx->gpr[3]==0x64) { static int _s=0; if(PS3_LOG_FIRST(_s, 3)){
-        void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
+        void* ra=caller_ra; char* mb=(char*)GetModuleHandleA(0);
         uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
         for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
         fprintf(stderr,"[sc-caller] flag=100 syscall from func_%08X+0x%llX (r5/mode=0x%08X r7/timeout=0x%08X lr=0x%08X)\n",
@@ -3678,7 +3707,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* Trace the port_send(port=1) sender (the cri kick): who sends it + the data
      * (data=0 seen -> is the decode-job payload null? a real uninit field?). */
     if (num==138 && (uint32_t)ctx->gpr[3]==1) { static int _s=0; if(PS3_LOG_FIRST(_s, 4)){
-        void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
+        void* ra=caller_ra; char* mb=(char*)GetModuleHandleA(0);
         uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
         for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
         fprintf(stderr,"[sc-caller] port_send(port=1) from func_%08X+0x%llX data=0x%08X/0x%08X/0x%08X\n",
@@ -3886,6 +3915,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                     ++_n, (unsigned long long)num, (unsigned)ctx->thread_id,
                     (unsigned long long)ctx->gpr[3], (unsigned long long)ctx->gpr[4],
                     (unsigned)ctx->lr);
+            if (known) fprintf(stderr, "[sc-site] function=%08X pc=%08X\n", guest_function, guest_pc);
             fflush(stderr); } }
         static int s_sbp = -1; if (s_sbp < 0) s_sbp = getenv("PS3_SCBLOCK_PROF") ? 1 : 0;
         if (s_sbp) {
@@ -3898,7 +3928,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
             if (num < 1024) { s_acc[num]+=_dt; s_cnt[num]++; }
             if (_dt >= 150 || (num==130 && _dt >= 8)) {
                 static int _bn=0; if (PS3_LOG_FIRST(_bn, 40)) {
-                void* ra=__builtin_return_address(0);
+                void* ra=caller_ra;
                 uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
                 for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
                 fprintf(stderr,"[BLOCK] syscall %llu blocked %llums  caller=func_%08X+0x%llX  queue=%08X evbuf=%08X timeout=%08X -> ret=%08X tid=%u\n",

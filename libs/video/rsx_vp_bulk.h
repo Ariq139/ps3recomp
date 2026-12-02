@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "rsx_vp_generation.h"
 #if !defined(RSX_VP_BULK_FORCE_SCALAR) && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
 #include <emmintrin.h>
 #define RSX_VP_BULK_SSE2 1
@@ -45,18 +46,28 @@ static inline int rsx_vp_bulk_words(uint8_t* dst, const uint8_t* src,
 
 /* Return 0 for states outside the bounded bulk contract. Clipped writes
  * leave the cursor at the same last writable word as the scalar handler. */
-static inline int rsx_vp_bulk_ucode(uint8_t* dst, uint32_t capacity,
+static inline int rsx_vp_bulk_ucode_tracked(uint8_t* dst, uint32_t capacity,
     uint32_t* cursor, uint32_t* high_water, int* dirty,
-    const uint8_t* src, uint32_t words)
+    const uint8_t* src, uint32_t words, rsx_vp_generation* generation)
 {
     if (words > 32u || *cursor > capacity) return 0;
     uint32_t n = (capacity - *cursor) / 4u;
     if (n > words) n = words;
     if (!n) return 1;
-    if (rsx_vp_bulk_words(dst + *cursor, src, n, 1)) *dirty = 1;
+    if (rsx_vp_bulk_words(dst + *cursor, src, n, 1)) {
+        rsx_vp_generation_mark(generation,*cursor,n*4u);
+        *dirty = 1;
+    }
     *cursor += n * 4u;
     if (*cursor > *high_water) { *high_water = *cursor; *dirty = 1; }
     return 1;
+}
+
+static inline int rsx_vp_bulk_ucode(uint8_t* dst, uint32_t capacity,
+    uint32_t* cursor, uint32_t* high_water, int* dirty,
+    const uint8_t* src, uint32_t words)
+{
+    return rsx_vp_bulk_ucode_tracked(dst,capacity,cursor,high_water,dirty,src,words,NULL);
 }
 
 /* Preserve LOAD (no implicit advance), lane order, partial last vec4, and

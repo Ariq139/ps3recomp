@@ -13,6 +13,8 @@ uint8_t* vm_base;
 uint32_t ppu_vm_size;
 extern void spu_begin_image(int);
 extern void spu_register_function(uint32_t, void (*)(spu_context*));
+extern void (*spu_lookup(uint32_t, int))(spu_context*);
+extern int spu_have_function_in_image(uint32_t, int);
 extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 extern void spu_halt(spu_context*);
 static spu_context ctx;
@@ -65,6 +67,28 @@ int main(int argc, char** argv) {
         spu_register_function(0x204, wrong_continuation);
     spu_register_function(0x240, finish);
     if (!strcmp(mode, "top-zero")) spu_register_function(0, finish);
+    if (!strcmp(mode, "registry-order")) {
+        spu_begin_image(0);
+        spu_register_function(0x4100, helper);
+        spu_begin_image(0x5009);
+        spu_register_function(0x4100, finish);
+        spu_register_function(0x4200, finish);
+        spu_register_function(0x4200, helper);
+        spu_begin_image(0);
+        spu_register_function(0x4200, helper);
+        assert(spu_lookup(0x4100, 0x5009) == helper);
+        assert(spu_lookup(0x4200, 0x5009) == finish);
+        assert(spu_lookup(0x4200, 0) == finish);
+        assert(spu_lookup(0x4100, -17) == helper);
+        assert(spu_have_function_in_image(0x4100, 0x5009));
+        assert(!spu_have_function_in_image(0x4100, 0x500a));
+        assert(!spu_lookup(0x4300, 0x5009));
+        spu_begin_image(0x5009);
+        spu_register_function(0x4300, finish);
+        assert(spu_lookup(0x4300, 0x5009) == finish);
+        puts("registry-order PASS");
+        return 0;
+    }
     if (!strcmp(mode, "dcache-miss")) {
         /* Real registry: two misses, then append a new entry. A cached
          * miss must expire on registration and context lifetime change. */

@@ -605,6 +605,32 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
 #define spu_shufb_ref spu_shufb
 #endif
 
+/* Compile-time selectors are already converted to host byte order.
+ * High bit disables a PSHUFB lane (and is out of range for NEON TBL).
+ * The scalar / baseline-profile macro retains the original control register. */
+static inline u128 spu_shufb_mask_words(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    u128 r; r._u32[0]=a; r._u32[1]=b; r._u32[2]=c; r._u32[3]=d; return r;
+}
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE && SPU_X86
+static inline u128 spu_shufb_predecoded(u128 a, u128 b, u128 ma, u128 mb, u128 fill) {
+    return spu__xs(_mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(spu__xl(a),spu__xl(ma)),
+                                           _mm_shuffle_epi8(spu__xl(b),spu__xl(mb))),spu__xl(fill)));
+}
+#define SPU_SHUFB_CONST(a,b,c,ma,mb,fill) spu_shufb_predecoded(a,b,ma,mb,fill)
+#define SPU_SHUFB_WORD(a,b,c,src,imm,ma,mb,fill) spu__xs(_mm_shuffle_epi32(spu__xl(src),imm))
+#elif defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE && defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+static inline u128 spu_shufb_predecoded(u128 a, u128 b, u128 ma, u128 mb, u128 fill) {
+    const uint8x16_t x = vqtbl1q_u8(vld1q_u8(a._u8),vld1q_u8(ma._u8));
+    const uint8x16_t y = vqtbl1q_u8(vld1q_u8(b._u8),vld1q_u8(mb._u8));
+    u128 r; vst1q_u8(r._u8,vorrq_u8(vorrq_u8(x,y),vld1q_u8(fill._u8))); return r;
+}
+#define SPU_SHUFB_CONST(a,b,c,ma,mb,fill) spu_shufb_predecoded(a,b,ma,mb,fill)
+#define SPU_SHUFB_WORD(a,b,c,src,imm,ma,mb,fill) spu_shufb_predecoded(a,b,ma,mb,fill)
+#else
+#define SPU_SHUFB_CONST(a,b,c,ma,mb,fill) spu_shufb(a,b,c)
+#define SPU_SHUFB_WORD(a,b,c,src,imm,ma,mb,fill) spu_shufb(a,b,c)
+#endif
+
 /* ---- shift / rotate immediate (word lanes) ---- */
 #if defined(__SSSE3__) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 #include <tmmintrin.h>
@@ -1252,10 +1278,8 @@ SPU__X4_INLINE void spu__x4_wide(__m128i x, __m128d* lo, __m128d* hi) {
 SPU__X4_INLINE __m128i spu__x4_narrow(__m128i lo, __m128i hi) {
     return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(lo), _mm_castsi128_ps(hi), _MM_SHUFFLE(2, 0, 2, 0)));
 }
-/* lo:hi truncated to singles. *ok: lanes whose result is a normal single or an exact zero and,
- * when err is given, did not both round and land on a 24-bit boundary. *zm: the zero lanes. */
-SPU__X4_INLINE __m128i spu__x4_trunc0(__m128d dlo, __m128d dhi, __m128i* ok, __m128i* zm,
-                                      const __m128d* elo, const __m128d* ehi) {
+/* lo:hi truncated to singles; invalid lanes are replaced by the exact fallback. */
+SPU__X4_INLINE __m128i spu__x4_trunc0(__m128d dlo, __m128d dhi, __m128i* ok, __m128i* zm) {
     const __m128i ulo = _mm_castpd_si128(dlo), uhi = _mm_castpd_si128(dhi);
     const __m128i az = spu__x4_narrow(_mm_cmpeq_epi64(_mm_slli_epi64(ulo, 1), _mm_setzero_si128()),
                                       _mm_cmpeq_epi64(_mm_slli_epi64(uhi, 1), _mm_setzero_si128()));
@@ -1264,20 +1288,25 @@ SPU__X4_INLINE __m128i spu__x4_trunc0(__m128d dlo, __m128d dhi, __m128i* ok, __m
     __m128i good = _mm_andnot_si128(_mm_or_si128(_mm_cmpgt_epi32(_mm_set1_epi32(1023 - 126), be),
                                                  _mm_cmpgt_epi32(be, _mm_set1_epi32(1023 + 127))),
                                     _mm_set1_epi32(-1));
-    if (elo) {
-        const __m128i low = _mm_set1_epi64x(0x1FFFFFFF);
-        const __m128i bnd = spu__x4_narrow(_mm_cmpeq_epi64(_mm_and_si128(ulo, low), _mm_setzero_si128()),
-                                           _mm_cmpeq_epi64(_mm_and_si128(uhi, low), _mm_setzero_si128()));
-        const __m128i rnd = spu__x4_narrow(_mm_castpd_si128(_mm_cmpneq_pd(*elo, _mm_setzero_pd())),
-                                           _mm_castpd_si128(_mm_cmpneq_pd(*ehi, _mm_setzero_pd())));
-        good = _mm_andnot_si128(_mm_and_si128(bnd, rnd), good);
-    }
     *ok = _mm_or_si128(good, az);
     *zm = az;
+#if defined(SPU_FAST_TRUNC_BITS)
+    /* For validated normal results, u>>29 contains the 23-bit fraction
+     * and biased exponent. Re-bias modulo 2^32 and restore the sign.
+     * Bad lanes are never consumed without the exact scalar fallback. */
+    const __m128i mag = _mm_and_si128(_mm_sub_epi32(
+        spu__x4_narrow(_mm_srli_epi64(ulo,29), _mm_srli_epi64(uhi,29)),
+        _mm_set1_epi32((int)(896u << 23))), _mm_set1_epi32(0x7FFFFFFF));
+    const __m128i sign = _mm_and_si128(
+        spu__x4_narrow(_mm_srli_epi64(ulo,32), _mm_srli_epi64(uhi,32)),
+        _mm_set1_epi32((int)0x80000000u));
+    return _mm_andnot_si128(az, _mm_or_si128(mag,sign));
+#else
     const __m128i keep = _mm_set1_epi64x(~0x1FFFFFFFll);
     const __m128 t = _mm_movelh_ps(_mm_cvtpd_ps(_mm_castsi128_pd(_mm_and_si128(ulo, keep))),
                                    _mm_cvtpd_ps(_mm_castsi128_pd(_mm_and_si128(uhi, keep))));
     return _mm_andnot_si128(_mm_and_si128(az, _mm_set1_epi32((int)0x80000000u)), _mm_castps_si128(t));
+#endif
 }
 SPU__X4_INLINE int spu__x4_all4(__m128i m) { return _mm_movemask_ps(_mm_castsi128_ps(m)) == 0xF; }
 SPU__X4_INLINE __m128i spu__x4_ld(u128 a) { return _mm_loadu_si128((const __m128i*)a._u32); }
@@ -1305,7 +1334,7 @@ SPU__X4_INLINE u128 spu__x4_fa(u128 a, u128 b, uint32_t negb) {
                                       _mm_or_si128(gap, _mm_or_si128(spu__x4_zero(x), spu__x4_zero(y))));
     __m128d xl, xh, yl, yh; spu__x4_wide(x, &xl, &xh); spu__x4_wide(y, &yl, &yh);
     __m128i ok, zm;
-    const __m128i r = spu__x4_trunc0(_mm_add_pd(xl, yl), _mm_add_pd(xh, yh), &ok, &zm, NULL, NULL);
+    const __m128i r = spu__x4_trunc0(_mm_add_pd(xl, yl), _mm_add_pd(xh, yh), &ok, &zm);
     ok = _mm_and_si128(ok, pre);
     return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fa_fix(spu__x4_st(r), ok, a, b, negb);
 }
@@ -1315,25 +1344,35 @@ SPU__X4_INLINE u128 spu_fm(u128 a, u128 b) {
     const __m128i x = spu__x4_ld(a), y = spu__x4_ld(b);
     __m128d xl, xh, yl, yh; spu__x4_wide(x, &xl, &xh); spu__x4_wide(y, &yl, &yh);
     __m128i ok, zm;
-    const __m128i r = spu__x4_trunc0(_mm_mul_pd(xl, yl), _mm_mul_pd(xh, yh), &ok, &zm, NULL, NULL);
+    const __m128i r = spu__x4_trunc0(_mm_mul_pd(xl, yl), _mm_mul_pd(xh, yh), &ok, &zm);
     ok = _mm_and_si128(ok, _mm_and_si128(spu__x4_plain0(x), spu__x4_plain0(y)));
     return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fm_fix(spu__x4_st(r), ok, a, b);
 }
-/* (+-a*b) + (+-c): the product is exact in double; TwoSum gives the add's exact rounding error. */
-SPU__X4_INLINE void spu__x4_twosum(__m128d p, __m128d zz, __m128d* sum, __m128d* err) {
-    const __m128d s = _mm_add_pd(p, zz), bb = _mm_sub_pd(s, p);
-    *sum = s;
-    *err = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, bb)), _mm_sub_pd(zz, bb));
+/* Same conditional exactness proof as the AVX2 path above. Check both
+ * operand differences only on a binary32 truncation boundary. */
+SPU__X4_INLINE __m128i spu__x4_boundary(__m128d s) {
+    return _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(s),
+        _mm_set1_epi64x(0x1FFFFFFF)), _mm_setzero_si128());
+}
+SPU__X4_INLINE __m128i spu__x4_inexact(__m128d s, __m128d p, __m128d z) {
+    return _mm_castpd_si128(_mm_or_pd(_mm_cmpneq_pd(_mm_sub_pd(s,p),z),
+                                      _mm_cmpneq_pd(_mm_sub_pd(s,z),p)));
 }
 SPU__X4_INLINE u128 spu__x4_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
     const __m128i x = _mm_xor_si128(spu__x4_ld(a), _mm_set1_epi32((int)negp)), y = spu__x4_ld(b);
     const __m128i z = _mm_xor_si128(spu__x4_ld(c), _mm_set1_epi32((int)negc));
     __m128d xl, xh, yl, yh, zl, zh; spu__x4_wide(x, &xl, &xh); spu__x4_wide(y, &yl, &yh); spu__x4_wide(z, &zl, &zh);
-    __m128d sl, sh, el, eh;
-    spu__x4_twosum(_mm_mul_pd(xl, yl), zl, &sl, &el);
-    spu__x4_twosum(_mm_mul_pd(xh, yh), zh, &sh, &eh);
+    const __m128d pl = _mm_mul_pd(xl, yl), ph = _mm_mul_pd(xh, yh);
+    const __m128d sl = _mm_add_pd(pl,zl), sh = _mm_add_pd(ph,zh);
+    const __m128i bl = spu__x4_boundary(sl), bh = spu__x4_boundary(sh);
     __m128i ok, zm;
-    const __m128i r = spu__x4_trunc0(sl, sh, &ok, &zm, &el, &eh);
+    const __m128i r = spu__x4_trunc0(sl, sh, &ok, &zm);
+    if (_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(bl,bh)))) {
+        const __m128i bad = spu__x4_narrow(
+            _mm_and_si128(bl,spu__x4_inexact(sl,pl,zl)),
+            _mm_and_si128(bh,spu__x4_inexact(sh,ph,zh)));
+        ok = _mm_andnot_si128(bad,ok);
+    }
     ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x4_plain0(x), spu__x4_plain0(y)), spu__x4_plain0(z)));
     return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fma_fix(spu__x4_st(r), ok, a, b, c, negp, negc);
 }
@@ -1355,6 +1394,7 @@ SPU__SF_V2(spu_fm_ref, spu__fm_lane(x, y))
 SPU__SF_V3(spu_fma_ref,  spu__fma_lane(x, y, z, 0, 0))
 SPU__SF_V3(spu_fms_ref,  spu__fma_lane(x, y, z, 0, 0x80000000u))
 SPU__SF_V3(spu_fnms_ref, spu__fma_lane(x, y, z, 0x80000000u, 0))
+#include "spu_pair_fma.h"
 /* Compares (always extended range): any two zeros are equal and never greater. Nonzero
  * magnitudes order like their bit patterns. */
 static inline int64_t spu__sf_key(uint32_t x) {

@@ -120,8 +120,9 @@ typedef struct sys_event_flag_info {
     char     name[8];
     uint64_t pattern;    /* 64-bit flag word */
     uint32_t waiters;
-    uint32_t _waiter_pad;
+    uint32_t shared_waiters;
     uint64_t cancel_generation;
+    struct sys_event_flag_waiter* target_waiters; /* guarded by lock */
 
 #ifdef _WIN32
     CRITICAL_SECTION lock;

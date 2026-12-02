@@ -20,7 +20,7 @@ void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 s32 sys_ppu_thread_yield(void) { SwitchToThread(); return 0; }
 
-static HANDLE job_entered, release_job, sync_done;
+static HANDLE job_entered, release_job, sync_done, id_done;
 static LONG dispatch_calls;
 int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                              uint32_t job_ea, uint32_t descriptor_size)
@@ -54,6 +54,13 @@ static DWORD WINAPI sync_port(void* unused)
     SetEvent(sync_done);
     return 0;
 }
+static DWORD WINAPI wait_id(void* unused)
+{
+    (void)unused;
+    assert(cellSpursJobQueueWait((CellSpursJobQueue*)(uintptr_t)0x1000,1)==0);
+    SetEvent(id_done);
+    return 0;
+}
 int main(void)
 {
     assert(cellSpursJobQueuePort2Create((CellSpursJobQueuePort*)(uintptr_t)0x1200,
@@ -68,6 +75,8 @@ int main(void)
     job_entered = CreateEvent(NULL, TRUE, FALSE, NULL);
     release_job = CreateEvent(NULL, TRUE, FALSE, NULL);
     sync_done = CreateEvent(NULL, TRUE, FALSE, NULL);
+    id_done = CreateEvent(NULL, TRUE, FALSE, NULL);
+    assert(job_entered && release_job && sync_done && id_done);
     vm_write64(0x1400, 0x1800);
     vm_write16(0x1408, 1);
     vm_write32(0x1600, 0xA5A5A5A5);
@@ -75,14 +84,43 @@ int main(void)
     assert(producer && WaitForSingleObject(job_entered, 1000) == WAIT_OBJECT_0);
     HANDLE waiter = CreateThread(NULL, 0, sync_port, NULL, 0, NULL);
     assert(waiter && WaitForSingleObject(sync_done, 50) == WAIT_TIMEOUT);
+    HANDLE id_waiter = CreateThread(NULL,0,wait_id,NULL,0,NULL);
+    assert(id_waiter && WaitForSingleObject(id_done,50)==WAIT_TIMEOUT);
+    jq_lock();
+    const int targeted = jq_targeted_wake_enabled();
+    jq_unlock();
+    if (targeted) {
+        unsigned count = 0;
+        for (unsigned tries=0; tries<1000; ++tries) {
+            jq_lock();
+            count=0;
+            for (JqCompletionWaiter* w=s_jq_targeted_waiters[0];w;w=w->next) ++count;
+            if (count==2) {
+                /* Unrelated queue/tag, future serial, and an incomplete
+                 * matching predicate must not signal either waiter. */
+                assert(!jq_notify_targeted(1,1,7,1));
+                assert(!jq_notify_targeted(0,2,9,1));
+                assert(!jq_notify_targeted(0,2,7,2));
+                assert(!jq_notify_targeted(0,1,7,1));
+            }
+            jq_unlock();
+            if (count==2) break;
+            Sleep(1);
+        }
+        assert(count==2);
+    }
     SetEvent(release_job);
     assert(WaitForSingleObject(producer, 1000) == WAIT_OBJECT_0);
     assert(WaitForSingleObject(waiter, 1000) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(id_waiter,1000)==WAIT_OBJECT_0);
+    jq_lock();
+    assert(!s_jq_targeted_waiters[0]);
+    jq_unlock();
     assert(dispatch_calls == 1 && vm_read32(0x1600) == 0xA5A5A5A5);
     assert(s_queues[0].submitCount == 1 && s_queues[0].completeCount == 1);
     assert(cellSpursShutdownJobQueue()==0);
-    CloseHandle(producer); CloseHandle(waiter);
-    CloseHandle(job_entered); CloseHandle(release_job); CloseHandle(sync_done);
+    CloseHandle(producer); CloseHandle(waiter); CloseHandle(id_waiter);
+    CloseHandle(job_entered); CloseHandle(release_job); CloseHandle(sync_done); CloseHandle(id_done);
     puts("job queue sync: tag mask ABI, completion ordering, no extra job/writes PASS");
     return 0;
 }

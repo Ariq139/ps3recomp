@@ -230,8 +230,40 @@ static void test_modulo_frequency_one(void)
     }
 }
 
+static void test_remap_occurrence_map(void)
+{
+    enum { N = 128 };
+    rsx_vertex_remap remap = {0};
+    rsx_vertex_ref original[N], refs[N], expected[N];
+    u32 map[N];
+    for (u32 trial = 0; trial < 1000; ++trial) {
+        const u32 count = 1 + rnd() % N;
+        for (u32 i = 0; i < count; ++i) {
+            original[i].vertex_id = trial % 4 == 0 ? UINT_MAX - 10u + i : rnd() % 43u;
+            original[i].base_index = trial % 4 == 2 ? rnd() % 3u : 17u;
+        }
+        memcpy(refs, original, count * sizeof(*refs));
+        u32 unique = 0;
+        for (u32 i = 0; i < count; ++i) {
+            u32 j = 0;
+            while (j < unique && (expected[j].vertex_id != original[i].vertex_id ||
+                                  expected[j].base_index != original[i].base_index)) ++j;
+            if (j == unique) expected[unique++] = original[i];
+            map[i] = j;
+        }
+        u32 got = 0;
+        CHECK(rsx_vertex_remap_build(&remap, refs, count, &got) && got == unique,
+              "remap trial %u: unique %u != %u", trial, got, unique);
+        CHECK(!memcmp(refs, expected, unique * sizeof(*refs)), "remap trial %u: order", trial);
+        for (u32 i = 0; i < count; ++i)
+            CHECK(rsx_vertex_remap_index(&remap, i) == map[i], "remap trial %u: index %u", trial, i);
+    }
+    rsx_vertex_remap_destroy(&remap);
+}
+
 int main(void)
 {
+    test_remap_occurrence_map();
     test_offset_wraps_at_28_bits();
     test_modulo_frequency_one();
 
@@ -272,6 +304,12 @@ int main(void)
             CHECK(ok_one == ok_many, "plan %d: fetch_many %d, fetch_one %d", n, ok_many, ok_one);
             CHECK(!ok_one || !memcmp(one, many, (size_t)count * stride),
                   "plan %d: fetch_many vertices differ from fetch_one", n);
+            _Alignas(16) static u8 stream[MAXV * 256];
+            memset(stream, 0xCD, sizeof stream);
+            const int ok_stream = rsx_vertex_fetch_many_stream(&plan, refs, count, stream);
+            CHECK(ok_one == ok_stream, "plan %d: stream failure differs", n);
+            CHECK(!ok_one || !memcmp(one, stream, (size_t)count * stride),
+                  "plan %d: stream vertices differ from fetch_one", n);
             if (ok_one) fetched++;
         }
         for (u32 at = 0; at < RSX_DSP_NUM_VERTEX_ATTR; at++) {

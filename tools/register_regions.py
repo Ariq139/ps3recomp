@@ -21,6 +21,10 @@ _SPU_PURE = frozenset("spu_" + n for n in (
     "ceq", "ceqh", "ceqb", "cgt", "cgth", "cgtb", "clgt",
     "clgth", "clgtb", "selb",
 ))
+# Experimental extension: by-value exact single-precision helpers.
+# Preserve statement order and materialize at all existing barriers.
+_SPU_FLOAT_PURE = frozenset("spu_" + n for n in ("fa","fs","fm","fma","fms","fnms"))
+SPU_FLOAT_GPR = frozenset(n[4:] for n in _SPU_FLOAT_PURE)
 
 
 # Instruction-effect declarations: only non-record, non-OE PPU integer
@@ -53,7 +57,7 @@ class PureGprLine(str):
         return str(self), self.arch, self.guest_pc, self.mnemonic
 
 
-def _candidate(line, arch):
+def _candidate(line, arch, float_regions=False):
     m = _ASSIGN.fullmatch(line)
     if not m:
         return None
@@ -78,7 +82,7 @@ def _candidate(line, arch):
             return None
     else:
         call = _SPU_CALL.fullmatch(rhs)
-        if not call or call[1] not in _SPU_PURE:
+        if not call or call[1] not in (_SPU_PURE | (_SPU_FLOAT_PURE if float_regions else frozenset())):
             return None
         args = [a.strip() for a in call[2].split(",")]
         if not all(_REG.fullmatch(a) or _INT.fullmatch(a) for a in args):
@@ -86,7 +90,7 @@ def _candidate(line, arch):
     return dest, rhs
 
 
-def promote_register_regions(lines, arch):
+def promote_register_regions(lines, arch, *, float_regions=False, max_run=8):
     """Promote runs of 2–8 assignments; always commit every written GPR.
 
     Only original PureGprLine occurrences from whitelisted decoded
@@ -99,6 +103,8 @@ def promote_register_regions(lines, arch):
     """
     if arch not in ("ppu", "spu"):
         raise ValueError(arch)
+    if not 2 <= max_run <= 32 or (float_regions and arch!="spu"):
+        raise ValueError("invalid register region options")
     typ = "uint64_t" if arch == "ppu" else "u128"
     out, run = [], []
 
@@ -120,16 +126,17 @@ def promote_register_regions(lines, arch):
         run.clear()
 
     for line in lines:
-        whitelist = PPU_PURE_GPR if arch == "ppu" else SPU_PURE_GPR
+        whitelist = PPU_PURE_GPR if arch == "ppu" else (
+            SPU_PURE_GPR | (SPU_FLOAT_GPR if float_regions else frozenset()))
         eligible = (isinstance(line, PureGprLine) and line.arch == arch
                     and line.mnemonic in whitelist)
-        candidate = _candidate(line, arch) if eligible else None
+        candidate = _candidate(line, arch, float_regions) if eligible else None
         if candidate is None:
             flush()
             out.append(line)
         else:
             run.append((line, *candidate))
-            if len(run) == 8:
+            if len(run) == max_run:
                 flush()
     flush()
     return out

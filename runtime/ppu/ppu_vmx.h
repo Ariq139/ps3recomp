@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include "ppu_vmx_permute.h"
 
 /* Retain the reference implementation by default until the native path
  * has been validated for a target. SSE2 is baseline on x86-64. */
@@ -224,8 +225,47 @@ VMX_INL void vmx_vmhraddshs(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t* vscr) { VMX_AR
         int64_t p = ((int64_t)(int16_t)vmx_h(a, i) * (int16_t)vmx_h(b, i) + 0x4000) >> 15;
         vmx_sh(r, i, (uint16_t)vmx_sat_s(p + (int16_t)vmx_h(c, i), -32768, 32767, vscr));
     } VMX_OUT; }
+#if VMX_USE_SSE2
+/* Sum neighboring 32-bit products modulo 2^32, keeping guest lane order. */
+VMX_INL __m128i vmx_x86_sum_pairs(__m128i lo, __m128i hi) {
+    lo = _mm_add_epi32(lo, _mm_shuffle_epi32(lo, _MM_SHUFFLE(2,3,0,1)));
+    hi = _mm_add_epi32(hi, _mm_shuffle_epi32(hi, _MM_SHUFFLE(2,3,0,1)));
+    return _mm_unpacklo_epi64(_mm_shuffle_epi32(lo, _MM_SHUFFLE(2,0,2,0)),
+                              _mm_shuffle_epi32(hi, _MM_SHUFFLE(2,0,2,0)));
+}
+VMX_INL void vmx_vmladduhm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const __m128i a = vmx_x86_swap16(vmx_x86_load(a_));
+    const __m128i b = vmx_x86_swap16(vmx_x86_load(b_));
+    const __m128i c = vmx_x86_swap16(vmx_x86_load(c_));
+    vmx_x86_store(d_, vmx_x86_swap16(_mm_add_epi16(_mm_mullo_epi16(a,b),c)));
+}
+VMX_INL __m128i vmx_x86_msum_bytes(const void* a_, const void* b_, int signed_a) {
+    const __m128i a = vmx_x86_load(a_), b = vmx_x86_load(b_);
+    const __m128i z = _mm_setzero_si128();
+    const __m128i sign = signed_a ? _mm_cmpgt_epi8(z,a) : z;
+    const __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi8(a,sign), _mm_unpacklo_epi8(b,z));
+    const __m128i hi = _mm_madd_epi16(_mm_unpackhi_epi8(a,sign), _mm_unpackhi_epi8(b,z));
+    return vmx_x86_sum_pairs(lo,hi);
+}
+VMX_INL void vmx_vmsumubm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const __m128i c = vmx_x86_swap32(vmx_x86_load(c_));
+    vmx_x86_store(d_, vmx_x86_swap32(_mm_add_epi32(vmx_x86_msum_bytes(a_,b_,0),c)));
+}
+VMX_INL void vmx_vmsummbm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const __m128i c = vmx_x86_swap32(vmx_x86_load(c_));
+    vmx_x86_store(d_, vmx_x86_swap32(_mm_add_epi32(vmx_x86_msum_bytes(a_,b_,1),c)));
+}
+VMX_INL void vmx_vmsumuhm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const __m128i a = vmx_x86_swap16(vmx_x86_load(a_));
+    const __m128i b = vmx_x86_swap16(vmx_x86_load(b_));
+    const __m128i c = vmx_x86_swap32(vmx_x86_load(c_));
+    const __m128i lo = _mm_mullo_epi16(a,b), hi = _mm_mulhi_epu16(a,b);
+    const __m128i sums = vmx_x86_sum_pairs(_mm_unpacklo_epi16(lo,hi),_mm_unpackhi_epi16(lo,hi));
+    vmx_x86_store(d_, vmx_x86_swap32(_mm_add_epi32(sums,c)));
+}
+#else
 VMX_INL void vmx_vmladduhm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
-    for (int i = 0; i < 8; i++) vmx_sh(r, i, (uint16_t)(vmx_h(a, i) * vmx_h(b, i) + vmx_h(c, i))); VMX_OUT; }
+    for (int i = 0; i < 8; i++) vmx_sh(r, i, (uint16_t)((uint32_t)vmx_h(a, i) * vmx_h(b, i) + vmx_h(c, i))); VMX_OUT; }
 VMX_INL void vmx_vmsumubm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) { uint32_t s = vmx_w(c, i);
         for (int j = 0; j < 4; j++) s += (uint32_t)a[4 * i + j] * b[4 * i + j];
@@ -238,16 +278,27 @@ VMX_INL void vmx_vmsumuhm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uin
     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_w(c, i) + (uint32_t)vmx_h(a, 2 * i) * vmx_h(b, 2 * i)
                                                         + (uint32_t)vmx_h(a, 2 * i + 1) * vmx_h(b, 2 * i + 1));
     VMX_OUT; }
+#endif
 VMX_INL void vmx_vmsumuhs(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t* vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
         int64_t s = (int64_t)vmx_w(c, i) + (int64_t)vmx_h(a, 2 * i) * vmx_h(b, 2 * i)
                   + (int64_t)vmx_h(a, 2 * i + 1) * vmx_h(b, 2 * i + 1);
         vmx_sw(r, i, vmx_sat_u(s, 0xFFFFFFFFll, vscr)); } VMX_OUT; }
-VMX_INL void vmx_vmsumshm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
-    for (int i = 0; i < 4; i++) vmx_sw(r, i, (uint32_t)((int32_t)vmx_w(c, i)
-        + (int32_t)(int16_t)vmx_h(a, 2 * i) * (int16_t)vmx_h(b, 2 * i)
-        + (int32_t)(int16_t)vmx_h(a, 2 * i + 1) * (int16_t)vmx_h(b, 2 * i + 1)));
-    VMX_OUT; }
+VMX_INL void vmx_vmsumshm(VMX_D, VMX_A, VMX_B, VMX_C) {
+#if VMX_USE_SSE2
+    const __m128i a = vmx_x86_swap16(vmx_x86_load(a_));
+    const __m128i b = vmx_x86_swap16(vmx_x86_load(b_));
+    const __m128i c = vmx_x86_swap32(vmx_x86_load(c_));
+    /* PMADDWD's exceptional +2^31 sum is exactly the required modular bits. */
+    vmx_x86_store(d_, vmx_x86_swap32(_mm_add_epi32(_mm_madd_epi16(a,b),c)));
+#else
+    VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_w(c, i)
+        + (uint32_t)((int32_t)(int16_t)vmx_h(a, 2*i) * (int16_t)vmx_h(b, 2*i))
+        + (uint32_t)((int32_t)(int16_t)vmx_h(a, 2*i+1) * (int16_t)vmx_h(b, 2*i+1)));
+    VMX_OUT;
+#endif
+}
 VMX_INL void vmx_vmsumshs(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t* vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
         int64_t s = (int64_t)(int32_t)vmx_w(c, i) + (int64_t)(int16_t)vmx_h(a, 2 * i) * (int16_t)vmx_h(b, 2 * i)

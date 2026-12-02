@@ -50,6 +50,7 @@ extern "C" {
 #define SYS_MEM_ALLOC_KIND_MEMORY          1u
 #define SYS_MEM_ALLOC_KIND_MAPPER_ADDRESS  2u
 #define SYS_MEM_ALLOC_KIND_MAPPER_MEMORY  3u
+#define SYS_MEM_ALLOC_KIND_DESCRIPTOR_ARENA 4u
 
 /* Allocation record */
 typedef struct sys_mem_alloc_info {
@@ -92,8 +93,9 @@ int32_t ps3_guest_memory_alloc(uint32_t size, uint32_t alignment,
 int32_t ps3_guest_memory_alloc_spill(uint32_t size, uint32_t alignment,
                                      uint32_t* out_addr);
 int32_t ps3_guest_memory_free(uint32_t addr);
-/* CopyPush-only complete initialization and a validated release-slot hint.
- * Ordinary first-fit allocation, accounting and free lifetime are preserved. */
+/* CopyPush-only complete initialization and a validated release token.
+ * Default: original first-fit allocation. Opt-in arena: charged backing
+ * reservation and generation-checked slots, released only by this API. */
 int32_t ps3_guest_memory_alloc_descriptor(const void* bytes, uint32_t size,
                                          uint32_t* out_addr, uint32_t* slot_hint);
 int32_t ps3_guest_memory_free_descriptor(uint32_t addr, uint32_t slot_hint);

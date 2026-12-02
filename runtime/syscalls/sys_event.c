@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdlib.h>               /* getenv */
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_env_once.h"
 /* EVQ_TRACE=all or a queue ID enables optional event diagnostics. */
 static int sys_evt_trace_matches(uint32_t queue_id)
 {
@@ -679,7 +680,7 @@ static int64_t event_queue_receive_pinned(ppu_context* ctx, sys_event_queue_info
     /* Diagnostic: main-thread per-frame poll on q=2/q=3 (timeout ~30us) never
      * advances to content. Dump its guest call chain to identify the frame-loop
      * function + the value it waits on. Fires a few times. YDKJ_Q23STACK. */
-    if ((queue_id == 2 || queue_id == 3) && getenv("YDKJ_Q23STACK")) {
+    if ((queue_id == 2 || queue_id == 3) && ps3_env_once("YDKJ_Q23STACK")) {
 #ifdef _WIN32
         static int _gs23 = 0; if (PS3_LOG_FIRST(_gs23, 4)) {
             void* fr[48]; unsigned short n=RtlCaptureStackBackTrace(0,48,fr,0);
@@ -1340,7 +1341,7 @@ int64_t sys_event_port_send(ppu_context* ctx)
          * sends; we only fix the port->queue routing our HLE lost. Env YDKJ_PORTROUTE
          * (default ON) can be disabled for A/B. */
         if (port_id <= SYS_EVENT_QUEUE_MAX && g_sys_event_queues[port_id - 1].active
-                && (!getenv("YDKJ_NO_PORTROUTE"))) {
+                && (!ps3_env_once("YDKJ_NO_PORTROUTE"))) {
             (void)event_queue_pin_locked(port_id);   /* active was just read under the table lock */
             evt_table_unlock();
             sys_event_queue_info* rq = &g_sys_event_queues[port_id - 1];
@@ -1501,6 +1502,32 @@ int64_t sys_event_flag_create(ppu_context* ctx)
     return CELL_OK;
 }
 
+/* Acquire the slot lock while admission is protected by the table lock.
+ * Destroy takes locks in the same order, and cannot retire a queued waiter.
+ * No code takes the table lock while already holding a flag lock. */
+static void flag_unlock(sys_event_flag_info* f)
+{
+#ifdef _WIN32
+    LeaveCriticalSection(&f->lock);
+#else
+    pthread_mutex_unlock(&f->lock);
+#endif
+}
+static sys_event_flag_info* flag_lock_live(uint32_t id)
+{
+    if (!id || id > SYS_EVENT_FLAG_MAX) return NULL;
+    evt_table_lock();
+    sys_event_flag_info* f = &g_sys_event_flags[id-1];
+    if (!f->active) { evt_table_unlock(); return NULL; }
+#ifdef _WIN32
+    EnterCriticalSection(&f->lock);
+#else
+    pthread_mutex_lock(&f->lock);
+#endif
+    evt_table_unlock();
+    return f;
+}
+
 int64_t sys_event_flag_destroy(ppu_context* ctx)
 {
     uint32_t flag_id = LV2_ARG_U32(ctx, 0);
@@ -1516,6 +1543,19 @@ int64_t sys_event_flag_destroy(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
+    /* A sleeping/polling waiter still owns a live reference. */
+#ifdef _WIN32
+    EnterCriticalSection(&f->lock);
+#else
+    pthread_mutex_lock(&f->lock);
+#endif
+    if (f->waiters) {
+        flag_unlock(f);
+        evt_table_unlock();
+        return (int64_t)(int32_t)CELL_EBUSY;
+    }
+    f->active = 0;
+    flag_unlock(f);
 #ifdef _WIN32
     DeleteCriticalSection(&f->lock);
 #else
@@ -1523,7 +1563,6 @@ int64_t sys_event_flag_destroy(ppu_context* ctx)
     pthread_mutex_destroy(&f->lock);
 #endif
 
-    f->active = 0;
     evt_table_unlock();
     return CELL_OK;
 }
@@ -1536,6 +1575,78 @@ static int flag_check(uint64_t pattern, uint64_t bitpat, uint32_t mode)
     } else {
         /* OR mode */
         return (pattern & bitpat) != 0;
+    }
+}
+
+/* A stack-owned waiter is linked/unlinked only under the flag lock. Set
+ * wakes every currently matching predicate, NOT just the first: non-clearing
+ * waiters can all finish, while clear modes arbitrate by rechecking under
+ * the lock. Cancel wakes everybody. A native CV allocation failure retains
+ * the shared-CV path and its broadcast. */
+typedef struct sys_event_flag_waiter {
+    struct sys_event_flag_waiter* next;
+    uint64_t bits;
+    uint32_t mode;
+    int targeted;
+#ifdef _WIN32
+    CONDITION_VARIABLE cv;
+#else
+    pthread_cond_t cv;
+#endif
+} sys_event_flag_waiter;
+
+static void flag_waiter_enter(sys_event_flag_info* f,sys_event_flag_waiter* w,
+                              int queued,uint64_t bits,uint32_t mode)
+{
+    w->targeted=0;
+    if (!queued) return;
+    ++f->waiters;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+#ifdef _WIN32
+    InitializeConditionVariable(&w->cv);
+    w->targeted=1;
+#else
+    w->targeted=pthread_cond_init(&w->cv,NULL)==0;
+#endif
+    if (w->targeted) {
+        w->bits=bits; w->mode=mode;
+        w->next=f->target_waiters; f->target_waiters=w;
+        return;
+    }
+#else
+    (void)bits; (void)mode;
+#endif
+    ++f->shared_waiters;
+}
+static void flag_waiter_leave(sys_event_flag_info* f,sys_event_flag_waiter* w,int queued)
+{
+    if (!queued) return;
+    --f->waiters;
+    if (!w->targeted) { --f->shared_waiters; return; }
+    sys_event_flag_waiter** p=&f->target_waiters;
+    while (*p!=w) p=&(*p)->next;
+    *p=w->next;
+#ifndef _WIN32
+    pthread_cond_destroy(&w->cv);
+#endif
+}
+#define FLAG_WAIT_CV(f,w) ((w).targeted ? &(w).cv : &(f)->cv)
+static void flag_notify(sys_event_flag_info* f,int all)
+{
+    for (sys_event_flag_waiter* w=f->target_waiters;w;w=w->next) {
+        if (!all && !flag_check(f->pattern,w->bits,w->mode)) continue;
+#ifdef _WIN32
+        WakeConditionVariable(&w->cv);
+#else
+        pthread_cond_signal(&w->cv);
+#endif
+    }
+    if (f->shared_waiters) {
+#ifdef _WIN32
+        WakeAllConditionVariable(&f->cv);
+#else
+        pthread_cond_broadcast(&f->cv);
+#endif
     }
 }
 
@@ -1587,14 +1698,14 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
      * NEVER-CREATED flag -> ESRCH each time. Test whether returning CELL_OK
      * (as if the flag were set) breaks the spin and lets the game progress into
      * real render code. Diagnostic only; identifies whether the spin is the gate. */
+    sys_event_flag_info* f = flag_lock_live(flag_id);
     { static int s_f = -1; if (s_f < 0) s_f = getenv("PS3_EVF_OK_IF_MISSING") ? 1 : 0;
-      if (s_f && !g_sys_event_flags[flag_id-1].active) {
+      if (s_f && !f) {
         static int _n=0; if(PS3_LOG_FIRST(_n, 4)) fprintf(stderr,"[evt] PS3_EVF_OK_IF_MISSING: flag=%u -> return CELL_OK (break spin)\n", flag_id);
         if (result_addr != 0) { write_be32(result_addr, (uint32_t)(bitpat>>32)); write_be32(result_addr+4, (uint32_t)bitpat); }
         return CELL_OK;
       } }
-    sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
-    if (!f->active) {
+    if (!f) {
         { static int _e=0; if(PS3_LOG_FIRST(_e, 8)) {
             uint32_t r29=(uint32_t)ctx->gpr[29], r30=(uint32_t)ctx->gpr[30], r31=(uint32_t)ctx->gpr[31], r3g=(uint32_t)ctx->gpr[3];
             fprintf(stderr,"[evt] flag_wait flag=%u NOT ACTIVE -> ESRCH; r3=0x%08X r29=0x%08X r30=0x%08X r31=0x%08X\n", flag_id, r3g, r29, r30, r31);
@@ -1618,8 +1729,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     }
     { static int _a=0; if(PS3_LOG_FIRST(_a, 8)) fprintf(stderr,"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\n", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat); }
 
-    if (bitpat == 0)
-        return (int64_t)(int32_t)CELL_EINVAL;
+    if (bitpat == 0) { flag_unlock(f); return (int64_t)(int32_t)CELL_EINVAL; }
 
     /* PS3_EVF_FORCE (diagnostic): the game's init blocks polling event_flag
      * (flag=100 bits=0x2) for a subsystem/SPU completion that our HLE never fires,
@@ -1631,23 +1741,20 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
         static int _n = 0; if (PS3_LOG_FIRST(_n, 20))
             fprintf(stderr, "[evt] PS3_EVF_FORCE: force-satisfy flag=%u bits=0x%llX mode=%u\n",
                     flag_id, (unsigned long long)bitpat, mode);
-#ifdef _WIN32
-        EnterCriticalSection(&f->lock); f->pattern |= bitpat; LeaveCriticalSection(&f->lock);
-#else
-        pthread_mutex_lock(&f->lock); f->pattern |= bitpat; pthread_mutex_unlock(&f->lock);
-#endif
+        f->pattern |= bitpat;
+        flag_notify(f,0);
       } }
 
 #ifdef _WIN32
-    EnterCriticalSection(&f->lock);
     uint64_t cancel_generation = f->cancel_generation;
     int queued = !flag_check(f->pattern, bitpat, mode);
-    if (queued) f->waiters++;
+    sys_event_flag_waiter waiter;
+    flag_waiter_enter(f,&waiter,queued,bitpat,mode);
 
     if (timeout_us == 0) {
         while (!flag_check(f->pattern, bitpat, mode) && f->active &&
                f->cancel_generation == cancel_generation) {
-            SleepConditionVariableCS(&f->cv, &f->lock, INFINITE);
+            SleepConditionVariableCS(FLAG_WAIT_CV(f,waiter), &f->lock, INFINITE);
         }
     } else if (timeout_us < 1000) {
         /* Sub-ms timed wait: poll the pattern to a QPC deadline instead of a
@@ -1664,7 +1771,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                     uint64_t* out = (uint64_t*)vm_to_host(result_addr);
                     *out = bswap64(f->pattern);
                 }
-                if (queued) f->waiters--;
+                flag_waiter_leave(f,&waiter,queued);
                 LeaveCriticalSection(&f->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
@@ -1676,14 +1783,14 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
         DWORD ms = (DWORD)(timeout_us / 1000);
         while (!flag_check(f->pattern, bitpat, mode) && f->active &&
                f->cancel_generation == cancel_generation) {
-            if (!SleepConditionVariableCS(&f->cv, &f->lock, ms)) {
+            if (!SleepConditionVariableCS(FLAG_WAIT_CV(f,waiter), &f->lock, ms)) {
                 if (GetLastError() == ERROR_TIMEOUT) {
                     /* Write current pattern even on timeout */
                     if (result_addr != 0) {
                         uint64_t* out = (uint64_t*)vm_to_host(result_addr);
                         *out = bswap64(f->pattern);
                     }
-                    if (queued) f->waiters--;
+                    flag_waiter_leave(f,&waiter,queued);
                     LeaveCriticalSection(&f->lock);
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
                 }
@@ -1694,7 +1801,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     uint64_t result = f->pattern;
     int canceled = queued && f->cancel_generation != cancel_generation &&
                    !flag_check(f->pattern, bitpat, mode);
-    if (queued) f->waiters--;
+    flag_waiter_leave(f,&waiter,queued);
 
     if (canceled) {
         if (result_addr != 0) {
@@ -1719,15 +1826,15 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
 
     LeaveCriticalSection(&f->lock);
 #else
-    pthread_mutex_lock(&f->lock);
     uint64_t cancel_generation = f->cancel_generation;
     int queued = !flag_check(f->pattern, bitpat, mode);
-    if (queued) f->waiters++;
+    sys_event_flag_waiter waiter;
+    flag_waiter_enter(f,&waiter,queued,bitpat,mode);
 
     if (timeout_us == 0) {
         while (!flag_check(f->pattern, bitpat, mode) && f->active &&
                f->cancel_generation == cancel_generation) {
-            pthread_cond_wait(&f->cv, &f->lock);
+            pthread_cond_wait(FLAG_WAIT_CV(f,waiter), &f->lock);
         }
     } else {
         struct timespec ts;
@@ -1740,13 +1847,13 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
         }
         while (!flag_check(f->pattern, bitpat, mode) && f->active &&
                f->cancel_generation == cancel_generation) {
-            int rc = pthread_cond_timedwait(&f->cv, &f->lock, &ts);
+            int rc = pthread_cond_timedwait(FLAG_WAIT_CV(f,waiter), &f->lock, &ts);
             if (rc == ETIMEDOUT) {
                 if (result_addr != 0) {
                     uint64_t* out = (uint64_t*)vm_to_host(result_addr);
                     *out = bswap64(f->pattern);
                 }
-                if (queued) f->waiters--;
+                flag_waiter_leave(f,&waiter,queued);
                 pthread_mutex_unlock(&f->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
@@ -1756,7 +1863,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     uint64_t result = f->pattern;
     int canceled = queued && f->cancel_generation != cancel_generation &&
                    !flag_check(f->pattern, bitpat, mode);
-    if (queued) f->waiters--;
+    flag_waiter_leave(f,&waiter,queued);
 
     if (canceled) {
         if (result_addr != 0) {
@@ -1794,15 +1901,9 @@ int64_t sys_event_flag_trywait(ppu_context* ctx)
     if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
-    if (!f->active)
-        return (int64_t)(int32_t)CELL_ESRCH;
+    sys_event_flag_info* f = flag_lock_live(flag_id);
+    if (!f) return (int64_t)(int32_t)CELL_ESRCH;
 
-#ifdef _WIN32
-    EnterCriticalSection(&f->lock);
-#else
-    pthread_mutex_lock(&f->lock);
-#endif
 
     if (!flag_check(f->pattern, bitpat, mode)) {
         if (result_addr != 0) {
@@ -1850,21 +1951,12 @@ int64_t sys_event_flag_set(ppu_context* ctx)
     if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
-    if (!f->active)
-        return (int64_t)(int32_t)CELL_ESRCH;
+    sys_event_flag_info* f = flag_lock_live(flag_id);
+    if (!f) return (int64_t)(int32_t)CELL_ESRCH;
 
-#ifdef _WIN32
-    EnterCriticalSection(&f->lock);
     f->pattern |= bitpat;
-    WakeAllConditionVariable(&f->cv);
-    LeaveCriticalSection(&f->lock);
-#else
-    pthread_mutex_lock(&f->lock);
-    f->pattern |= bitpat;
-    pthread_cond_broadcast(&f->cv);
-    pthread_mutex_unlock(&f->lock);
-#endif
+    flag_notify(f,0);
+    flag_unlock(f);
 
     return CELL_OK;
 }
@@ -1877,19 +1969,11 @@ int64_t sys_event_flag_set(ppu_context* ctx)
 void ydkj_wake_all_event_flags(void)
 {
     for (int i = 0; i < SYS_EVENT_FLAG_MAX; i++) {
-        sys_event_flag_info* f = &g_sys_event_flags[i];
-        if (!f->active) continue;
-#ifdef _WIN32
-        EnterCriticalSection(&f->lock);
+        sys_event_flag_info* f = flag_lock_live((uint32_t)i+1);
+        if (!f) continue;
         f->pattern |= 0xFFFFFFFFFFFFFFFFull;
-        WakeAllConditionVariable(&f->cv);
-        LeaveCriticalSection(&f->lock);
-#else
-        pthread_mutex_lock(&f->lock);
-        f->pattern |= 0xFFFFFFFFFFFFFFFFull;
-        pthread_cond_broadcast(&f->cv);
-        pthread_mutex_unlock(&f->lock);
-#endif
+        flag_notify(f,0);
+        flag_unlock(f);
     }
 }
 
@@ -1901,19 +1985,11 @@ int64_t sys_event_flag_clear(ppu_context* ctx)
     if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
-    if (!f->active)
-        return (int64_t)(int32_t)CELL_ESRCH;
+    sys_event_flag_info* f = flag_lock_live(flag_id);
+    if (!f) return (int64_t)(int32_t)CELL_ESRCH;
 
-#ifdef _WIN32
-    EnterCriticalSection(&f->lock);
-    f->pattern &= bitpat;  /* PS3 clear: AND with bitpat (clear bits that are 0 in bitpat) */
-    LeaveCriticalSection(&f->lock);
-#else
-    pthread_mutex_lock(&f->lock);
-    f->pattern &= bitpat;
-    pthread_mutex_unlock(&f->lock);
-#endif
+    f->pattern &= bitpat; /* PS3 clear: AND with bitpat */
+    flag_unlock(f);
 
     return CELL_OK;
 }
@@ -1929,24 +2005,14 @@ int64_t sys_event_flag_cancel(ppu_context* ctx)
     if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
-    if (!f->active)
-        return (int64_t)(int32_t)CELL_ESRCH;
+    sys_event_flag_info* f = flag_lock_live(flag_id);
+    if (!f) return (int64_t)(int32_t)CELL_ESRCH;
 
-#ifdef _WIN32
-    EnterCriticalSection(&f->lock);
-#else
-    pthread_mutex_lock(&f->lock);
-#endif
 
     uint32_t canceled = f->waiters;
     if (canceled) {
         f->cancel_generation++;
-#ifdef _WIN32
-        WakeAllConditionVariable(&f->cv);
-#else
-        pthread_cond_broadcast(&f->cv);
-#endif
+        flag_notify(f,1);
     }
 
 #ifdef _WIN32
@@ -1967,20 +2033,11 @@ int64_t sys_event_flag_get(ppu_context* ctx)
     if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
-    if (!f->active)
-        return (int64_t)(int32_t)CELL_ESRCH;
+    sys_event_flag_info* f = flag_lock_live(flag_id);
+    if (!f) return (int64_t)(int32_t)CELL_ESRCH;
 
-    uint64_t pattern;
-#ifdef _WIN32
-    EnterCriticalSection(&f->lock);
-    pattern = f->pattern;
-    LeaveCriticalSection(&f->lock);
-#else
-    pthread_mutex_lock(&f->lock);
-    pattern = f->pattern;
-    pthread_mutex_unlock(&f->lock);
-#endif
+    uint64_t pattern = f->pattern;
+    flag_unlock(f);
 
     if (out_addr != 0) {
         uint64_t* out = (uint64_t*)vm_to_host(out_addr);

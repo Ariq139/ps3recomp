@@ -31,6 +31,7 @@ static u32 s_gcm_context_ea = 0;
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <stdint.h>
 #include "ps3emu/log_first.h"
 #include "../../runtime/ps3_log.h"   /* ps3_log_verbose: the per-call tile/zcull lines */
@@ -2963,7 +2964,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * that does read the context (the ring-recycle heuristic) is separately guarded
      * by s_gcm_ctx_out_ea, which stays 0 on that path. */
     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
-    if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+    if (!s_inited) {
+        rsx_state_init(&s_state);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        /* The sole tracked state has process lifetime and this walker owns
+         * its VP writes. Other states and fixtures retain exact comparison. */
+        rsx_vp_generation_init(&s_state.vp_generation,1);
+#endif
+        s_inited = 1;
+    }
     const int wdiag = gcm_word_diag();
     /* GCM_FIFO_HISTORY=0: omit the per-word failure-history ring for a
      * clean performance run. Default on preserves existing fault dumps.
@@ -2978,7 +2987,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
     }
     static int pair_enabled = -1;
     if (pair_enabled < 0) {
-        const char* e = getenv("RSX_RAW_COALESCE_PAIR");
+        const char* e = ps3_opt_env("RSX_RAW_COALESCE_PAIR");
         pair_enabled = e && !strcmp(e, "1") && !getenv("TCONST_FIFO");
     }
     const int live_draw = rsx_live_draw_enabled();

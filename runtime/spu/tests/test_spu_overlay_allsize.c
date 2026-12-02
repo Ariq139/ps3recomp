@@ -116,6 +116,17 @@ static void signatures(spu_context* c)
     spu_overlay_note_get(c,0x77000040,c->ls+0x20000,512);
     CHECK(c->resident_ovl==777);
     CHECK(spu_overlay_match_sig(signature)==777);
+    spu_overlay_register_sig(signature,778);
+    CHECK(spu_overlay_match_sig(signature)==777);
+    if (spu_ovl_sig_index_enabled()) {
+        allsize_scans=0;c->resident_ovl=19;
+        spu_overlay_note_get(c,0x77000040,c->ls+0x20000,512);
+        CHECK(c->resident_ovl==777);CHECK(allsize_scans==1);
+        c->ls[0x20000]^=0xff;allsize_scans=0;
+        spu_overlay_note_get(c,0x77000040,c->ls+0x20000,512);
+        CHECK(c->resident_ovl==777);CHECK(allsize_scans==0);
+        c->ls[0x20000]^=0xff;
+    }
     /* Known EA and signature both match: registration order remains exact. */
     spu_overlay_note_get(c,0x70000000,c->ls+0x20000,512);
     CHECK(c->resident_ovl==600);

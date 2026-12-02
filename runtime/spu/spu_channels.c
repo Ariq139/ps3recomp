@@ -19,9 +19,11 @@
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "ps3emu/ps3_ftrace.h"
 #include "spu_overlay_residency.h"
+#include "spu_overlay_sig_index.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <setjmp.h>
 #include <stdatomic.h>
 /* setjmp/longjmp also save and restore the signal mask on POSIX: one
@@ -417,7 +419,7 @@ static int spu_mfc_recycle_enabled(void)
 {
     static int cached = -1; /* registry writer lock serializes access */
     if (cached < 0) {
-        const char* e = getenv("SPU_MFC_RECYCLE");
+        const char* e = ps3_opt_env("SPU_MFC_RECYCLE");
         cached = e && !strcmp(e, "1");
     }
     return cached;
@@ -479,7 +481,7 @@ static int spu_mfc_cache_enabled(void)
     static atomic_int cached;
     int value = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!value) {
-        const char* flag = getenv("SPU_MFC_LOOKUP_CACHE");
+        const char* flag = ps3_opt_env("SPU_MFC_LOOKUP_CACHE");
         value = flag && !strcmp(flag, "1") ? 2 : 1;
         atomic_store_explicit(&cached, value, memory_order_relaxed);
     }
@@ -1669,6 +1671,23 @@ typedef struct spu_reg_entry {
 #define SPU_FN_REGISTRY_MAX 262144
 static spu_reg_entry s_registry[SPU_FN_REGISTRY_MAX];
 static _Atomic(uint32_t) s_registry_count = 0;
+#include "spu_registry_image_index.h"
+#define SPU_IMAGE_INDEX_SLOTS (2u * SPU_FN_REGISTRY_MAX)
+_Static_assert((SPU_IMAGE_INDEX_SLOTS & (SPU_IMAGE_INDEX_SLOTS - 1u)) == 0,
+               "SPU image index size must be a power of two");
+static uint32_t s_image_index[SPU_IMAGE_INDEX_SLOTS];
+static atomic_int s_image_index_failed;
+static int spu_image_index_enabled(void)
+{
+    static atomic_int cached = ATOMIC_VAR_INIT(-1);
+    int mode = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (mode < 0) {
+        const char* e = ps3_opt_env("SPU_REGISTRY_IMAGE_INDEX");
+        mode = e && !strcmp(e, "1");
+        atomic_store_explicit(&cached, mode, memory_order_relaxed);
+    }
+    return mode && !atomic_load_explicit(&s_image_index_failed, memory_order_acquire);
+}
 
 /* Accessor for the sampling profiler in ppu_loader.cpp. Its address->function
  * map is built from the PPU table alone, which leaves the SPU-lifted bodies as
@@ -1743,6 +1762,9 @@ void spu_register_function(uint32_t addr, spu_fn fn)
     else
         s_hash_next[s_hash_tail[h] - 1] = i + 1;
     s_hash_tail[h] = i + 1;
+    if (spu_image_index_enabled() &&
+        !spu_registry_pair_insert(s_image_index, SPU_IMAGE_INDEX_SLOTS - 1u, s_registry, i))
+        atomic_store_explicit(&s_image_index_failed, 1, memory_order_release);
     /* Published after the entry is linked: the dispatch cache keys its entries
      * by this count, so a lookup that sees the new count also finds the entry. */
     atomic_store_explicit(&s_registry_count, i + 1, memory_order_release);
@@ -1847,12 +1869,23 @@ static inline const spu_reg_entry* spu_lookup_entry(uint32_t addr, int image_id)
 #endif
     /* First registered match wins, including image-zero wildcards. Cache
      * registry results only; no LS-byte, residency, or SMC check is removed. */
-    for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
-        const spu_reg_entry* e = &s_registry[n - 1];
-        if (e->addr == addr &&
-            (image_id == 0 || e->image_id == 0 || e->image_id == image_id)) {
-            match = e;
-            break;
+    if (image_id != 0 && spu_image_index_enabled()) {
+#if PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS > 0
+        const uint32_t count = epoch - 1u;
+#else
+        const uint32_t count = atomic_load_explicit(&s_registry_count, memory_order_acquire);
+#endif
+        const uint32_t link = spu_registry_pair_dispatch(s_image_index,
+            SPU_IMAGE_INDEX_SLOTS - 1u, s_registry, count, addr, image_id);
+        match = link ? &s_registry[link - 1u] : NULL;
+    } else {
+        for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
+            const spu_reg_entry* e = &s_registry[n - 1];
+            if (e->addr == addr &&
+                (image_id == 0 || e->image_id == 0 || e->image_id == image_id)) {
+                match = e;
+                break;
+            }
         }
     }
 #if PS3RECOMP_SPU_LOOKUP_CACHE_SLOTS > 0
@@ -1883,7 +1916,7 @@ spu_fn spu_lookup_overlay_first(uint32_t addr, int overlay, int base)
     static int enabled = -1;
     int mode = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
     if (mode < 0) {
-        const char* e = getenv("SPU_MT_OVERLAY_CACHE");
+        const char* e = ps3_opt_env("SPU_MT_OVERLAY_CACHE");
         mode = e && !strcmp(e, "1");
         __atomic_store_n(&enabled, mode, __ATOMIC_RELAXED);
     }
@@ -1945,6 +1978,11 @@ int spu_have_function(uint32_t addr)
 /* Exact-image probe used by SPU thread startup. */
 int spu_have_function_in_image(uint32_t addr, int image_id)
 {
+    if (spu_image_index_enabled()) {
+        const uint32_t count = atomic_load_explicit(&s_registry_count, memory_order_acquire);
+        return spu_registry_pair_find(s_image_index, SPU_IMAGE_INDEX_SLOTS - 1u,
+                                      s_registry, count, addr, image_id) != 0;
+    }
     for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
         const spu_reg_entry* e = &s_registry[n - 1];
         if (e->addr == addr && e->image_id == image_id) return 1;
@@ -2025,7 +2063,7 @@ static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
         m = !e ? 1 : (!strcmp(e, "0") || !strcmp(e, "off")) ? 0 : !strcmp(e, "shadow") ? 2 : 1;
         const char* negative = getenv("SPU_DISPATCH_CACHE_MISSES");
         if (m && negative && !strcmp(negative, "1")) m |= SPU_DCACHE_NEGATIVE;
-        const char* assoc = getenv("SPU_DISPATCH_CACHE_ASSOC");
+        const char* assoc = ps3_opt_env("SPU_DISPATCH_CACHE_ASSOC");
         if (m && assoc && !strcmp(assoc, "1")) m |= SPU_DCACHE_ASSOC;
         __atomic_store_n(&s_mode, m, __ATOMIC_RELAXED);
     }
@@ -2106,6 +2144,20 @@ static int s_ovl_src_count = 0;
  * s_ovl_src_count. A reader that acquired that count cannot miss the flag.
  * This lets EA-only registries reject unrelated GETs of every size. */
 static atomic_int s_ovl_has_sig;
+static spu_ovl_sig_index s_ovl_sig_index;
+static atomic_int s_ovl_sig_index_failed;
+
+static int spu_ovl_sig_index_enabled(void)
+{
+    static atomic_int mode = ATOMIC_VAR_INIT(-1);
+    int enabled = atomic_load_explicit(&mode, memory_order_acquire);
+    if (enabled < 0) {
+        const char* e = ps3_opt_env("SPU_OVERLAY_SIG_INDEX");
+        enabled = e && !strcmp(e, "1");
+        atomic_store_explicit(&mode, enabled, memory_order_release);
+    }
+    return enabled && !atomic_load_explicit(&s_ovl_sig_index_failed, memory_order_acquire);
+}
 
 /* Every MFC GET is checked against the registered sources, and a job that
  * streams its data in small pieces issues thousands of GETs a frame against
@@ -2346,6 +2398,8 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
         s_ovl_src[s_ovl_src_count].has_sig = 1;
+        if (!spu_ovl_sig_insert(&s_ovl_sig_index, sig, (unsigned)s_ovl_src_count))
+            atomic_store_explicit(&s_ovl_sig_index_failed, 1, memory_order_release);
         atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);
         __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
     }
@@ -2430,7 +2484,17 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
      * signature can only force an unnecessary scan of the older snapshot. */
     if ((size < 512 || !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)) &&
         !spu_ovl_ea_known(ea)) return;
-    for (int i = 0; i < nsrc; i++) {
+    int first = 0;
+    if (size >= 512 && spu_ovl_sig_index_enabled() && spu_ovl_ea_known(ea) == 0) {
+        /* No exact-EA registration can compete. Signature registrations have
+         * no region metadata, so the first exact indexed hit is sufficient.
+         * Known EA hits retain the entire original ordered matcher (including
+         * wrong fixed-load fallthrough and mixed EA/signature precedence). */
+        first = spu_ovl_sig_find(&s_ovl_sig_index, ls, (unsigned)nsrc);
+        if (first < 0) return;
+        nsrc = first + 1;
+    }
+    for (int i = first; i < nsrc; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
                              : (o->src_ea == ea);
@@ -2478,7 +2542,12 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
  * chunk), so resident_ovl is set at branch-in time by matching the buffer head. */
 int spu_overlay_match_sig(const uint8_t hdr[16])
 {
-    for (int i = 0; i < s_ovl_src_count; i++) {
+    const int nsrc = __atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE);
+    if (spu_ovl_sig_index_enabled()) {
+        const int match = spu_ovl_sig_find(&s_ovl_sig_index, hdr, (unsigned)nsrc);
+        return match < 0 ? 0 : s_ovl_src[match].image_id;
+    }
+    for (int i = 0; i < nsrc; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
         if (o->has_sig && memcmp(hdr, o->sig, 16) == 0)
             return o->image_id;

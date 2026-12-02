@@ -23,8 +23,11 @@
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
 #include "rsx_vertex_raw.h"
+#include "rsx_raw_layout_guard.h"
 #include "rsx_draw_run_extended.h"
 #include "rsx_raw_upload_cache.h"
+#include "rsx_raw_plan_cache.h"
+#include "rsx_gpu_upload_policy.h"
 #include "rsx_fp_decompiler.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_texture_layout.h"
@@ -43,6 +46,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <math.h>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -860,6 +864,9 @@ static rsx_raw_upload_cache* d3d12_raw_cache(void)
 static u32 s_perf_raw_reused, s_perf_raw_indexed;
 static u32* s_raw_vertex_ids;
 static u32 s_raw_vertex_id_capacity;
+static rsx_raw_plan_cache s_raw_plan_cache;
+static u8 s_raw_plan_index_snapshot[RSX_RAW_PLAN_CACHE_MAX_IDS * 4u];
+static u64 s_perf_raw_plan_hits, s_perf_raw_plan_attempts;
 static u32* s_raw_restart_indices;
 static u32 s_raw_restart_capacity;
 static u32 s_perf_raw_draws, s_perf_raw_restart_draws;
@@ -874,6 +881,13 @@ enum {
     RAW_REJECT_PLAN, RAW_REJECT_COUNT
 };
 static u32 s_perf_raw_reject[RAW_REJECT_COUNT];
+static u64 s_perf_raw_rejected_elements[RAW_REJECT_COUNT];
+static u32 raw_reject(unsigned reason,u32 count)
+{
+    ++s_perf_raw_reject[reason];
+    s_perf_raw_rejected_elements[reason]+=count;
+    return 0;
+}
 static u64 s_perf_raw_bytes, s_perf_raw_saved;
 static u32    s_perf_vtx_pool_calls = 0, s_perf_vtx_expanded_draws = 0;
 static u64    s_perf_texbytes = 0;
@@ -1187,9 +1201,109 @@ static HWND create_window(u32 width, u32 height, const char* title)
  * D3D12 initialization
  * -----------------------------------------------------------------------*/
 
+/* GPU upload heaps have the same GENERIC_READ and persistent Map contract
+ * as ordinary upload heaps, but may be device-local on discrete adapters.
+ * See https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html.
+ * The SDK feature probe is compile-time guarded; an old driver/SDK, missing
+ * budget query, or allocation failure retains the original upload heap. */
+static uint64_t d3d12_gpu_upload_budget(IDXGIAdapter1* adapter)
+{
+    const char* e = ps3_opt_env("RSX_GPU_UPLOAD_HEAPS");
+    if (!e || strcmp(e, "1")) return 0;
+#if defined(PS3RECOMP_D3D12_GPU_UPLOAD) && PS3RECOMP_D3D12_GPU_UPLOAD
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 options = {0};
+    if (FAILED(s_d3d.device->lpVtbl->CheckFeatureSupport(s_d3d.device,
+            D3D12_FEATURE_D3D12_OPTIONS16, &options, sizeof options)) ||
+        !options.GPUUploadHeapSupported) {
+        fprintf(stderr, "[GPU-UPLOAD] feature unavailable; using ordinary UPLOAD heaps\n");
+        return 0;
+    }
+    IDXGIAdapter3* adapter3 = NULL;
+    if (FAILED(adapter->lpVtbl->QueryInterface(adapter, &IID_IDXGIAdapter3,
+                                                (void**)&adapter3)) || !adapter3)
+        return 0;
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory = {0};
+    const HRESULT hr = adapter3->lpVtbl->QueryVideoMemoryInfo(adapter3, 0,
+                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory);
+    adapter3->lpVtbl->Release(adapter3);
+    if (FAILED(hr)) return 0;
+    const uint64_t limit = rsx_gpu_upload_allowance(1, memory.Budget, memory.CurrentUsage);
+    fprintf(stderr, "[GPU-UPLOAD] initial allocation cap=%llu MiB\n",
+            (unsigned long long)(limit >> 20));
+    return limit;
+#else
+    (void)adapter;
+    fprintf(stderr, "[GPU-UPLOAD] built without OPTIONS16/GPU_UPLOAD SDK support\n");
+    return 0;
+#endif
+}
+
+typedef struct {
+    const D3D12_RESOURCE_DESC* desc;
+    ID3D12Resource** out;
+    void** mapped;
+} D3D12MappedUploadRequest;
+
+static int d3d12_try_mapped_vp_upload(void* opaque, int gpu)
+{
+    D3D12MappedUploadRequest* r = (D3D12MappedUploadRequest*)opaque;
+    D3D12_HEAP_PROPERTIES hp = {0};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+#if defined(PS3RECOMP_D3D12_GPU_UPLOAD) && PS3RECOMP_D3D12_GPU_UPLOAD
+    if (gpu) hp.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+#else
+    if (gpu) return 0;
+#endif
+    ID3D12Resource* resource = NULL;
+    if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+            D3D12_HEAP_FLAG_NONE, r->desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+            NULL, &IID_ID3D12Resource, (void**)&resource)) || !resource) {
+        if (resource) resource->lpVtbl->Release(resource);
+        return 0;
+    }
+    D3D12_RANGE nr = {0, 0};
+    void* mapped = NULL;
+    const HRESULT hr = resource->lpVtbl->Map(resource, 0, &nr, &mapped);
+    if (FAILED(hr) || !mapped) {
+        if (SUCCEEDED(hr)) resource->lpVtbl->Unmap(resource, 0, &nr);
+        resource->lpVtbl->Release(resource);
+        return 0;
+    }
+    *r->out = resource;
+    *r->mapped = mapped;
+    return 1;
+}
+
+static int d3d12_create_mapped_vp_upload(const D3D12_RESOURCE_DESC* desc,
+        uint64_t* allowance, int prefer_gpu, ID3D12Resource** out,
+        void** mapped, const char* label)
+{
+    *out = NULL;
+    *mapped = NULL;
+    D3D12MappedUploadRequest req = {desc, out, mapped};
+    const int mode = rsx_gpu_upload_try(allowance, desc->Width, prefer_gpu,
+                                      d3d12_try_mapped_vp_upload, &req);
+    if (prefer_gpu || !mode)
+        fprintf(stderr, "[GPU-UPLOAD] %s: %s (%llu MiB)\n", label,
+                mode == 2 ? "GPU_UPLOAD" : mode == 1 ? "UPLOAD" : "allocation/map failed",
+                (unsigned long long)(desc->Width >> 20));
+    return mode != 0;
+}
+
+static void d3d12_release_mapped_vp_upload(ID3D12Resource** resource, void** mapped)
+{
+    if (*resource) {
+        if (*mapped) (*resource)->lpVtbl->Unmap(*resource, 0, NULL);
+        (*resource)->lpVtbl->Release(*resource);
+    }
+    *resource = NULL;
+    *mapped = NULL;
+}
+
 static int init_d3d12(u32 width, u32 height)
 {
     HRESULT hr;
+    uint64_t gpu_upload_allowance = 0;
 
     /* Enable debug layer in debug builds */
     /* Debug layer: on in debug builds, or in any build when D3D12_DBG is set
@@ -1249,6 +1363,7 @@ static int init_d3d12(u32 width, u32 height)
                            pref == DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
                                ? "high-performance" : "minimum-power override",
                            ad.VendorId, ad.DeviceId);
+                    gpu_upload_allowance = d3d12_gpu_upload_budget(adapter);
                     adapter->lpVtbl->Release(adapter);
                     break;
                 }
@@ -1284,6 +1399,7 @@ static int init_d3d12(u32 width, u32 height)
         hr = best ? D3D12CreateDevice((IUnknown*)best, D3D_FEATURE_LEVEL_11_0,
                                      &IID_ID3D12Device, (void**)&s_d3d.device)
                   : DXGI_ERROR_NOT_FOUND;
+        if (SUCCEEDED(hr) && best) gpu_upload_allowance = d3d12_gpu_upload_budget(best);
         if (best) best->lpVtbl->Release(best);
         if (FAILED(hr)) {
             printf("[D3D12] ERROR: D3D12CreateDevice failed (0x%08lX)\n", hr);
@@ -1885,13 +2001,15 @@ static int init_d3d12(u32 width, u32 height)
             sig->lpVtbl->Release(sig);
         } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
 
-        /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
-        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        /* Persistently mapped vertex and constant buffers. GPU_UPLOAD is
+         * optional and leaves frame parity and fence lifetime unchanged. */
+        const int gpu_constants = gpu_upload_allowance != 0;
+        const char* vertex_setting = ps3_opt_env("RSX_GPU_UPLOAD_VERTEX");
+        const int gpu_vertices = gpu_constants && vertex_setting && !strcmp(vertex_setting, "1");
         D3D12_RESOURCE_DESC bd = {0};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
         bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        D3D12_RANGE nr = {0,0};
 
         bd.Width = (u64)MAX_VERTICES * 256 * 2;  /* generic VP vertex: 16 float4 slots,
                                           * DOUBLE-buffered by frame parity so a
@@ -1905,11 +2023,8 @@ static int init_d3d12(u32 width, u32 height)
          * MAX_VERTICES * 256 * 2 bytes and grows fast. */
         fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
                 (unsigned long long)(bd.Width >> 20), (unsigned)MAX_VERTICES, 10);
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb)))
-            s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
-        else
+        if (!d3d12_create_mapped_vp_upload(&bd, &gpu_upload_allowance, gpu_vertices,
+                &s_d3d.vp_vb, &s_d3d.vp_vb_mapped, "vertex"))
             fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
 
         bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * 2;   /* per-draw constant slots, x2 parity */
@@ -1918,16 +2033,14 @@ static int init_d3d12(u32 width, u32 height)
          * zeros -- indistinguishable from a broken vertex program. Say so. */
         fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB (%d draws)%c",
                 (unsigned long long)(bd.Width >> 20), MAX_DRAWS, 10);
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_cb)))
-            s_d3d.vp_cb->lpVtbl->Map(s_d3d.vp_cb, 0, &nr, &s_d3d.vp_cb_mapped);
+        if (!d3d12_create_mapped_vp_upload(&bd, &gpu_upload_allowance, gpu_constants,
+                &s_d3d.vp_cb, &s_d3d.vp_cb_mapped, "vertex constants"))
+            fprintf(stderr, "[VPCB] ALLOCATION FAILED -- VP constants unavailable\n");
 
         bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * 2;  /* per-draw FP slots (b1), x2 parity */
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_fpcb)))
-            s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+        if (!d3d12_create_mapped_vp_upload(&bd, &gpu_upload_allowance, gpu_constants,
+                &s_d3d.vp_fpcb, &s_d3d.vp_fpcb_mapped, "fragment constants"))
+            fprintf(stderr, "[FP-CB] ALLOCATION FAILED -- FP constants unavailable\n");
 
         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
                (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb);
@@ -2829,6 +2942,9 @@ static int fp_buffered_constants(void)
 
 typedef struct {
     u32 bytes, available, input_mask, hash;
+    const rsx_state* owner;
+    uint64_t epoch, revision;
+    u32 start;
     u8 snapshot[1024 * 16];
 } VPMetadata;
 static VPMetadata s_vp_metadata[64];
@@ -2862,8 +2978,13 @@ static int vp_get_vs(const rsx_state* st)
     const u8* vuc = st->vp_ucode + vstart;
     u32 vlen = st->vp_ucode_bytes - vstart;
     VPMetadata* metadata = &s_vp_metadata[branch_base & 63u];
-    const int metadata_hit = metadata->bytes && metadata->available == vlen &&
-        metadata->bytes <= vlen && !memcmp(metadata->snapshot, vuc, metadata->bytes);
+    const int range_valid = metadata->bytes && metadata->available == vlen &&
+        metadata->bytes <= vlen;
+    const int generation_hit = range_valid && metadata->owner == st &&
+        metadata->start == vstart && rsx_vp_generation_unchanged(&st->vp_generation,
+            metadata->epoch,metadata->revision,vstart,metadata->bytes);
+    const int metadata_hit = range_valid && (generation_hit ||
+        !memcmp(metadata->snapshot,vuc,metadata->bytes));
     if (metadata_hit) vlen = metadata->bytes;
     else {
         extern u32 rsx_vp_program_size_instrs(const u8*, u32);
@@ -2888,6 +3009,14 @@ static int vp_get_vs(const rsx_state* st)
             metadata->input_mask = input_mask;
             metadata->hash = hash;
         }
+    }
+    /* Affected or uncertain ranges take the exact byte comparison. Refresh
+     * the watermark only after successful comparison or snapshot replacement. */
+    if (metadata_hit || (metadata->bytes == vlen && vlen <= sizeof(metadata->snapshot))) {
+        metadata->owner = st;
+        metadata->start = vstart;
+        metadata->epoch = st->vp_generation.epoch;
+        metadata->revision = st->vp_generation.revision;
     }
     u32 input_count = 0;
     for (u32 bits = input_mask; bits; bits >>= 1) input_count += bits & 1u;
@@ -3772,7 +3901,7 @@ static int d3d12_sampler_index_enabled(void)
 {
     static int enabled = -1;
     if (enabled < 0) {
-        const char* e = getenv("RSX_D3D12_SAMPLER_TABLE_INDEX");
+        const char* e = ps3_opt_env("RSX_D3D12_SAMPLER_TABLE_INDEX");
         enabled = e && !strcmp(e, "1");
     }
     return enabled;
@@ -3859,9 +3988,9 @@ static int d3d12_sampler_table_for_draw(const D3D12DrawRecord* dr,
 {
     static int cache = -1, recent = 0;
     if (cache < 0) {
-        const char* e = getenv("RSX_D3D12_SAMPLER_KEY_CACHE");
+        const char* e = ps3_opt_env("RSX_D3D12_SAMPLER_KEY_CACHE");
         cache = e && !strcmp(e, "1");
-        e = getenv("RSX_D3D12_SAMPLER_KEY_RECENT");
+        e = ps3_opt_env("RSX_D3D12_SAMPLER_KEY_RECENT");
         recent = e && !strcmp(e, "1");
     }
     rsx_sampler_draw_key key;
@@ -6488,7 +6617,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
         };
         static int reuse_fp = -1;
         if (reuse_fp < 0) {
-            const char* e = getenv("RSX_D3D12_FP_CONSTANT_REUSE");
+            const char* e = ps3_opt_env("RSX_D3D12_FP_CONSTANT_REUSE");
             reuse_fp = e && !strcmp(e, "1");
         }
         if (reuse_fp && dr && metadata && fp_buffered_constants()) {
@@ -6999,7 +7128,7 @@ static void srv_batch_reset(void)
 static void srv_batch_begin(u32 first)
 {
     static int enabled = -1;
-    if (enabled < 0) { const char* e = getenv("RSX_D3D12_SRV_BATCH"); enabled = e && !strcmp(e, "1"); }
+    if (enabled < 0) { const char* e = ps3_opt_env("RSX_D3D12_SRV_BATCH"); enabled = e && !strcmp(e, "1"); }
     s_srv_first = first;
     s_srv_mask = 0;
     s_srv_batch_active = enabled;
@@ -9895,6 +10024,10 @@ static void render_frame(void)
         fprintf(stderr, "[PERF-RAW-PERSISTENT] %llu prior-submission hits | enabled %d\n",
                 (unsigned long long)s_perf_raw_prior_hits, s_raw_upload_persistent);
         s_perf_raw_prior_hits = 0;
+        fprintf(stderr, "[PERF-RAWPLAN] %llu hits / %llu eligible attempts\n",
+                (unsigned long long)s_perf_raw_plan_hits,
+                (unsigned long long)s_perf_raw_plan_attempts);
+        s_perf_raw_plan_hits = s_perf_raw_plan_attempts = 0;
         fprintf(stderr, "[PERF-RAWFALLBACK] restart GPU %u | disabled %u state %u restart %u shader %u capacity %u small %u frequency %u merge %u alloc %u plan %u\n",
                 s_perf_raw_restart_draws,
                 s_perf_raw_reject[RAW_REJECT_DISABLED], s_perf_raw_reject[RAW_REJECT_STATE],
@@ -9902,6 +10035,18 @@ static void render_frame(void)
                 s_perf_raw_reject[RAW_REJECT_CAPACITY], s_perf_raw_reject[RAW_REJECT_SMALL],
                 s_perf_raw_reject[RAW_REJECT_FREQUENCY], s_perf_raw_reject[RAW_REJECT_MERGE],
                 s_perf_raw_reject[RAW_REJECT_ALLOC], s_perf_raw_reject[RAW_REJECT_PLAN]);
+        fprintf(stderr,"[PERF-RAWFALLBACK-ELEMENTS] disabled=%llu state=%llu restart=%llu shader=%llu capacity=%llu small=%llu frequency=%llu merge=%llu alloc=%llu plan=%llu\n",
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_DISABLED],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_STATE],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_RESTART],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_SHADER],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_CAPACITY],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_SMALL],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_FREQUENCY],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_MERGE],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_ALLOC],
+            (unsigned long long)s_perf_raw_rejected_elements[RAW_REJECT_PLAN]);
+        memset(s_perf_raw_rejected_elements,0,sizeof(s_perf_raw_rejected_elements));
         memset(s_perf_raw_reject, 0, sizeof(s_perf_raw_reject));
         s_perf_raw_restart_draws = 0;
         fprintf(stderr, "[PERF-RAWCOALESCE] %llu attempts | %llu combined draws | %llu FIFO draw callbacks avoided\n",
@@ -11558,6 +11703,7 @@ static int d3d12_raw_vertex_fetch_enabled(void)
     if (enabled < 0) {
         const char* setting = getenv("RSX_GPU_VERTEX_FETCH");
         enabled = (!setting || setting[0] != '0') && !getenv("VP_NOFREQ") &&
+            !getenv("VP_BYPASS") && !getenv("FP_OFF") &&
             !d3d12_setting_vtx_dump() && !getenv("RSX_DBG_VTX") && !getenv("IDX_DBG");
     }
     return enabled;
@@ -11571,12 +11717,19 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     extern u32 cellGcmResolveLocated(int local, u32 offset);
     *raw_bytes = 0;
     *index_offset = 0;
-    if (!d3d12_raw_vertex_fetch_enabled()) { ++s_perf_raw_reject[RAW_REJECT_DISABLED]; return 0; }
-    if (!state || !vm_base) { ++s_perf_raw_reject[RAW_REJECT_STATE]; return 0; }
+    if (!d3d12_raw_vertex_fetch_enabled()) { return raw_reject(RAW_REJECT_DISABLED,count); }
+    if (!state || !vm_base) { return raw_reject(RAW_REJECT_STATE,count); }
+    static int full_layout=-1;
+    if (full_layout<0) {
+        const char* e=getenv("RSX_RAW_FULL_LAYOUT");
+        full_layout=e && !strcmp(e,"1");
+    }
     if (!state->shader_program || !state->vertex_attribs[0].enabled ||
         vs_idx < 0 || vs_idx >= s_d3d.vp_vs_n ||
-        !s_d3d.vp_vs[vs_idx].raw_vs || s_d3d.vp_upload_stride == VP_VERT_STRIDE) {
-        ++s_perf_raw_reject[RAW_REJECT_SHADER]; return 0;
+        !s_d3d.vp_vs[vs_idx].raw_vs ||
+        !rsx_raw_layout_guard(full_layout,s_d3d.vp_upload_mask,s_d3d.vp_upload_stride,
+            s_d3d.vp_vs[vs_idx].input_mask,s_d3d.vp_vs[vs_idx].input_stride,VP_VERT_STRIDE)) {
+        return raw_reject(RAW_REJECT_SHADER,count);
     }
     if (indexed && state->vertex_data_base_index) {
         for (u32 a = 0; a < 16; ++a) {
@@ -11591,7 +11744,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
                     (primitive != RSX_PRIMITIVE_TRIANGLES && primitive != RSX_PRIMITIVE_QUADS) ||
                     !rsx_raw_based_modulo_compatible(state->vertex_data_base_index,
                         attr->frequency, (state->frequency_divider_op >> a) & 1u)) {
-                    ++s_perf_raw_reject[RAW_REJECT_FREQUENCY]; return 0;
+                    return raw_reject(RAW_REJECT_FREQUENCY,count);
                 }
             }
         }
@@ -11599,7 +11752,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     if (primitive == RSX_PRIMITIVE_TRIANGLES && s_d3d.merge_prev_draw && s_d3d.draw_count && s_d3d.merge_first_end == first) {
         const D3D12DrawRecord* previous = &s_d3d.draws[s_d3d.draw_count - 1];
         if (previous->begin_epoch == state->begin_epoch && previous->vertex_count % 3) {
-            ++s_perf_raw_reject[RAW_REJECT_MERGE]; return 0;
+            return raw_reject(RAW_REJECT_MERGE,count);
         }
     }
     const double start = perf_on() ? perf_now() : 0.0;
@@ -11615,7 +11768,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         }
         if (!restart_enabled || !indexed || !count ||
             (u64)first + count > 0x100000000ull) {
-            ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+            return raw_reject(RAW_REJECT_RESTART,count);
         }
         /* The legacy CPU strip/fan expansion reads unbased indices directly.
          * Preserve that behavior rather than silently changing these draws
@@ -11625,14 +11778,14 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         if ((legacy_strip && state->vertex_data_base_index) ||
             (!legacy_strip && primitive != RSX_PRIMITIVE_TRIANGLES &&
              primitive != RSX_PRIMITIVE_QUADS)) {
-            ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+            return raw_reject(RAW_REJECT_RESTART,count);
         }
         const u32 upper_count = primitive == RSX_PRIMITIVE_TRIANGLES ? count / 3u * 3u
             : primitive == RSX_PRIMITIVE_QUADS ? count / 4u * 6u
             : count >= 3u ? (count - 2u) * 3u : 0u;
         if ((u64)upper_count * s_d3d.vp_upload_stride <=
             RSX_RAW_VERTEX_HEADER_BYTES + (u64)upper_count * 4u + 16u) {
-            ++s_perf_raw_reject[RAW_REJECT_SMALL]; return 0;
+            return raw_reject(RAW_REJECT_SMALL,count);
         }
         const u8* source = NULL;
         if (!immediate) {
@@ -11640,7 +11793,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
                 (state->index_array_dma & 0xFu) == 0, state->index_array_offset);
             if (ea == 0xFFFFFFFFu ||
                 (u64)ea + ((u64)first + count) * index_size > 0x100000000ull) {
-                ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+                return raw_reject(RAW_REJECT_RESTART,count);
             }
             source = vm_base + ea + (u64)first * index_size;
             if (index_size == 2) marker &= 0xFFFFu;
@@ -11649,7 +11802,7 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
             u32 capacity = s_raw_restart_capacity ? s_raw_restart_capacity : 256u;
             while (capacity < count) capacity *= 2u;
             u32* grown = (u32*)realloc(s_raw_restart_indices, (size_t)capacity * sizeof(u32));
-            if (!grown) { ++s_perf_raw_reject[RAW_REJECT_ALLOC]; return 0; }
+            if (!grown) { return raw_reject(RAW_REJECT_ALLOC,count); }
             s_raw_restart_indices = grown;
             s_raw_restart_capacity = capacity;
         }
@@ -11663,27 +11816,27 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
             for (u32 i = 0; i < count; ++i)
                 if (s_raw_restart_indices[i] != marker &&
                     s_raw_restart_indices[i] > 0x000FFFFFu) {
-                    ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+                    return raw_reject(RAW_REJECT_RESTART,count);
                 }
         }
         if (!rsx_raw_restart_expand(s_raw_restart_indices, count, marker, primitive,
                 state->vertex_data_base_index, state->shade_mode == CELL_GCM_FLAT,
                 NULL, MAX_VERTICES - s_d3d.vp_vb_vertex_count, &output_count)) {
-            ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
+            return raw_reject(RAW_REJECT_RESTART,count);
         }
     }
     if (!output_count || output_count > MAX_VERTICES - s_d3d.vp_vb_vertex_count) {
-        ++s_perf_raw_reject[RAW_REJECT_CAPACITY]; return 0;
+        return raw_reject(RAW_REJECT_CAPACITY,count);
     }
     if ((u64)output_count * s_d3d.vp_upload_stride <=
         RSX_RAW_VERTEX_HEADER_BYTES + (u64)output_count * 4 + 16) {
-        ++s_perf_raw_reject[RAW_REJECT_SMALL]; return 0;
+        return raw_reject(RAW_REJECT_SMALL,count);
     }
     if (output_count * 2u > s_raw_vertex_id_capacity) {
         u32 capacity = s_raw_vertex_id_capacity ? s_raw_vertex_id_capacity : 256;
         while (capacity < output_count * 2u) capacity *= 2;
         u32* ids = (u32*)realloc(s_raw_vertex_ids, (size_t)capacity * sizeof(u32));
-        if (!ids) { ++s_perf_raw_reject[RAW_REJECT_ALLOC]; return 0; }
+        if (!ids) { return raw_reject(RAW_REJECT_ALLOC,count); }
         s_raw_vertex_ids = ids;
         s_raw_vertex_id_capacity = capacity;
     }
@@ -11693,59 +11846,13 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
             (state->index_array_dma & 0xFu) == 0, state->index_array_offset);
     static int index_simd = -1;
     if (index_simd < 0) {
-        const char* e = getenv("RSX_RAW_INDEX_SIMD");
+        const char* e = ps3_opt_env("RSX_RAW_INDEX_SIMD");
         index_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
     }
     static int primitive_simd = -1;
     if (primitive_simd < 0) {
-        const char* e = getenv("RSX_RAW_PRIMITIVE_SIMD");
+        const char* e = ps3_opt_env("RSX_RAW_PRIMITIVE_SIMD");
         primitive_simd = RSX_INDEX_SSE2 && e && !strcmp(e, "1");
-    }
-    if (restart) {
-        u32 emitted;
-        if (!rsx_raw_restart_expand(s_raw_restart_indices, count, marker, primitive,
-                state->vertex_data_base_index, state->shade_mode == CELL_GCM_FLAT,
-                s_raw_vertex_ids, output_count, &emitted) || emitted != output_count) {
-            ++s_perf_raw_reject[RAW_REJECT_RESTART]; return 0;
-        }
-    } else if (primitive_simd && output_count >= 24 && !indexed) {
-        rsx_expand_sources(s_raw_vertex_ids, output_count, first, primitive,
-            state->shade_mode == CELL_GCM_FLAT, 1);
-    } else if (primitive_simd && output_count >= 24 && indexed && !immediate &&
-        (primitive != RSX_PRIMITIVE_TRIANGLES || state->shade_mode == CELL_GCM_FLAT) &&
-        (u64)first + count <= 0x100000000ull) {
-        /* All referenced source vertices are contiguous; decode each once.
-         * Truncated quads do not read their unused final one to three indices.
-         * The existing second-half dense scratch is large enough and is not
-         * needed by raw indexed preparation until after this gather. */
-        const u32 source_count = primitive == RSX_PRIMITIVE_QUADS ? count / 4 * 4 : count;
-        u32* source_ids = s_raw_vertex_ids + output_count;
-        rsx_index_decode_be(source_ids, index_data + (u64)first * index_size,
-            source_count, index_size, state->vertex_data_base_index, 1);
-        rsx_expand_sources(s_raw_vertex_ids, output_count, 0, primitive,
-            state->shade_mode == CELL_GCM_FLAT, 1);
-        for (u32 i = 0; i < output_count; ++i)
-            s_raw_vertex_ids[i] = source_ids[s_raw_vertex_ids[i]];
-    } else if (index_simd && indexed && !immediate && primitive == RSX_PRIMITIVE_TRIANGLES &&
-        state->shade_mode != CELL_GCM_FLAT && (u64)first + output_count <= 0x100000000ull) {
-        rsx_index_decode_be(s_raw_vertex_ids, index_data + (u64)first * index_size,
-            output_count, index_size, state->vertex_data_base_index, 1);
-    } else {
-        for (u32 i = 0; i < output_count; ++i) {
-            const u32 source = first + rsx_raw_vertex_source(primitive, i,
-                state->shade_mode == CELL_GCM_FLAT);
-            u32 vertex = source;
-            if (indexed) {
-                if (immediate) vertex = immediate[source];
-                else {
-                    const u8* p = index_data + (u64)source * index_size;
-                    vertex = index_size == 2 ? ((u32)p[0] << 8) | p[1]
-                        : ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
-                }
-                vertex = (vertex + state->vertex_data_base_index) & 0x000FFFFFu;
-            }
-            s_raw_vertex_ids[i] = vertex;
-        }
     }
     u32 capacity = MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset;
     const u32 converted_bytes = output_count * s_d3d.vp_upload_stride;
@@ -11756,32 +11863,150 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
     if (indexed_enabled < 0) {
         const char* setting = getenv("RSX_RAW_INDEXED");
         indexed_enabled = !setting || setting[0] != '0';
-        setting = getenv("RSX_RAW_UPLOAD_REUSE");
+        setting = ps3_opt_env("RSX_RAW_UPLOAD_REUSE");
         reuse_enabled = !setting || setting[0] != '0';
         setting = getenv("RSX_RAW_SHARED_BOUNDS");
         shared_bounds = setting && !strcmp(setting, "1");
-        setting = getenv("RSX_RAW_UPLOAD_ASSOC");
+        setting = ps3_opt_env("RSX_RAW_UPLOAD_ASSOC");
         associative_upload = setting && !strcmp(setting, "1");
     }
     u32* dense = s_raw_vertex_ids + output_count;
-    int prepared;
-    if (shared_bounds) {
-        prepared = rsx_raw_vertex_prepare_best(state, s_d3d.vp_upload_mask,
-            s_raw_vertex_ids, output_count, dense, capacity, cellGcmResolveLocated,
-            &plan, indexed_enabled, index_simd);
-    } else if (indexed_enabled && rsx_raw_vertex_indexed_prepare_simd(state,
-            s_d3d.vp_upload_mask, s_raw_vertex_ids, output_count, dense,
-            capacity, cellGcmResolveLocated, &plan, index_simd)) {
-        prepared = 2;
-    } else {
-        prepared = rsx_raw_vertex_prepare(state, s_d3d.vp_upload_mask, s_raw_vertex_ids,
-            output_count, capacity, cellGcmResolveLocated, &plan);
+    /* A preparation cache hit is independent of GPU packet residency. The
+     * first experiment covers only LOCAL vertex attributes and LOCAL indices:
+     * cellGcmResolveLocated(1, x) is localAddress+x, so the current local base
+     * plus exact state is a complete mapping key. MAIN mappings, restart and
+     * immediate indices retain the old path. Snapshot the index bytes BEFORE
+     * decoding on a miss so the cached plan describes exactly those bytes.
+     * Payload data is still checked/copied by rsx_raw_upload_reuse_mode. */
+    static int plan_cache_enabled = -1;
+    if (plan_cache_enabled < 0) {
+        const char* e = ps3_opt_env("RSX_RAW_PLAN_CACHE");
+        plan_cache_enabled = e && !strcmp(e, "1");
+    }
+    struct {
+        uintptr_t vm;
+        u32 local_base, mask, primitive, first, count, output_count, capacity;
+        u32 indexed, index_size, index_dma, index_offset, base_index, base_offset;
+        u32 frequency, shade, indexed_mode, shared_bounds, index_simd, primitive_simd;
+        rsx_vertex_attrib attribs[16];
+        float constants[16][4];
+    } plan_key;
+    const u8* cache_input = NULL;
+    size_t cache_input_bytes = 0;
+    int eligible = plan_cache_enabled && !restart && !immediate &&
+                   output_count <= RSX_RAW_PLAN_CACHE_MAX_IDS;
+    if (eligible) {
+        for (u32 a = 0; a < 16; ++a)
+            if ((s_d3d.vp_upload_mask & (1u << a)) && state->vertex_attribs[a].enabled &&
+                (state->vertex_attribs[a].offset & 0x80000000u)) eligible = 0;
+    }
+    if (eligible && indexed) {
+        const u32 used = primitive == RSX_PRIMITIVE_QUADS ? count / 4u * 4u : count;
+        const u64 bytes = (u64)used * index_size;
+        const u64 offset = (u64)first * index_size;
+        const u32 ea = cellGcmResolveLocated(1, state->index_array_offset);
+        if ((state->index_array_dma & 0xFu) != 0 || ea == 0xFFFFFFFFu ||
+            (u64)first + used > 0x100000000ull ||
+            bytes > sizeof(s_raw_plan_index_snapshot) ||
+            (u64)ea + offset + bytes > 0x100000000ull ||
+            index_data != vm_base + ea) eligible = 0;
+        else {
+            cache_input_bytes = (size_t)bytes;
+            memcpy(s_raw_plan_index_snapshot, index_data + offset, cache_input_bytes);
+            cache_input = s_raw_plan_index_snapshot;
+        }
+    }
+    int prepared = 0;
+    if (eligible) {
+        memset(&plan_key, 0, sizeof plan_key);
+        plan_key.vm = (uintptr_t)vm_base;
+        plan_key.local_base = cellGcmResolveLocated(1, 0);
+        plan_key.mask = s_d3d.vp_upload_mask;
+        plan_key.primitive = primitive; plan_key.first = first;
+        plan_key.count = count; plan_key.output_count = output_count; plan_key.capacity = capacity;
+        plan_key.indexed = indexed; plan_key.index_size = index_size;
+        plan_key.index_dma = state->index_array_dma; plan_key.index_offset = state->index_array_offset;
+        plan_key.base_index = state->vertex_data_base_index; plan_key.base_offset = state->vertex_data_base_offset;
+        plan_key.frequency = state->frequency_divider_op; plan_key.shade = state->shade_mode;
+        plan_key.indexed_mode = indexed_enabled; plan_key.shared_bounds = shared_bounds;
+        plan_key.index_simd = index_simd; plan_key.primitive_simd = primitive_simd;
+        memcpy(plan_key.attribs, state->vertex_attribs, sizeof plan_key.attribs);
+        memcpy(plan_key.constants, state->vertex_data4f, sizeof plan_key.constants);
+        ++s_perf_raw_plan_attempts;
+        prepared = rsx_raw_plan_cache_lookup(&s_raw_plan_cache, &plan_key, sizeof plan_key,
+            cache_input, cache_input_bytes, &plan, sizeof plan, s_raw_vertex_ids, dense, output_count);
+        if (prepared) ++s_perf_raw_plan_hits;
+    }
+    if (!prepared) {
+        if (restart) {
+            u32 emitted;
+            if (!rsx_raw_restart_expand(s_raw_restart_indices, count, marker, primitive,
+                    state->vertex_data_base_index, state->shade_mode == CELL_GCM_FLAT,
+                    s_raw_vertex_ids, output_count, &emitted) || emitted != output_count) {
+                return raw_reject(RAW_REJECT_RESTART,count);
+            }
+        } else if (primitive_simd && output_count >= 24 && !indexed) {
+            rsx_expand_sources(s_raw_vertex_ids, output_count, first, primitive,
+                state->shade_mode == CELL_GCM_FLAT, 1);
+        } else if (primitive_simd && output_count >= 24 && indexed && !immediate &&
+            (primitive != RSX_PRIMITIVE_TRIANGLES || state->shade_mode == CELL_GCM_FLAT) &&
+            (u64)first + count <= 0x100000000ull) {
+            /* All referenced source vertices are contiguous; decode each once.
+             * Truncated quads do not read their unused final one to three indices.
+             * The existing second-half dense scratch is large enough and is not
+             * needed by raw indexed preparation until after this gather. */
+            const u32 source_count = primitive == RSX_PRIMITIVE_QUADS ? count / 4 * 4 : count;
+            u32* source_ids = s_raw_vertex_ids + output_count;
+            rsx_index_decode_be(source_ids, (cache_input ? cache_input : index_data + (u64)first * index_size),
+                source_count, index_size, state->vertex_data_base_index, 1);
+            rsx_expand_sources(s_raw_vertex_ids, output_count, 0, primitive,
+                state->shade_mode == CELL_GCM_FLAT, 1);
+            for (u32 i = 0; i < output_count; ++i)
+                s_raw_vertex_ids[i] = source_ids[s_raw_vertex_ids[i]];
+        } else if (index_simd && indexed && !immediate && primitive == RSX_PRIMITIVE_TRIANGLES &&
+            state->shade_mode != CELL_GCM_FLAT && (u64)first + output_count <= 0x100000000ull) {
+            rsx_index_decode_be(s_raw_vertex_ids, (cache_input ? cache_input : index_data + (u64)first * index_size),
+                output_count, index_size, state->vertex_data_base_index, 1);
+        } else {
+            for (u32 i = 0; i < output_count; ++i) {
+                const u32 source = first + rsx_raw_vertex_source(primitive, i,
+                    state->shade_mode == CELL_GCM_FLAT);
+                u32 vertex = source;
+                if (indexed) {
+                    if (immediate) vertex = immediate[source];
+                    else {
+                        const u8* p = cache_input ? cache_input + (u64)(source - first) * index_size
+                            : index_data + (u64)source * index_size;
+                        vertex = index_size == 2 ? ((u32)p[0] << 8) | p[1]
+                            : ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+                    }
+                    vertex = (vertex + state->vertex_data_base_index) & 0x000FFFFFu;
+                }
+                s_raw_vertex_ids[i] = vertex;
+            }
+        }
+        if (shared_bounds) {
+            prepared = rsx_raw_vertex_prepare_best(state, s_d3d.vp_upload_mask,
+                s_raw_vertex_ids, output_count, dense, capacity, cellGcmResolveLocated,
+                &plan, indexed_enabled, index_simd);
+        } else if (indexed_enabled && rsx_raw_vertex_indexed_prepare_simd(state,
+                s_d3d.vp_upload_mask, s_raw_vertex_ids, output_count, dense,
+                capacity, cellGcmResolveLocated, &plan, index_simd)) {
+            prepared = 2;
+        } else {
+            prepared = rsx_raw_vertex_prepare(state, s_d3d.vp_upload_mask, s_raw_vertex_ids,
+                output_count, capacity, cellGcmResolveLocated, &plan);
+        }
+        if (eligible && prepared)
+            rsx_raw_plan_cache_store(&s_raw_plan_cache, &plan_key, sizeof plan_key,
+                cache_input, cache_input_bytes, &plan, sizeof plan, s_raw_vertex_ids, dense,
+                output_count, prepared == 2 ? plan.header[1] : 0u, prepared);
     }
     const int native_indexed = prepared == 2;
     if (native_indexed) *index_offset = plan.bytes;
     if (!prepared) {
         if (perf_on()) s_perf_vtx += perf_now() - start;
-        ++s_perf_raw_reject[RAW_REJECT_PLAN]; return 0;
+        return raw_reject(RAW_REJECT_PLAN,count);
     }
     const u32 packet_bytes = plan.bytes + (native_indexed ? ((output_count * 4u + 15u) & ~15u) : 0u);
     u8* destination = (u8*)s_d3d.vp_vb_mapped +
@@ -12340,7 +12565,7 @@ static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
     extern u32 cellGcmResolveLocated(int, u32);
     static int preflight = -1;
     if (preflight < 0) {
-        const char* e = getenv("RSX_RAW_COALESCE_PREFLIGHT");
+        const char* e = ps3_opt_env("RSX_RAW_COALESCE_PREFLIGHT");
         preflight = e && !strcmp(e, "1");
     }
     /* Every early condition is required again by the original raw draw.
@@ -12394,7 +12619,7 @@ static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
 
 static int d3d12_raw_coalesce_enabled(void)
 {
-    const char* e = getenv("RSX_RAW_COALESCE");
+    const char* e = ps3_opt_env("RSX_RAW_COALESCE");
     const char* raw = getenv("RSX_GPU_VERTEX_FETCH");
     if (!e || strcmp(e, "1") || (raw && raw[0] == '0')) return 0;
     /* These diagnostics depend on original draw boundaries. The general
@@ -12667,15 +12892,15 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     const char* raw_cache_slots = getenv("RSX_RAW_UPLOAD_CACHE_SLOTS");
     const u32 raw_slots = raw_cache_slots && !strcmp(raw_cache_slots, "64") ? 64u :
         raw_cache_slots && !strcmp(raw_cache_slots, "32") ? 32u : 16u;
-    const char* persistent = getenv("RSX_RAW_UPLOAD_PERSISTENT");
+    const char* persistent = ps3_opt_env("RSX_RAW_UPLOAD_PERSISTENT");
     /* The diagnostic triangle writes outside the ordinary upload cursor. */
     s_raw_upload_persistent = persistent && !strcmp(persistent, "1") && !getenv("VP_TESTTRI");
     rsx_raw_upload_configure(&s_raw_upload_cache[0], raw_slots);
     if (s_raw_upload_persistent) rsx_raw_upload_configure(&s_raw_upload_cache[1], raw_slots);
     else rsx_raw_upload_destroy(&s_raw_upload_cache[1]);
-    const char* srv_sparse_reset = getenv("RSX_D3D12_SRV_SPARSE_RESET");
-    const char* srv_table_index = getenv("RSX_D3D12_SRV_TABLE_INDEX");
-    const char* srv_batch_pinset = getenv("RSX_D3D12_SRV_BATCH_PINSET");
+    const char* srv_sparse_reset = ps3_opt_env("RSX_D3D12_SRV_SPARSE_RESET");
+    const char* srv_table_index = ps3_opt_env("RSX_D3D12_SRV_TABLE_INDEX");
+    const char* srv_batch_pinset = ps3_opt_env("RSX_D3D12_SRV_BATCH_PINSET");
     s_srv_cache.batch_pinset = srv_batch_pinset && !strcmp(srv_batch_pinset, "1");
     rsx_d3d12_srv_cache_configure(&s_srv_cache, srv_sparse_reset && !strcmp(srv_sparse_reset, "1"));
     rsx_d3d12_srv_table_configure(&s_srv_tables, srv_table_index && !strcmp(srv_table_index, "1"));
@@ -12760,6 +12985,7 @@ void rsx_d3d12_backend_shutdown(void)
     rsx_vertex_workers_stop();
     rsx_raw_upload_destroy(&s_raw_upload_cache[0]);
     rsx_raw_upload_destroy(&s_raw_upload_cache[1]);
+    rsx_raw_plan_cache_destroy(&s_raw_plan_cache);
     free(s_raw_vertex_ids);
     s_raw_vertex_ids = NULL; s_raw_vertex_id_capacity = 0;
     free(s_raw_restart_indices);
@@ -12785,7 +13011,11 @@ void rsx_d3d12_backend_shutdown(void)
     srv_batch_reset();
     rsx_d3d12_srv_cache_shutdown(&s_srv_cache);
 
-    /* Release D3D12 resources */
+    /* Release D3D12 resources, including persistently mapped VP buffers.
+     * wait_for_gpu above drains their last parity before release. */
+    d3d12_release_mapped_vp_upload(&s_d3d.vp_vb, &s_d3d.vp_vb_mapped);
+    d3d12_release_mapped_vp_upload(&s_d3d.vp_cb, &s_d3d.vp_cb_mapped);
+    d3d12_release_mapped_vp_upload(&s_d3d.vp_fpcb, &s_d3d.vp_fpcb_mapped);
     for (int i = 0; i < MAX_OFF_RTS; ++i) {
         OffRT* r = &s_d3d.off_rt[i];
         if (r->feedback) r->feedback->lpVtbl->Release(r->feedback);

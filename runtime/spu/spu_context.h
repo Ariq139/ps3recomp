@@ -707,10 +707,16 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t 
     g_spu_ls_rdiag = g_spu_ls_probe || spu_ls_wws_probe_on() || g_spu_ls_watch_n != 0;
 }
 
+/* Upstream #841: build-time opt-out for lifted TUs only. This removes
+ * diagnostic probes, not bounds masking, endian conversion or residency
+ * verification. Keep enabled in diagnostic/SMC investigation builds. */
+#ifndef SPU_LS_PROBES
+#define SPU_LS_PROBES 1
+#endif
 static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 {
     u128 v;
-    if (__builtin_expect(g_spu_ls_rdiag != 0, 0))
+    if (SPU_LS_PROBES && __builtin_expect(g_spu_ls_rdiag != 0, 0))
         spu_ls_read_diag(ctx, lsa);
     lsa &= SPU_LS_MASK & ~0xFu;
     const uint8_t* p = &ctx->ls[lsa];
@@ -831,8 +837,37 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
         p[i*4 + 3] = (uint8_t)w;
     }
 #endif
-    if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
+    if (SPU_LS_PROBES && __builtin_expect(g_spu_ls_wdiag != 0, 0))
         spu_ls_write_diag(ctx, lsa, val);
+}
+
+/* Only private host-job LS is eligible; raw SPU/peer/policy LS can
+ * change outside the generated instruction sequence. */
+static inline int spu_private_job_ls(const spu_context* ctx)
+{
+    return ctx->spurs_job_services && !ctx->policy_mode &&
+        !ctx->spu_group_id && ctx->ls==ctx->ls_store;
+}
+static inline int spu_ls_forward_allowed(const spu_context* ctx)
+{
+    /* With probes compiled out, these accesses cannot produce diagnostics.
+     * The shared gates may still be -1 (uninitialized), or used by other
+     * translation units which retain probes. Never mutate them here. */
+    return spu_private_job_ls(ctx) && !ctx->int_enable &&
+        (!SPU_LS_PROBES || (g_spu_ls_rdiag==0 && g_spu_ls_wdiag==0));
+}
+static inline int spu_mfc_setup_fast_allowed(const spu_context* ctx)
+{
+    if (!spu_private_job_ls(ctx) || ctx->int_enable) return 0;
+    static int hist=-1;
+    int armed=__atomic_load_n(&hist,__ATOMIC_RELAXED);
+    if (armed<0) {
+        armed=getenv("SPU_CHHIST")!=0;
+        __atomic_store_n(&hist,armed,__ATOMIC_RELAXED);
+    }
+    /* spu_wrch's group-stop check is a no-op for a group-less host job.
+     * The command itself always goes through the original spu_wrch. */
+    return !armed;
 }
 
 /* ---------------------------------------------------------------------------

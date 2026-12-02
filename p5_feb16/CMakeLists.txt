@@ -78,9 +78,10 @@ message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 # imported one arrives without SDL2, pthreads, the Metal frameworks or the
 # Winsock/XInput imports -- the link then fails on every platform for a
 # different reason. add_subdirectory hands all of that over with the target.
-# Default on for P5's overlapping SPURS images; keep an explicit A/B opt-out.
-option(PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
-    "Retain colliding SPU registry cache entries in a victim table" ON)
+# Preserve the existing P5 victim-cache default without creating a separate
+# cache option; explicit legacy overrides still take precedence.
+include("${PS3RECOMP_DIR}/cmake/PS3RecompOptimization.cmake")
+set(_ps3_p5_victim_default ON)
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk"
                  EXCLUDE_FROM_ALL)
 
@@ -331,10 +332,17 @@ if(LIBSRE_SPU_SOURCES)
     endif()
 endif()
 
-# The helper header already has exact AVX2 arithmetic/shuffle paths, but the
-# lifted files do not inherit the SDK runtime's private SIMD flags. Keep the
-# portable default and allow a local AVX2 build without rebuilding PPU units.
-option(P5_SPU_AVX2 "Use AVX2 helpers in lifted SPU code (requires an AVX2 host)" OFF)
+# Keep lifted ISA selection independent of the CPU optimization profile.
+# The old AVX2 boolean is accepted only as a LEGACY-mode override.
+# Diagnostics remain a separate source-scoped control, before transforms.
+ps3recomp_lifted_ls_probes(${SPU_SOURCES} ${LIBSRE_SPU_SOURCES})
+ps3recomp_select_spu_simd(ON)
+ps3recomp_optimization_value(P5_SPU_TRUNC_BITS "${PS3RECOMP_OPTIMIZE}")
+if(P5_SPU_TRUNC_BITS)
+    foreach(P5_VECTOR_SOURCE IN LISTS SPU_SOURCES LIBSRE_SPU_SOURCES)
+        set_property(SOURCE ${P5_VECTOR_SOURCE} APPEND PROPERTY COMPILE_DEFINITIONS SPU_FAST_TRUNC_BITS=1)
+    endforeach()
+endif()
 if(P5_SPU_AVX2)
     if(MSVC)
         set(P5_SPU_VECTOR_FLAGS /arch:AVX2)
@@ -351,10 +359,16 @@ endif()
 # override any setting by exporting its environment variable, including "0".
 option(P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS
     "Enable reviewed SPURS/RSX cache paths by default in the P5 runner" ON)
+mark_as_advanced(P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS)
 if(P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS)
     target_compile_definitions(${PROJECT_NAME} PRIVATE
         PS3RECOMP_P5_HOST_OPTIMIZATION_DEFAULTS=1)
 endif()
+
+# Set flags before source-pinned native transforms and AUTO variants copy
+# the source properties. No target-wide fast-math or host-specific ISA flags.
+include("${PS3RECOMP_DIR}/cmake/PS3RecompSPUHotBuild.cmake")
+ps3recomp_spu_hot_build(${PROJECT_NAME} ${SPU_LIFTED} ${LIBSRE_SPU_SOURCES})
 
 # This image/function has been replayed against a real input/output capture.
 # Only the build-cache copy is transformed; OFF compiles the original lift.
@@ -371,10 +385,8 @@ endif()
 # The first two pure geometry loops in the main SPU function can be tested
 # independently. CAPTURE preserves reference execution; NATIVE uses the guarded
 # register-promoted helper after its real captured state has passed replay.
-set(P5_SPU_MAIN40_LOOP_MODE "OFF" CACHE STRING "Main SPU geometry loop: OFF, CAPTURE, NATIVE")
-set_property(CACHE P5_SPU_MAIN40_LOOP_MODE PROPERTY STRINGS OFF CAPTURE NATIVE)
-set(P5_SPU_MAIN40_LOOP2_MODE "OFF" CACHE STRING "Second main SPU geometry loop: OFF, CAPTURE, NATIVE")
-set_property(CACHE P5_SPU_MAIN40_LOOP2_MODE PROPERTY STRINGS OFF CAPTURE NATIVE)
+include("${PS3RECOMP_DIR}/cmake/PS3RecompLoopOptions.cmake")
+ps3recomp_geometry_loop_options()
 if(PORT_ENABLE_SPU AND (NOT P5_SPU_MAIN40_LOOP_MODE STREQUAL "OFF" OR
                         NOT P5_SPU_MAIN40_LOOP2_MODE STREQUAL "OFF"))
     set(P5_MAIN40_INPUT "${SPU_DIR}/spu_job_A96F7BFCEB376D57/spu_recomp.c")
@@ -393,6 +405,19 @@ if(PORT_ENABLE_SPU AND (NOT P5_SPU_MAIN40_LOOP_MODE STREQUAL "OFF" OR
             p5_job_A96F7BFC_spu_func_00000040 0x2DFC 0x2E00 0x3AD0
             "${P5_SPU_MAIN40_LOOP2_MODE}")
     endif()
+endif()
+
+# Additional verified loops, one selected source per manifest entry. Apply
+# before the optional dual build so each ISA variant sees the same transform.
+set(P5_SPU_VERIFIED_LOOP_MANIFEST "" CACHE FILEPATH "JSON list of captured SPU loop experiments")
+if(P5_SPU_VERIFIED_LOOP_MANIFEST OR P5_SPU_SIMD_MODE STREQUAL "AUTO")
+    include("${PS3RECOMP_DIR}/cmake/PS3RecompSPUExperiments.cmake")
+endif()
+if(P5_SPU_VERIFIED_LOOP_MANIFEST)
+    ps3recomp_verified_spu_loops(${PROJECT_NAME} "${P5_SPU_VERIFIED_LOOP_MANIFEST}")
+endif()
+if(P5_SPU_SIMD_MODE STREQUAL "AUTO")
+    ps3recomp_spu_multiversion(${PROJECT_NAME})
 endif()
 
 target_include_directories(${PROJECT_NAME} PRIVATE

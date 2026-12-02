@@ -20,6 +20,8 @@
 #include "spu_coherency.h"
 #include "spu_coh_bitmap.h"
 #include "spu_dma_put_runs.h"
+#include "spu_dma_list_runs.h"
+#include "spu_dma_poll_wait.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -478,9 +480,176 @@ static MFC_DIAG_COLD void mfc_diag_submit_hist(spu_context* spu, uint32_t lsa, u
 
 #undef MFC_DIAG_COLD
 
+/* One coherent PUT implementation shared by the original path and the
+ * opt-in ordinary-memory path. Preserve both scans, issuer exclusion and
+ * the lockguard. The caller still performs the existing PUT notification. */
+static inline void mfc_copy_put(spu_context* spu,uint32_t ea,uint8_t* ea_ptr,
+                                const uint8_t* ls_ptr,uint32_t size)
+{
+    extern void spu_lockguard_check(spu_context*,uint32_t,const uint8_t*,uint32_t,const char*);
+    spu_lockguard_check(spu, ea, (const uint8_t*)ls_ptr, size, "PUT");
+    uint32_t a0 = ea & ~127u;
+    uint32_t a1 = (ea + size - 1u) & ~127u;
+    const int span_reserved = spu_coh_next_reserved(a0, a1) != UINT32_MAX;
+    /* Lines the unlocked pass left for the locked one: a 16 KiB
+     * transfer spans at most 129 lines. */
+    uint64_t locked_lines[3] = {0, 0, 0};
+    if (span_reserved && a0 != a1 && ((a1 - a0) >> 7) < 64u * 3u) {
+        static int put_runs_mode = -1;
+        int put_runs = __atomic_load_n(&put_runs_mode, __ATOMIC_RELAXED);
+        if (put_runs < 0) {
+            const char* e = getenv("SPU_DMA_COALESCE_PUT_RUNS");
+            put_runs = e && !strcmp(e, "1");
+            __atomic_store_n(&put_runs_mode, put_runs, __ATOMIC_RELAXED);
+        }
+        if (put_runs) {
+            spu_put_copy_runs(ea_ptr, ls_ptr, ea, size, locked_lines);
+            spu_lockline_lock();
+            spu_put_finish_runs(ea_ptr, ls_ptr, ea, size, locked_lines, spu);
+            spu_lockline_unlock();
+        } else {
+            const uint32_t ea32 = ea;
+            uint32_t i = 0;
+            for (uint32_t a = a0; ; a += 128u, i++) {
+                const uint32_t lo = a > ea32 ? a - ea32 : 0u;
+                const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
+                if (spu_coh_is_reserved(a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
+                else memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
+                if (a == a1) break;
+            }
+            spu_lockline_lock();
+            i = 0;
+            for (uint32_t a = a0; ; a += 128u, i++) {
+                const uint32_t lo = a > ea32 ? a - ea32 : 0u;
+                const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
+                if ((locked_lines[i >> 6] >> (i & 63u)) & 1u) {
+                    memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
+                    spu_coh_notify_write_except(a, spu);
+                } else if (spu_coh_is_reserved(a)) {
+                    spu_coh_notify_write_except(a, spu);   /* reserved after its copy */
+                }
+                if (a == a1) break;
+            }
+            spu_lockline_unlock();
+        }
+    } else if (span_reserved) {
+        spu_lockline_lock();
+        memcpy(ea_ptr, ls_ptr, size);
+        for (uint32_t a = a0; ; a += 128u) {
+            if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
+            if (a == a1) break;
+        }
+        spu_lockline_unlock();
+    } else {
+        memcpy(ea_ptr, ls_ptr, size);
+        /* Fresh scan: never recopy a line already written unlocked.
+         * Resume after each notification rather than carrying a bitmap
+         * byte snapshot across the lock/unlock boundary. */
+        uint32_t a = spu_coh_next_reserved(a0, a1);
+        while (a != UINT32_MAX) {
+            spu_lockline_lock();
+            spu_coh_notify_write_except(a, spu);
+            spu_lockline_unlock();
+            if (a == a1) break; /* also avoids wrap at 0xffffff80 */
+            a = spu_coh_next_reserved(a + 128u, a1);
+        }
+    }
+}
+
+static inline void mfc_publish_put(uint32_t ea,uint32_t size)
+{
+    extern void (*g_spu_put_hook)(uint32_t ea,uint32_t size);
+    if (g_spu_put_hook) g_spu_put_hook(ea,size);
+}
+
+/* Initial fast candidates: explicitly selected captured job images
+ * (0x5000..0x5fff), private host-job LS, exact plain GET/PUT, ordinary RAM.
+ * No atomics, lists, class bits, peer LS, title-specific null-DMA repairs,
+ * or transfer diagnostics bypassed. mfc_submit still owns tag completion. */
+static inline int mfc_fast_image(void)
+{
+    static int cached=-2;
+    int id=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+    if (id!=-2) return id;
+    id=-1;
+#ifndef SPU_DMA_LOG
+    const char* e=getenv("SPU_DMA_FAST_IMAGE");
+    if (e && *e) {
+        char* end=0;
+        unsigned long n=strtoul(e,&end,0);
+        if (end && !*end && n>=0x5000u && n<=0x5fffu) id=(int)n;
+    }
+    if (mfc_diag_mask() ||
+        getenv("SPU_SPURS_LOAD_TRACE") || getenv("PS3RECOMP_SPU_PUT_WATCH") ||
+        getenv("SPU_DMA_LAX") || getenv("SPU_DMA_SKIP_DUMP") ||
+        getenv("SPU_STACKEA_WATCH") || getenv("SPU_DMATRACE_ALL") ||
+        getenv("YDKJ_DMA_IMG") || getenv("SPU_DUMP_GET") ||
+        getenv("SPU_DSP_IMAGE_EA") || getenv("LBP_SKIP_NULL_DMA") ||
+        getenv("SPU_OVL_DIAG") || getenv("SPU_SMC_WATCH") ||
+        getenv("SPU_POISON_DMA_WATCH")) id=-1;
+#endif
+    __atomic_store_n(&cached,id,__ATOMIC_RELEASE);
+    return id;
+}
+
+static inline int mfc_fast_eligible(spu_context* spu,uint32_t lsa,uint64_t ea,
+                                    uint32_t size,uint32_t cmd)
+{
+    const int image=mfc_fast_image();
+    if (image<0 || spu->image_id!=image || !spu->spurs_job_services ||
+        spu->policy_mode || spu->spu_group_id || spu->ls!=spu->ls_store ||
+        (cmd!=MFC_GET_CMD && cmd!=MFC_PUT_CMD) ||
+        size<16u || size>MFC_MAX_DMA_SIZE || (size&15u) ||
+        ea<0x10000u || ea+size<ea || ea+size>0x10000000ull ||
+        ((lsa^(uint32_t)ea)&15u)) return 0;
+    lsa &= SPU_LS_MASK;
+    if (size>SPU_LS_SIZE-lsa) return 0;
+    /* Keep dynamic diagnostics and the existing VM accessibility check. */
+    extern uint32_t g_barrier_sync_watch;
+    int nwatch=0;
+    (void)spu_ls_watch_list(&nwatch);
+    if (nwatch || g_barrier_sync_watch || !mfc_ea_range_committed(ea,size)) return 0;
+    return 1;
+}
+
+static inline int mfc_try_fast_transfer(spu_context* spu,uint32_t lsa,uint64_t ea,
+                                        uint32_t size,uint32_t cmd)
+{
+    if (!mfc_fast_eligible(spu,lsa,ea,size,cmd)) return 0;
+    lsa &= SPU_LS_MASK;
+    uint8_t* ls_ptr=spu->ls+lsa;
+    uint8_t* ea_ptr=vm_base+(uint32_t)ea;
+    if (cmd==MFC_GET_CMD) {
+        memcpy(ls_ptr,ea_ptr,size);
+        /* Required even for ordinary RAM: invalidate/recognize resident code. */
+        extern void spu_overlay_note_get(spu_context*,uint32_t,const uint8_t*,uint32_t);
+        spu_overlay_note_get(spu,(uint32_t)ea,ls_ptr,size);
+    } else {
+        mfc_copy_put(spu,(uint32_t)ea,ea_ptr,ls_ptr,size);
+        mfc_publish_put((uint32_t)ea,size);
+    }
+    static int profile=-1;
+    int enabled=__atomic_load_n(&profile,__ATOMIC_RELAXED);
+    if (enabled<0) {
+        const char* e=getenv("SPU_DMA_FAST_STATS");
+        enabled=e && !strcmp(e,"1");
+        __atomic_store_n(&profile,enabled,__ATOMIC_RELAXED);
+    }
+    if (enabled) {
+        static SPU_THREAD_LOCAL uint64_t gets,puts,bytes;
+        if (cmd==MFC_GET_CMD) ++gets; else ++puts;
+        bytes+=size;
+        if ((gets+puts)%4096u==0)
+            fprintf(stderr,"[dma-fast] img=%d gets=%llu puts=%llu bytes=%llu (thread cumulative)\n",
+                spu->image_id,(unsigned long long)gets,(unsigned long long)puts,(unsigned long long)bytes);
+    }
+    return 1;
+}
+
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
+    if (mfc_try_fast_transfer(spu,lsa,ea,size,cmd)) return 0;
     /* SPU_SPURS_LOAD_TRACE=1: capture the actual MFC operands and payload for
      * the kernel's dynamic workload fetch into LS 0xA00. The workload
      * descriptor at LS 0x3FFE0 can be valid while this second GET still uses
@@ -893,81 +1062,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
          * reserved between the scan and the end of the copy. That peer's
          * snapshot may be torn, so it gets its event and loses its reservation
          * rather than committing against a line it never saw whole. */
-        {
-            extern int  spu_coh_is_reserved(uint32_t);
-            extern void spu_coh_notify_write(uint32_t);
-            extern void spu_coh_notify_write_except(uint32_t, const void*);
-            extern void spu_lockline_lock(void);
-            extern void spu_lockline_unlock(void);
-            extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
-            spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
-            uint32_t a0 = (uint32_t)ea & ~127u;
-            uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
-            const int span_reserved = spu_coh_next_reserved(a0, a1) != UINT32_MAX;
-            /* Lines the unlocked pass left for the locked one: a 16 KiB
-             * transfer spans at most 129 lines. */
-            uint64_t locked_lines[3] = {0, 0, 0};
-            if (span_reserved && a0 != a1 && ((a1 - a0) >> 7) < 64u * 3u) {
-                static int put_runs_mode = -1;
-                int put_runs = __atomic_load_n(&put_runs_mode, __ATOMIC_RELAXED);
-                if (put_runs < 0) {
-                    const char* e = getenv("SPU_DMA_COALESCE_PUT_RUNS");
-                    put_runs = e && !strcmp(e, "1");
-                    __atomic_store_n(&put_runs_mode, put_runs, __ATOMIC_RELAXED);
-                }
-                if (put_runs) {
-                    spu_put_copy_runs(ea_ptr, ls_ptr, (uint32_t)ea, size, locked_lines);
-                    spu_lockline_lock();
-                    spu_put_finish_runs(ea_ptr, ls_ptr, (uint32_t)ea, size, locked_lines, spu);
-                    spu_lockline_unlock();
-                } else {
-                    const uint32_t ea32 = (uint32_t)ea;
-                    uint32_t i = 0;
-                    for (uint32_t a = a0; ; a += 128u, i++) {
-                        const uint32_t lo = a > ea32 ? a - ea32 : 0u;
-                        const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
-                        if (spu_coh_is_reserved(a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
-                        else memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
-                        if (a == a1) break;
-                    }
-                    spu_lockline_lock();
-                    i = 0;
-                    for (uint32_t a = a0; ; a += 128u, i++) {
-                        const uint32_t lo = a > ea32 ? a - ea32 : 0u;
-                        const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
-                        if ((locked_lines[i >> 6] >> (i & 63u)) & 1u) {
-                            memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
-                            spu_coh_notify_write_except(a, spu);
-                        } else if (spu_coh_is_reserved(a)) {
-                            spu_coh_notify_write_except(a, spu);   /* reserved after its copy */
-                        }
-                        if (a == a1) break;
-                    }
-                    spu_lockline_unlock();
-                }
-            } else if (span_reserved) {
-                spu_lockline_lock();
-                memcpy(ea_ptr, ls_ptr, size);
-                for (uint32_t a = a0; ; a += 128u) {
-                    if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
-                    if (a == a1) break;
-                }
-                spu_lockline_unlock();
-            } else {
-                memcpy(ea_ptr, ls_ptr, size);
-                /* Fresh scan: never recopy a line already written unlocked.
-                 * Resume after each notification rather than carrying a bitmap
-                 * byte snapshot across the lock/unlock boundary. */
-                uint32_t a = spu_coh_next_reserved(a0, a1);
-                while (a != UINT32_MAX) {
-                    spu_lockline_lock();
-                    spu_coh_notify_write_except(a, spu);
-                    spu_lockline_unlock();
-                    if (a == a1) break; /* also avoids wrap at 0xffffff80 */
-                    a = spu_coh_next_reserved(a + 128u, a1);
-                }
-            }
-        }
+        mfc_copy_put(spu,(uint32_t)ea,ea_ptr,ls_ptr,size);
         /* Tell whoever is listening where this PUT landed.
          *
          * A title whose SPUs build the RSX command stream never tells libgcm
@@ -975,8 +1070,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
          * else -- so the DMA that writes it is the only evidence of which
          * buffer the RSX is actually bound to. The GCM layer installs this to
          * find the pushbuffer; NULL for every title that does not. */
-        { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
-          if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
+        mfc_publish_put((uint32_t)ea,size);
         /* Bink sync-area watch (armed by the PPU barrier probe): log SPU PUTs
          * that touch the per-SPU lane counters. */
         { extern uint32_t g_barrier_sync_watch;
@@ -1036,12 +1130,85 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
  * SPU event 0x2 (MFC DMA list stall-and-notify) and returns -- the WWS
  * jobmanager's interrupt handler processes the arrived portion and writes
  * MFC_WrListStallAck to resume the rest (mfc_list_stall_ack below). */
+/* Explicitly selected private host-job image only. The fast-image contract
+ * requires the caller to synchronize payloads and not expose the LS to peers
+ * while the list runs. Keep PUTs, barriers/fences, and diagnostics scalar.
+ * A single copy is followed by the ORIGINAL per-element overlay hooks in
+ * order: passing the combined byte count would change signature recognition. */
+static inline int mfc_list_runs_enabled(void)
+{
+    static int cached = -1;
+    int enabled = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (enabled < 0) {
+        const char* e = getenv("SPU_DMA_LIST_RUNS");
+        /* The selected private image is already an explicit fast-path
+         * opt-in. Its list runs follow that choice unless independently
+         * disabled. Never infer an image ID from an umbrella flag. */
+        enabled = (!e || !strcmp(e, "1")) && mfc_fast_image() >= 0 &&
+            !getenv("SPU_DUMP_OVL") &&
+            !getenv("SPU_DMA_FAST_STATS") && !getenv("SPU_WATCHEA") &&
+            !getenv("SPU_WATCHLSA");
+        __atomic_store_n(&cached, enabled, __ATOMIC_RELEASE);
+    }
+    return enabled;
+}
+
+static inline unsigned mfc_try_list_get_run(spu_context* spu, uint32_t el,
+        uint32_t remaining, uint32_t dest_lsa, uint64_t ea_base,
+        uint32_t base_cmd, uint32_t* next_lsa)
+{
+    if (!mfc_list_runs_enabled() || base_cmd != MFC_GET_CMD || (ea_base >> 32) ||
+        mfc_fast_image() != spu->image_id || spu->image_id < 0x5000 ||
+        !spu->spurs_job_services || spu->policy_mode || spu->spu_group_id ||
+        spu->ls != spu->ls_store) return 0;
+    spu_dma_list_run run;
+    unsigned count = spu_dma_plan_get_run(spu->ls, SPU_LS_SIZE, el,
+                                          remaining, dest_lsa, &run);
+    if (!count || !mfc_fast_eligible(spu,run.lsa,run.ea,run.bytes,base_cmd))
+        return 0;
+    /* Each planned entry is valid and in the first entry's 64 KiB VM
+     * commitment-cache region. No skipped per-element commitment failure.
+     * The planner excludes LS wrap and all remaining descriptor overlap. */
+    memcpy(spu->ls + run.lsa, vm_base + run.ea, run.bytes);
+    extern void spu_overlay_note_get(spu_context*,uint32_t,const uint8_t*,uint32_t);
+    uint32_t offset = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        spu_overlay_note_get(spu, run.ea + offset, spu->ls + run.lsa + offset,
+                             run.sizes[i]);
+        offset += run.sizes[i];
+    }
+    *next_lsa = run.lsa + run.bytes;
+    static int profile = -1;
+    int stats = __atomic_load_n(&profile, __ATOMIC_RELAXED);
+    if (stats < 0) {
+        const char* e = getenv("SPU_DMA_LIST_STATS");
+        stats = e && !strcmp(e, "1");
+        __atomic_store_n(&profile, stats, __ATOMIC_RELAXED);
+    }
+    if (stats) {
+        static SPU_THREAD_LOCAL uint64_t runs, elements, bytes;
+        ++runs; elements += count; bytes += run.bytes;
+        if ((runs & 1023u) == 0)
+            fprintf(stderr, "[dma-list-runs] img=%d runs=%llu elements=%llu bytes=%llu (thread cumulative)\n",
+                spu->image_id, (unsigned long long)runs,
+                (unsigned long long)elements, (unsigned long long)bytes);
+    }
+    return count;
+}
+
 static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
+    const int runs = base_cmd == MFC_GET_CMD && mfc_list_runs_enabled() &&
+                     mfc_fast_image() == spu->image_id;
     for (uint32_t i = 0; i < num_left; i++) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
+        if (runs && num_left - i >= 2u) {
+            unsigned count = mfc_try_list_get_run(spu, el, num_left - i,
+                                         dest_lsa, ea_base, base_cmd, &dest_lsa);
+            if (count) { i += count - 1u; continue; }
+        }
         uint32_t size_and_flags = spu_ls_read32(spu, el);
         uint32_t eal = spu_ls_read32(spu, el + 4);
 
@@ -1552,7 +1719,18 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
                * SPU_DMA_REPEAT_BACKOFF_MS (default 2) of an episode, where a
                * healthy wait ends, and back off 1 ms per repeat after that. */
               else if (now - s_since < s_backoff_ms) SwitchToThread();
-              else Sleep(1);
+              else {
+                  static int wake=-1;
+                  int enabled=__atomic_load_n(&wake,__ATOMIC_RELAXED);
+                  if (enabled<0) {
+                      const char* e=getenv("SPU_DMA_POLL_WAKE");
+                      enabled=e && !strcmp(e,"1");
+                      __atomic_store_n(&wake,enabled,__ATOMIC_RELAXED);
+                  }
+                  if (enabled && spu_dma_poll_range(ea,lsa,size,cmd))
+                      (void)spu_dma_poll_wait_hint((uint32_t)ea);
+                  else Sleep(1);
+              }
           }
       } else {
           if (s_log && s_rep >= s_limit) spu_dma_repeat_log_end(spu, s_last_ea, s_last_lsa, s_rep, s_log);

@@ -118,9 +118,18 @@ static inline void spu_lockline_relax(void)
 }
 static void spu_lockline_lock_impl(void)
 {
-    if (!pthread_mutex_trylock(&g_lockline)) return;
+    if (__builtin_expect(!pthread_mutex_trylock(&g_lockline), 1)) return;
+    unsigned backoff = 16;
+#if defined(PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK) && PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK
+    /* Upstream #889: three short retries before starting the timed spin.
+     * The total spin may be slightly longer than the original 20us budget. */
+    for (; backoff <= 64u; backoff *= 2u) {
+        for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
+        if (!pthread_mutex_trylock(&g_lockline)) return;
+    }
+#endif
     const uint64_t give_up = spu_lockline_now_ns() + 20000u;
-    for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
+    for (;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
         for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
         if (!pthread_mutex_trylock(&g_lockline)) return;
         if (spu_lockline_now_ns() >= give_up) break;
