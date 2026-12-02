@@ -350,17 +350,17 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
 }
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
-                              uint32_t guest_stub, void* caller_ra);
+                              uint32_t guest_function, uint32_t guest_pc, void* caller_ra);
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
-    ps3_hle_call_impl(nid, ctx, false, 0, __builtin_return_address(0));
+    ps3_hle_call_impl(nid, ctx, false, 0, 0, __builtin_return_address(0));
 }
-extern "C" void ps3_hle_call_at(uint32_t nid, ppu_context* ctx, uint32_t guest_stub)
+extern "C" void ps3_hle_call_at(uint32_t nid, ppu_context* ctx, uint32_t guest_function, uint32_t guest_pc)
 {
-    ps3_hle_call_impl(nid, ctx, true, guest_stub, __builtin_return_address(0));
+    ps3_hle_call_impl(nid, ctx, true, guest_function, guest_pc, nullptr);
 }
 static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
-                              uint32_t guest_stub, void* caller_ra)
+                              uint32_t guest_function, uint32_t guest_pc, void* caller_ra)
 {
     if (const hle_fast_fn f = hle_fast(nid)) {
         /* The lifted import stub does not save r2, but its caller still runs
@@ -438,7 +438,7 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
         return;
     }
     /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
-    ppu_prof_stamp(ctx, known ? guest_stub : ppu_prof_resolve_host(caller_ra));
+    ppu_prof_stamp(ctx, known ? guest_function : ppu_prof_resolve_host(caller_ra));
     g_last_hle_nid = nid;
     /* Stamp the NAME here too, not only where a handler is found below.
      *
@@ -460,6 +460,7 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
     if (s_trace == -2) { const char* e = getenv("PS3_HLE_TRACE"); s_trace = e ? atoi(e) : 0; }
     if (s_trace > 0) {
         s_trace--;
+        if (known) fprintf(stderr, "[hle-site] function=%08X pc=%08X\n", guest_function, guest_pc);
         fprintf(stderr, "[HLETRACE] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X lr=0x%08X\n",
                 nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
                 (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);

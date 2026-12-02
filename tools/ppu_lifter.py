@@ -610,10 +610,12 @@ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target);
  * pointer table the recomp never fills). See --hle-stubs. */
 extern "C" void ps3_hle_call(unsigned int nid, ppu_context* ctx);
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
-extern "C" void ps3_hle_call_at(unsigned int nid, ppu_context* ctx, uint32_t stub);
-#define PPU_HLE_CALL_AT(nid, ctx, stub) ps3_hle_call_at(nid, ctx, stub)
+extern "C" void ps3_hle_call_at(unsigned int nid, ppu_context* ctx, uint32_t guest_function, uint32_t guest_pc);
+/* Only direct BL/BLA to a strong, known import stub uses this. The
+ * unmodified stub remains registered for indirect calls and legacy builds. */
+#define PPU_HLE_DIRECT_AT(stub, nid, ctx, fn, pc) ps3_hle_call_at(nid, ctx, fn, pc)
 #else
-#define PPU_HLE_CALL_AT(nid, ctx, stub) ps3_hle_call(nid, ctx)
+#define PPU_HLE_DIRECT_AT(stub, nid, ctx, fn, pc) stub(ctx)
 #endif
 
 /* Trampoline function pointer for cross-fragment branches (TLS).
@@ -697,7 +699,7 @@ _CS_ADDR_OF_RE = re.compile(
     r'ctx->gpr\[\d+\] = ctx->gpr\[1\] \+ \(int64_t\)\((-?0x[0-9A-Fa-f]+|-?\d+)\);')
 
 
-_CS_CALL_RE = re.compile(r'\bfunc_[0-9A-Fa-f]+\(ctx\)|ps3_indirect_call|ps3_hle_call|PPU_HLE_CALL_AT')
+_CS_CALL_RE = re.compile(r'\bfunc_[0-9A-Fa-f]+\(ctx\)|ps3_indirect_call|ps3_hle_call|PPU_HLE_DIRECT_AT')
 
 
 _CS_COND_RETURN_RE = re.compile(r'^if \(.*\) return;(?:\s*/\*.*\*/)?$')
@@ -985,7 +987,7 @@ def _fuse_cr(body_lines: list[str]) -> list[str]:
             if re.search(r"ctx->cr", lj) and re.search(r"& ~\(0xFu", lj) is None and f">> {shift}" in lj:
                 safe = False
                 break
-            if "func_" in lj or "ps3_indirect_call" in lj or "g_trampoline_fn" in lj or "lv2_syscall" in lj or "PPU_LV2_SYSCALL_AT" in lj or "PPU_HLE_CALL_AT" in lj:
+            if "func_" in lj or "ps3_indirect_call" in lj or "g_trampoline_fn" in lj or "lv2_syscall" in lj or "PPU_LV2_SYSCALL_AT" in lj or "PPU_HLE_DIRECT_AT" in lj:
                 safe = False
                 break
         # Past the target: both the taken and the fall-through paths continue from the
@@ -1184,7 +1186,7 @@ class PPULifter:
         nid = self.hle_stub_nids.get(start)
         if nid is not None:
             func.body_lines.append(
-                f"    PPU_HLE_CALL_AT(0x{nid:08X}u, ctx, 0x{start:08X}u); return;  /* import stub */")
+                f"    ps3_hle_call(0x{nid:08X}u, ctx); return;  /* import stub */")
             self.functions.append(func)
             return func
 
@@ -2223,6 +2225,11 @@ class PPULifter:
                 # PPC `bl` sets LR = return address (next instr). Emit it so mflr
                 # reads the correct value AND stack-saved LRs are real return
                 # addresses -> reliable back-chain unwinding for diagnostics.
+                nid = self.hle_stub_nids.get(tgt)
+                if nid is not None and not self.weak_emit:
+                    return (f"ctx->lr = 0x{insn.addr + 4:08X}; "
+                            f"PPU_HLE_DIRECT_AT({self.prefix}func_{tgt:08X}, 0x{nid:08X}u, ctx, "
+                            f"0x{func.start_addr:08X}u, 0x{insn.addr:08X}u); DRAIN_TRAMPOLINE(ctx);")
                 return f"ctx->lr = 0x{insn.addr + 4:08X}; {self.prefix}func_{tgt:08X}(ctx); DRAIN_TRAMPOLINE(ctx);"
             except ValueError:
                 return f"/* bl {target} */;"
@@ -5002,7 +5009,7 @@ _WORKER_STATE: dict = {}
 
 def _worker_init(segs, big_endian, name_map, prefix, hle_stub_nids=None,
                  function_entries=None, code_lo=0, code_hi=None, jump_tables=None,
-                 toc_base=0, insn_patches=None, resv_open_count=False):
+                 toc_base=0, insn_patches=None, resv_open_count=False, weak_emit=False):
     _WORKER_STATE["segs"] = segs
     _WORKER_STATE["be"] = big_endian
     _WORKER_STATE["names"] = name_map
@@ -5019,11 +5026,12 @@ def _worker_init(segs, big_endian, name_map, prefix, hle_stub_nids=None,
     _WORKER_STATE["jump_tables"] = jump_tables or {}
     _WORKER_STATE["insn_patches"] = insn_patches or {}
     _WORKER_STATE["resv_open_count"] = resv_open_count
+    _WORKER_STATE["weak_emit"] = weak_emit
 
 
 def _worker_lift(task):
     idx0, bounds = task
-    lifter = PPULifter(prefix=_WORKER_STATE.get("prefix", ""))
+    lifter = PPULifter(prefix=_WORKER_STATE.get("prefix", ""), weak_emit=_WORKER_STATE.get("weak_emit", False))
     lifter.name_map = _WORKER_STATE["names"]
     # Import stubs must dispatch as ps3_hle_call in workers too, else the literal
     # .lib.stub trampoline (which derefs an unpopulated import table) is lifted as
@@ -5071,7 +5079,7 @@ def _parallel_lift(lifter, func_bounds, segs, big_endian, jobs):
                              lifter.hle_stub_nids, lifter.function_entries,
                              lifter.code_lo, lifter.code_hi, lifter.jump_tables,
                              getattr(lifter, "toc_base", 0),
-                             lifter.insn_patches, lifter.resv_open_count))
+                             lifter.insn_patches, lifter.resv_open_count, lifter.weak_emit))
     try:
         for idx0, results, ct, bt in pool.imap_unordered(_worker_lift, tasks):
             results_by_idx[idx0] = results

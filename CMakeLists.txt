@@ -1103,6 +1103,8 @@ if(PS3RECOMP_BUILD_TESTS)
         add_test(NAME sys_event_flag_targeted
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sys_event_flag_targeted.py")
         set_tests_properties(sys_event_flag_targeted PROPERTIES TIMEOUT 180)
+        add_test(NAME ppu_static_callsites
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_static_callsites.py")
         add_test(NAME ppu_hle_toc
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_hle_toc.py")
