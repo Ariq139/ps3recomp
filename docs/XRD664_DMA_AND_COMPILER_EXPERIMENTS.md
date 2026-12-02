@@ -13,7 +13,7 @@ barriers. No new XRD664 FPS result is claimed.
 | MFC setup fusion | Regenerate lifts with spu_lifter.py --fuse-mfc-setup |
 | Local-store forwarding | Regenerate lifts with --forward-private-ls |
 | Independent two-vector FMA | Regenerate lifts with --pair-fma; runtime SPU_PAIR_FMA=0 disables AVX-512 |
-| Selected compiler experiments | CMake P5_SPU_OPT_LEVEL=O3, P5_SPU_MTUNE=znver4 (only if compiler accepts it), P5_SPU_HOT_IMAGES=<prefix list or ALL>, P5_SPU_PGO and P5_SPU_LTO |
+| Selected compiler experiments | CMake PS3RECOMP_OPTIMIZE=ON selects O3 on available default hot images; P5_SPU_OPT_LEVEL, P5_SPU_MTUNE, P5_SPU_HOT_IMAGES, P5_SPU_PGO and P5_SPU_LTO are advanced overrides |
 
 The DMA poll change replaces only the existing 1 ms backoff request for small
 ordinary single-line GETs; a coherent store is a wake hint, not proof of guest
@@ -103,7 +103,7 @@ Validation: the pure DMA planner and production POSIX completion-wait header (mo
 Four independent experiments; all runtime fast paths default off.
 
 - `SPU_OVERLAY_SIG_INDEX=1`: exact 16-byte open-addressed signatures, single-writer release publication and captured source count. First duplicate wins. GETs with an exact-EA registration still use the full registration-ordered matcher, including fixed-load fallthrough. Existing invalidation and overlay diagnostics precede discovery. Test the actual all-size runtime fixture in both modes.
-- `-DPS3RECOMP_PPU_VMX_NATIVE_PERMUTE=ON` at CMake configuration (manual build: `-DPPU_VMX_ENABLE_NATIVE_PERMUTE=1` and an SSSE3 or AArch64 NEON target). Regenerate lifted PPU code. The compiler target must support the selected ISA; the fallback is scalar if not. Guest control bytes use only their low five bits, and the destination may alias any operand. `PPU_VMX_FORCE_SCALAR` remains an A/B option. No blanket fast-math or other floating-point change.
+- `-DPS3RECOMP_OPTIMIZE=ON` at CMake configuration (individual legacy override: `-DPS3RECOMP_PPU_VMX_NATIVE_PERMUTE=ON`) (manual build: `-DPPU_VMX_ENABLE_NATIVE_PERMUTE=1` and an SSSE3 or AArch64 NEON target). Regenerate lifted PPU code. The compiler target must support the selected ISA; the fallback is scalar if not. Guest control bytes use only their low five bits, and the destination may alias any operand. `PPU_VMX_FORCE_SCALAR` remains an A/B option. No blanket fast-math or other floating-point change.
 - `RSX_RAW_PLAN_CACHE=1`: eight bounded CPU-only entries (<=256 KiB each; <=16384 output IDs) retain the complete preparation plan, rebased IDs and dense ID list. First implementation is LOCAL attributes and LOCAL index buffers only, no restart or immediate indices. The local address base, exact state/format/constants, capacity and mode are keyed. The exact input index bytes are snapshotted before decoding, so changes invalidate hits. MAIN mappings and larger draws use the original path. Vertex payload bytes still pass the existing upload validation; no GPU allocation offsets are cached here. `[PERF-RAWPLAN]` reports hits/eligible attempts under the existing performance logging.
 - `RSX_GPU_UPLOAD_HEAPS=1` tries device-local mapped GPU upload heaps for VP/FP constants; add `RSX_GPU_UPLOAD_VERTEX=1` for VP geometry. CMake probes modern D3D12 SDK types, and manually configured builds may define `PS3RECOMP_D3D12_GPU_UPLOAD=1` only with those headers. Driver OPTIONS16 support and a DXGI local-budget query are required. The initial allocation cap is one eighth of available budget, consumed only on success. Map or allocation failure reverts to ordinary UPLOAD heaps. The GPU_UPLOAD route retains GENERIC_READ, persistent mapping and existing parity/fences; VP buffers are unmapped/released after the existing GPU drain during shutdown. No extra staging copies. This is a conservative initial cap, not a residency guarantee; CPU reads/reordering of mapped vertices can regress, so vertex placement is independently opt-in. See [Microsoft's GPU upload heap specification](https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html).
 
@@ -120,20 +120,20 @@ Adapted upstream [#888](https://github.com/sp00nznet/ps3recomp/pull/888),
 [#889](https://github.com/sp00nznet/ps3recomp/pull/889) (MatRanc,
 MaChInEgUn3, petralithic and DriifterSelf).
 
-- `-DPS3RECOMP_SPU_DRAIN_FAST_RETURN=ON` in runtime build: skips only matched
+- The grouped `-DPS3RECOMP_OPTIMIZE=ON` includes SPU drain fast return (legacy override `PS3RECOMP_SPU_DRAIN_FAST_RETURN`): skips only matched
   ordinary returns below the existing depth-history threshold. Other
   trampoline work, initialization, IRQ handling and guard trips stay unchanged.
 - `-DPS3RECOMP_SPU_LS_PROBES=OFF` in generated project template (or define
   `SPU_LS_PROBES=0` on generated SPU TUs): removes quadword load/store
-  diagnostic calls. Do not use for LS/SMC/WWS diagnosis. Runtime probes and
-  private LS forwarding guards are unchanged.
+  diagnostic calls. Do not use for LS/SMC/WWS diagnosis. Runtime probes remain unchanged; private LS forwarding respects the selected
+  translation unit's probe configuration.
 - Cache four launch-only sync diagnostic switches using existing ps3_env_once.
 - `PS3RECOMP_SPU_SIGNAL_POLL_MS=2` optionally shortens the WAIT_SIGNAL
   fallback timeout (1..1000, default 1000 to preserve polling overhead).
   The latched bit remains authoritative. Diagnostic drain/log elapsed time
   uses wall time, not the number of timeouts.
 - Rate-limit the two remaining unconditional SPURS signal/idle log sites.
-- `-DPS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK=ON` on POSIX: retry 16, 32, 64
+- The grouped CPU profile includes deferred lockline timing on POSIX (legacy override `PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK`): retry 16, 32, 64
   pause/yield iterations before starting the original timed spin. No Windows
   lock change. The short initial retry period adds to the 20us budget.
 
@@ -226,3 +226,22 @@ The full repository build, those runtime/generated integration tests, NEON
 execution, and XRD664 performance are unverified locally. The Linux workflow
 is configured for master/main pushes or manual dispatch, so a feature-branch
 update alone does not establish a CI pass.
+
+
+## Consolidated build options
+
+The primary build switch is now `-DPS3RECOMP_OPTIMIZE=ON` (default OFF).
+It groups the CPU runtime hot paths and beta selective O3/direct SSE
+result construction. Both title ports and the generic template share the
+same resolver. The eight individual runtime CPU toggles, old AVX2 boolean,
+beta truncation and selective compiler defaults no longer populate separate
+fresh-cache entries. Explicit existing settings are preserved as advanced
+overrides, so use a fresh build directory to obtain the grouped defaults.
+See [BUILDING.md](BUILDING.md#consolidated-cpu-optimization-profile) for the
+mapping, migration rules and separate ISA/diagnostic/profiling controls.
+
+Validation: seven focused CMake tests passed with GCC and Clang, exercising
+fresh and repeated configure, legacy overrides, P5 baseline defaults,
+simulated platform selection, ISA rejection, diagnostics scope, actual
+selective source compilation and AUTO+LTO rejection. Full runtime/title
+builds, Windows-specific behavior and gameplay remain unverified.

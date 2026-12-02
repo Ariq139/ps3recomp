@@ -20,11 +20,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Options
 # ---------------------------------------------------------------------------
 option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
-option(PS3RECOMP_SPU_LOCKLINE_SRW "Use a native parking lock for Windows SPU coherency" OFF)
-option(PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX
-    "Mix full SPU lookup keys before selecting cache buckets (experimental)" OFF)
-option(PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
-    "Retain colliding SPU registry cache entries in a victim table" OFF)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PS3RecompOptimization.cmake")
+ps3recomp_resolve_runtime_optimizations()
 
 # cellFiber switches host contexts with Windows fibers on Windows and the
 # ucontext routines everywhere else. Apple arm64 has a third, opt-in option: a
@@ -160,8 +157,6 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
-option(PS3RECOMP_SPU_DRAIN_FAST_RETURN "Skip normal SPU drain returns when safe" OFF)
-option(PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK "Brief POSIX lockline retries before starting the spin timer" OFF)
 if(PS3RECOMP_SPU_DRAIN_FAST_RETURN)
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPU_DRAIN_FAST_RETURN=1)
 endif()
@@ -190,11 +185,9 @@ target_include_directories(ps3recomp_runtime PUBLIC
 )
 
 # VMX helpers are inline in the generated PPU code and runtime consumers.
-option(PS3RECOMP_PPU_VMX_SSE2 "Enable experimental native integer VMX SSE2" OFF)
 if(PS3RECOMP_PPU_VMX_SSE2)
     target_compile_definitions(ps3recomp_runtime PUBLIC PPU_VMX_ENABLE_SSE2=1)
 endif()
-option(PS3RECOMP_PPU_VMX_NATIVE_PERMUTE "Enable native VMX vperm for SSSE3/NEON compilation targets" OFF)
 if(PS3RECOMP_PPU_VMX_NATIVE_PERMUTE)
     target_compile_definitions(ps3recomp_runtime PUBLIC PPU_VMX_ENABLE_NATIVE_PERMUTE=1)
 endif()
@@ -202,7 +195,6 @@ endif()
 # Compile the optional D3D12 GPU-upload feature when the SDK exposes the
 # official typed interface. No new SDK requirement; activation is runtime
 # opt-in even on recent headers.
-option(PS3RECOMP_D3D12_GPU_UPLOAD "Compile optional GPU upload heaps when supported by the SDK" ON)
 if(WIN32 AND PS3RECOMP_D3D12_GPU_UPLOAD)
     include(CheckCSourceCompiles)
     check_c_source_compiles("
@@ -236,7 +228,6 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-option(PS3RECOMP_AUDIO_SSE2_MIX "Enable experimental constant-gain stereo SSE2 mixer" OFF)
 if(PS3RECOMP_AUDIO_SSE2_MIX)
     target_compile_definitions(ps3recomp_runtime PRIVATE AUDIO_ENABLE_SSE2_MIX=1)
 endif()

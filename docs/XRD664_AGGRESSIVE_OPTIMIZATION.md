@@ -13,11 +13,11 @@ claim the user's benchmark result for this implementation.
 | Area | Switch | Default / important constraint |
 | --- | --- | --- |
 | SSE conditional FMA exactness | none | Replaces always-on TwoSum; exact fallback retained. Test all rounding modes. |
-| Direct SSE result bits | CMake P5_SPU_TRUNC_BITS=ON | Off; no change to AVX2 helper. |
+| Direct SSE result bits | CMake PS3RECOMP_OPTIMIZE=ON (legacy P5_SPU_TRUNC_BITS override) | Off by default; no change to AVX2 helper. |
 | Allocator bitmap | PS3RECOMP_SYS_MEMORY_INDEX=1 | Off; retains exact slot order and first-fit search. |
 | Descriptor allocation phase profile | PS3RECOMP_SYS_MEMORY_PROFILE=1 | Off; cumulative wall ns every 4096 calls, concurrent totals not atomic snapshots. |
 | Descriptor arena | SPURS_JQ_DESCRIPTOR_RECYCLE=1 and PS3RECOMP_DESCRIPTOR_ARENA=1 | Off; one charged 64 KiB aligned reservation, 256 slots, generation tokens, fallback on full or failed reserve. |
-| Runtime SIMD | CMake P5_SPU_SIMD=AUTO | Opt-in x86-64 Clang/GCC dual lift; set runtime P5_SPU_SIMD=SSE or AUTO/AVX2 before launch. CPUID + XGETBV gate. Legacy build option retained. |
+| Runtime SIMD | CMake P5_SPU_SIMD=AUTO | Opt-in x86-64 Clang/GCC dual lift; set runtime P5_SPU_SIMD=SSE or AUTO/AVX2 before launch. CPUID + XGETBV gate. LEGACY accepts the older AVX2 override; see the grouped build profile in BUILDING.md. |
 | Generalized lift promotion | spu_lifter.py --promote-float-regions --gpr-region-length 16 | Off; exact helpers in original order, no promotion across labels, calls, memory, channels or trace. Regenerate title lifts. |
 | Native loop selection | CMake P5_SPU_VERIFIED_LOOP_MANIFEST=<JSON> | Off; each entry pins source SHA and exact PCs; NATIVE requires real reference/native replay. |
 | Raw GPU vertex fetch | RSX_RAW_FULL_LAYOUT=1 | Off; only analyzed matching full 16-slot shader layout. Retain primitive, address, capacity, feedback, fallback and lifetime gates. |

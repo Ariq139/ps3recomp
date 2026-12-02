@@ -1,15 +1,8 @@
 # Apply compiler experiments to selected original lifted SPU translation units
 # before the title's existing native-loop and dual-ISA source transforms.
+include("${CMAKE_CURRENT_LIST_DIR}/PS3RecompOptimization.cmake")
 function(ps3recomp_spu_hot_build target)
-    set(P5_SPU_OPT_LEVEL "DEFAULT" CACHE STRING "Selected SPU optimization: DEFAULT, O2, O3")
-    set_property(CACHE P5_SPU_OPT_LEVEL PROPERTY STRINGS DEFAULT O2 O3)
-    set(P5_SPU_MTUNE "" CACHE STRING "Selected SPU CPU tuning only (does not request new ISA)")
-    set(P5_SPU_HOT_IMAGES "A96F7BFC;6E7DE3E6;3459B086;C2810FE1;B60721C9" CACHE STRING
-        "Semicolon-separated image fingerprint prefixes, or ALL")
-    set(P5_SPU_PGO "OFF" CACHE STRING "Selected SPU PGO: OFF, GENERATE, USE")
-    set_property(CACHE P5_SPU_PGO PROPERTY STRINGS OFF GENERATE USE)
-    set(P5_SPU_PGO_PROFILE "" CACHE PATH "GCC profile directory or Clang merged profdata file")
-    option(P5_SPU_LTO "Use ThinLTO (Clang) or LTO (GCC) on selected SPU TUs" OFF)
+    ps3recomp_spu_compiler_options()
 
     string(TOUPPER "${P5_SPU_OPT_LEVEL}" opt)
     string(TOUPPER "${P5_SPU_PGO}" pgo)
@@ -52,6 +45,10 @@ function(ps3recomp_spu_hot_build target)
     endforeach()
     list(REMOVE_DUPLICATES selected)
     if(NOT selected)
+        if(_ps3_implicit_hot_profile)
+            message(STATUS "CPU optimization profile: no default hot SPU images present; skipping selective O3")
+            return()
+        endif()
         message(FATAL_ERROR "SPU compiler experiment selected no generated sources")
     endif()
 

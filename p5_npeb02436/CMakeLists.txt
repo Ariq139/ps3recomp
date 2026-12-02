@@ -74,9 +74,10 @@ message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 # imported one arrives without SDL2, pthreads, the Metal frameworks or the
 # Winsock/XInput imports -- the link then fails on every platform for a
 # different reason. add_subdirectory hands all of that over with the target.
-# Default on for P5's overlapping SPURS images; keep an explicit A/B opt-out.
-option(PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
-    "Retain colliding SPU registry cache entries in a victim table" ON)
+# Preserve the existing P5 victim-cache default without creating a separate
+# cache option; explicit legacy overrides still take precedence.
+include("${PS3RECOMP_DIR}/cmake/PS3RecompOptimization.cmake")
+set(_ps3_p5_victim_default ON)
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk"
                  EXCLUDE_FROM_ALL)
 
@@ -298,10 +299,11 @@ if(LIBSRE_SPU_SOURCES)
     endif()
 endif()
 
-# The helper header already has exact AVX2 arithmetic/shuffle paths, but the
-# lifted files do not inherit the SDK runtime's private SIMD flags. Keep the
-# portable default and allow a local AVX2 build without rebuilding PPU units.
-option(P5_SPU_AVX2 "Use AVX2 helpers in lifted SPU code (requires an AVX2 host)" OFF)
+# Keep lifted ISA selection independent of the CPU optimization profile.
+# The old AVX2 boolean is accepted only as a LEGACY-mode override.
+# Diagnostics remain a separate source-scoped control, before transforms.
+ps3recomp_lifted_ls_probes(${SPU_SOURCES} ${LIBSRE_SPU_SOURCES})
+ps3recomp_select_spu_simd(OFF)
 if(P5_SPU_AVX2)
     if(MSVC)
         set(P5_SPU_VECTOR_FLAGS /arch:AVX2)
@@ -318,6 +320,7 @@ endif()
 # override any setting by exporting its environment variable, including "0".
 option(P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS
     "Enable reviewed SPURS/RSX cache paths by default in the P5 runner" ON)
+mark_as_advanced(P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS)
 if(P5_ENABLE_HOST_OPTIMIZATION_DEFAULTS)
     target_compile_definitions(${PROJECT_NAME} PRIVATE
         PS3RECOMP_P5_HOST_OPTIMIZATION_DEFAULTS=1)
