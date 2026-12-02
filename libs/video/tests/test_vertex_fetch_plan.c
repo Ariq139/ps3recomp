@@ -272,6 +272,12 @@ int main(void)
             CHECK(ok_one == ok_many, "plan %d: fetch_many %d, fetch_one %d", n, ok_many, ok_one);
             CHECK(!ok_one || !memcmp(one, many, (size_t)count * stride),
                   "plan %d: fetch_many vertices differ from fetch_one", n);
+            _Alignas(16) static u8 stream[MAXV * 256];
+            memset(stream, 0xCD, sizeof stream);
+            const int ok_stream = rsx_vertex_fetch_many_stream(&plan, refs, count, stream);
+            CHECK(ok_one == ok_stream, "plan %d: stream failure differs", n);
+            CHECK(!ok_one || !memcmp(one, stream, (size_t)count * stride),
+                  "plan %d: stream vertices differ from fetch_one", n);
             if (ok_one) fetched++;
         }
         for (u32 at = 0; at < RSX_DSP_NUM_VERTEX_ATTR; at++) {

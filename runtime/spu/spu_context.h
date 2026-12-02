@@ -716,10 +716,8 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t 
 static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 {
     u128 v;
-#if SPU_LS_PROBES
-    if (__builtin_expect(g_spu_ls_rdiag != 0, 0))
+    if (SPU_LS_PROBES && __builtin_expect(g_spu_ls_rdiag != 0, 0))
         spu_ls_read_diag(ctx, lsa);
-#endif
     lsa &= SPU_LS_MASK & ~0xFu;
     const uint8_t* p = &ctx->ls[lsa];
 #if defined(__ARM_NEON)
@@ -839,10 +837,8 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
         p[i*4 + 3] = (uint8_t)w;
     }
 #endif
-#if SPU_LS_PROBES
-    if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
+    if (SPU_LS_PROBES && __builtin_expect(g_spu_ls_wdiag != 0, 0))
         spu_ls_write_diag(ctx, lsa, val);
-#endif
 }
 
 /* Only private host-job LS is eligible; raw SPU/peer/policy LS can

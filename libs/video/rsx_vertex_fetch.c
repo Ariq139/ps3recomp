@@ -3,6 +3,7 @@
  */
 #include "rsx_vertex_fetch.h"
 #include "rsx_vertex_formats.h"
+#include "rsx_legacy_vertex_simd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,6 +96,20 @@ static void rsx_fetch_attrib_internal(const rsx_state* st, int idx, u32 vi, floa
         : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
 
     u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
+#if defined(RSX_LEGACY_VERTEX_SIMD)
+    /* The existing resolver and all frequency/address arithmetic ran above.
+     * No overread, changed vertex layout, or new guest mapping assumption. */
+    if (prepared) {
+        static int enabled = -1;
+        int simd = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+        if (simd < 0) {
+            const char* e = getenv("RSX_LEGACY_VERTEX_SIMD");
+            simd = e && !strcmp(e, "1");
+            __atomic_store_n(&enabled, simd, __ATOMIC_RELAXED);
+        }
+        if (simd && rsx_legacy_decode_simd(a->type, n, p, out)) return;
+    }
+#endif
     switch (a->type) {
     case 2: /* CELL_GCM_VERTEX_F: float32 BE */
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);

@@ -160,3 +160,30 @@ The exact standalone helper/test files passed GCC and Clang with ASan/UBSan:
 duplicates, earlier/later wildcard entries, historical count snapshots and
 large/negative image IDs. The actual interpreter handoff is added to CI with
 the option enabled. Native integration and performance remain unverified.
+
+
+### Vertex compaction and remapping (upstream #896, MatRanc)
+
+- `RSX_VERTEX_COMPACT_BLOCKS=1`: adapt the upstream tiled attribute-major
+  SSE4.1/NEON compaction and streaming helper for register-file renderers.
+  Compile with the appropriate ISA target; other targets use its scalar
+  block path. The original traversal stays default. The streaming helper
+  is not automatically substituted into a caller that reads mapped memory.
+- `PS3RECOMP_REMAP_FAST=1`, `PS3RECOMP_REMAP_DIRECT=1` or
+  `PS3RECOMP_REMAP_FLAT=1`: upstream duplicate memo and same-base remap
+  tables. The original remap is retained when all are unset. Removed
+  upstream's ascending-list shortcut because the public occurrence map
+  may be read even when every reference is unique. Rebuild users of the
+  extended remap structure together.
+- `RSX_LEGACY_VERTEX_SIMD=1`: independent SSE2 decoder for the legacy
+  D3D12 prepared attribute fetch. The register-file decoder's half
+  subnormal and signed-normalized formulas are not equivalent to legacy
+  semantics, so keep separate exact-width decode, preserve the
+  (s+0.5)/32767.5 formula, and fall back on half subnormals, packed CMP
+  and unsupported types. No fast-math build support.
+- Local GCC and Clang ASan/UBSan runs of the exact legacy SIMD header
+  and test each passed 388236 bit comparisons and 4980 subnormal fallback
+  cases, plus a forced-scalar build. The upstream compaction/remap port
+  is source-checked; CI now covers block/stream parity and each remap
+  mode, along with the new drain and signal settings. Native compilation
+  and actual rendering, NEON execution, and XRD664 FPS are unverified.

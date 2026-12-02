@@ -442,11 +442,19 @@ jobs:
           /tmp/test_rsx_draw_engine
           PS3RECOMP_ENG_FEEDBACK_PER_PASS=1 /tmp/test_rsx_draw_engine
           /tmp/test_rsx_draw_engine single
+          for mode in FAST DIRECT FLAT; do
+            env RSX_VERTEX_COMPACT_BLOCKS=1 PS3RECOMP_REMAP_$mode=1 /tmp/test_rsx_draw_engine
+          done
           CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} python3 tools/test_rsx_texture_decode.py
           # The vertex fetch plan's stable ranges against the per-attribute
           # walk they are now computed without.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
           /tmp/test_vertex_fetch_plan
+          RSX_VERTEX_COMPACT_BLOCKS=1 /tmp/test_vertex_fetch_plan
+          if grep -qw sse4_1 /proc/cpuinfo; then
+            ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -msse4.1 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan_sse41 libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
+            RSX_VERTEX_COMPACT_BLOCKS=1 /tmp/test_vertex_fetch_plan_sse41
+          fi
           # Preserve explicitly written current colors, including black,
           # while keeping the unwritten ATTR3 compatibility default.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_current_color libs/video/tests/test_vertex_current_color.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
@@ -583,6 +591,7 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spu_taskset_wake
+          PS3RECOMP_SPU_SIGNAL_POLL_MS=2 /tmp/test_spu_taskset_wake
 
       # The host setting or consuming a task's signal bit against an SPU commit
       # to the same word. The read was outside the lock-line lock, so a commit
@@ -712,7 +721,7 @@ jobs:
       - name: Run isolated speed regressions and actual memory/interpreter checks
         run: |
           export CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
-          for test in test_spu_registry_image_index test_rsx_gpu_upload_policy test_rsx_raw_plan_cache test_ppu_vmx_permute test_spu_overlay_sig_index test_spu_dma_list_runs test_jq_completion_wait test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
+          for test in test_rsx_legacy_vertex_simd test_spu_registry_image_index test_rsx_gpu_upload_policy test_rsx_raw_plan_cache test_ppu_vmx_permute test_spu_overlay_sig_index test_spu_dma_list_runs test_jq_completion_wait test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread "tests/$test.c" -o "/tmp/$test"
             "/tmp/$test"
           done
@@ -741,6 +750,7 @@ jobs:
           /tmp/test_rsx_raw_layout_guard
           python3 tools/test_spu_interpreter_handoff.py
           SPU_REGISTRY_IMAGE_INDEX=1 python3 tools/test_spu_interpreter_handoff.py
+          python3 tools/test_spu_drain_launch.py --fast-return
 
       - name: Run host speed helper regressions
         run: |
