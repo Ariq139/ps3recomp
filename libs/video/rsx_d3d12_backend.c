@@ -27,6 +27,7 @@
 #include "rsx_draw_run_extended.h"
 #include "rsx_raw_upload_cache.h"
 #include "rsx_raw_plan_cache.h"
+#include "rsx_gpu_upload_policy.h"
 #include "rsx_fp_decompiler.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_texture_layout.h"
@@ -1199,9 +1200,109 @@ static HWND create_window(u32 width, u32 height, const char* title)
  * D3D12 initialization
  * -----------------------------------------------------------------------*/
 
+/* GPU upload heaps have the same GENERIC_READ and persistent Map contract
+ * as ordinary upload heaps, but may be device-local on discrete adapters.
+ * See https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html.
+ * The SDK feature probe is compile-time guarded; an old driver/SDK, missing
+ * budget query, or allocation failure retains the original upload heap. */
+static uint64_t d3d12_gpu_upload_budget(IDXGIAdapter1* adapter)
+{
+    const char* e = getenv("RSX_GPU_UPLOAD_HEAPS");
+    if (!e || strcmp(e, "1")) return 0;
+#if defined(PS3RECOMP_D3D12_GPU_UPLOAD) && PS3RECOMP_D3D12_GPU_UPLOAD
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 options = {0};
+    if (FAILED(s_d3d.device->lpVtbl->CheckFeatureSupport(s_d3d.device,
+            D3D12_FEATURE_D3D12_OPTIONS16, &options, sizeof options)) ||
+        !options.GPUUploadHeapSupported) {
+        fprintf(stderr, "[GPU-UPLOAD] feature unavailable; using ordinary UPLOAD heaps\n");
+        return 0;
+    }
+    IDXGIAdapter3* adapter3 = NULL;
+    if (FAILED(adapter->lpVtbl->QueryInterface(adapter, &IID_IDXGIAdapter3,
+                                                (void**)&adapter3)) || !adapter3)
+        return 0;
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory = {0};
+    const HRESULT hr = adapter3->lpVtbl->QueryVideoMemoryInfo(adapter3, 0,
+                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory);
+    adapter3->lpVtbl->Release(adapter3);
+    if (FAILED(hr)) return 0;
+    const uint64_t limit = rsx_gpu_upload_allowance(1, memory.Budget, memory.CurrentUsage);
+    fprintf(stderr, "[GPU-UPLOAD] initial allocation cap=%llu MiB\n",
+            (unsigned long long)(limit >> 20));
+    return limit;
+#else
+    (void)adapter;
+    fprintf(stderr, "[GPU-UPLOAD] built without OPTIONS16/GPU_UPLOAD SDK support\n");
+    return 0;
+#endif
+}
+
+typedef struct {
+    const D3D12_RESOURCE_DESC* desc;
+    ID3D12Resource** out;
+    void** mapped;
+} D3D12MappedUploadRequest;
+
+static int d3d12_try_mapped_vp_upload(void* opaque, int gpu)
+{
+    D3D12MappedUploadRequest* r = (D3D12MappedUploadRequest*)opaque;
+    D3D12_HEAP_PROPERTIES hp = {0};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+#if defined(PS3RECOMP_D3D12_GPU_UPLOAD) && PS3RECOMP_D3D12_GPU_UPLOAD
+    if (gpu) hp.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+#else
+    if (gpu) return 0;
+#endif
+    ID3D12Resource* resource = NULL;
+    if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+            D3D12_HEAP_FLAG_NONE, r->desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+            NULL, &IID_ID3D12Resource, (void**)&resource)) || !resource) {
+        if (resource) resource->lpVtbl->Release(resource);
+        return 0;
+    }
+    D3D12_RANGE nr = {0, 0};
+    void* mapped = NULL;
+    const HRESULT hr = resource->lpVtbl->Map(resource, 0, &nr, &mapped);
+    if (FAILED(hr) || !mapped) {
+        if (SUCCEEDED(hr)) resource->lpVtbl->Unmap(resource, 0, &nr);
+        resource->lpVtbl->Release(resource);
+        return 0;
+    }
+    *r->out = resource;
+    *r->mapped = mapped;
+    return 1;
+}
+
+static int d3d12_create_mapped_vp_upload(const D3D12_RESOURCE_DESC* desc,
+        uint64_t* allowance, int prefer_gpu, ID3D12Resource** out,
+        void** mapped, const char* label)
+{
+    *out = NULL;
+    *mapped = NULL;
+    D3D12MappedUploadRequest req = {desc, out, mapped};
+    const int mode = rsx_gpu_upload_try(allowance, desc->Width, prefer_gpu,
+                                      d3d12_try_mapped_vp_upload, &req);
+    if (prefer_gpu || !mode)
+        fprintf(stderr, "[GPU-UPLOAD] %s: %s (%llu MiB)\n", label,
+                mode == 2 ? "GPU_UPLOAD" : mode == 1 ? "UPLOAD" : "allocation/map failed",
+                (unsigned long long)(desc->Width >> 20));
+    return mode != 0;
+}
+
+static void d3d12_release_mapped_vp_upload(ID3D12Resource** resource, void** mapped)
+{
+    if (*resource) {
+        if (*mapped) (*resource)->lpVtbl->Unmap(*resource, 0, NULL);
+        (*resource)->lpVtbl->Release(*resource);
+    }
+    *resource = NULL;
+    *mapped = NULL;
+}
+
 static int init_d3d12(u32 width, u32 height)
 {
     HRESULT hr;
+    uint64_t gpu_upload_allowance = 0;
 
     /* Enable debug layer in debug builds */
     /* Debug layer: on in debug builds, or in any build when D3D12_DBG is set
@@ -1261,6 +1362,7 @@ static int init_d3d12(u32 width, u32 height)
                            pref == DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
                                ? "high-performance" : "minimum-power override",
                            ad.VendorId, ad.DeviceId);
+                    gpu_upload_allowance = d3d12_gpu_upload_budget(adapter);
                     adapter->lpVtbl->Release(adapter);
                     break;
                 }
@@ -1296,6 +1398,7 @@ static int init_d3d12(u32 width, u32 height)
         hr = best ? D3D12CreateDevice((IUnknown*)best, D3D_FEATURE_LEVEL_11_0,
                                      &IID_ID3D12Device, (void**)&s_d3d.device)
                   : DXGI_ERROR_NOT_FOUND;
+        if (SUCCEEDED(hr) && best) gpu_upload_allowance = d3d12_gpu_upload_budget(best);
         if (best) best->lpVtbl->Release(best);
         if (FAILED(hr)) {
             printf("[D3D12] ERROR: D3D12CreateDevice failed (0x%08lX)\n", hr);
@@ -1897,13 +2000,15 @@ static int init_d3d12(u32 width, u32 height)
             sig->lpVtbl->Release(sig);
         } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
 
-        /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
-        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        /* Persistently mapped vertex and constant buffers. GPU_UPLOAD is
+         * optional and leaves frame parity and fence lifetime unchanged. */
+        const int gpu_constants = gpu_upload_allowance != 0;
+        const char* vertex_setting = getenv("RSX_GPU_UPLOAD_VERTEX");
+        const int gpu_vertices = gpu_constants && vertex_setting && !strcmp(vertex_setting, "1");
         D3D12_RESOURCE_DESC bd = {0};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
         bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        D3D12_RANGE nr = {0,0};
 
         bd.Width = (u64)MAX_VERTICES * 256 * 2;  /* generic VP vertex: 16 float4 slots,
                                           * DOUBLE-buffered by frame parity so a
@@ -1917,11 +2022,8 @@ static int init_d3d12(u32 width, u32 height)
          * MAX_VERTICES * 256 * 2 bytes and grows fast. */
         fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
                 (unsigned long long)(bd.Width >> 20), (unsigned)MAX_VERTICES, 10);
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb)))
-            s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
-        else
+        if (!d3d12_create_mapped_vp_upload(&bd, &gpu_upload_allowance, gpu_vertices,
+                &s_d3d.vp_vb, &s_d3d.vp_vb_mapped, "vertex"))
             fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
 
         bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * 2;   /* per-draw constant slots, x2 parity */
@@ -1930,16 +2032,14 @@ static int init_d3d12(u32 width, u32 height)
          * zeros -- indistinguishable from a broken vertex program. Say so. */
         fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB (%d draws)%c",
                 (unsigned long long)(bd.Width >> 20), MAX_DRAWS, 10);
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_cb)))
-            s_d3d.vp_cb->lpVtbl->Map(s_d3d.vp_cb, 0, &nr, &s_d3d.vp_cb_mapped);
+        if (!d3d12_create_mapped_vp_upload(&bd, &gpu_upload_allowance, gpu_constants,
+                &s_d3d.vp_cb, &s_d3d.vp_cb_mapped, "vertex constants"))
+            fprintf(stderr, "[VPCB] ALLOCATION FAILED -- VP constants unavailable\n");
 
         bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * 2;  /* per-draw FP slots (b1), x2 parity */
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_fpcb)))
-            s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+        if (!d3d12_create_mapped_vp_upload(&bd, &gpu_upload_allowance, gpu_constants,
+                &s_d3d.vp_fpcb, &s_d3d.vp_fpcb_mapped, "fragment constants"))
+            fprintf(stderr, "[FP-CB] ALLOCATION FAILED -- FP constants unavailable\n");
 
         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
                (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb);
@@ -12894,7 +12994,11 @@ void rsx_d3d12_backend_shutdown(void)
     srv_batch_reset();
     rsx_d3d12_srv_cache_shutdown(&s_srv_cache);
 
-    /* Release D3D12 resources */
+    /* Release D3D12 resources, including persistently mapped VP buffers.
+     * wait_for_gpu above drains their last parity before release. */
+    d3d12_release_mapped_vp_upload(&s_d3d.vp_vb, &s_d3d.vp_vb_mapped);
+    d3d12_release_mapped_vp_upload(&s_d3d.vp_cb, &s_d3d.vp_cb_mapped);
+    d3d12_release_mapped_vp_upload(&s_d3d.vp_fpcb, &s_d3d.vp_fpcb_mapped);
     for (int i = 0; i < MAX_OFF_RTS; ++i) {
         OffRT* r = &s_d3d.off_rt[i];
         if (r->feedback) r->feedback->lpVtbl->Release(r->feedback);

@@ -186,6 +186,30 @@ option(PS3RECOMP_PPU_VMX_SSE2 "Enable experimental native integer VMX SSE2" OFF)
 if(PS3RECOMP_PPU_VMX_SSE2)
     target_compile_definitions(ps3recomp_runtime PUBLIC PPU_VMX_ENABLE_SSE2=1)
 endif()
+option(PS3RECOMP_PPU_VMX_NATIVE_PERMUTE "Enable native VMX vperm for SSSE3/NEON compilation targets" OFF)
+if(PS3RECOMP_PPU_VMX_NATIVE_PERMUTE)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PPU_VMX_ENABLE_NATIVE_PERMUTE=1)
+endif()
+
+# Compile the optional D3D12 GPU-upload feature when the SDK exposes the
+# official typed interface. No new SDK requirement; activation is runtime
+# opt-in even on recent headers.
+option(PS3RECOMP_D3D12_GPU_UPLOAD "Compile optional GPU upload heaps when supported by the SDK" ON)
+if(WIN32 AND PS3RECOMP_D3D12_GPU_UPLOAD)
+    include(CheckCSourceCompiles)
+    check_c_source_compiles("
+        #include <windows.h>
+        #include <d3d12.h>
+        int main(void) {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS16 o = {0};
+            D3D12_FEATURE f = D3D12_FEATURE_D3D12_OPTIONS16;
+            D3D12_HEAP_TYPE t = D3D12_HEAP_TYPE_GPU_UPLOAD;
+            return (int)o.GPUUploadHeapSupported + (int)f + (int)t;
+        }" PS3RECOMP_HAS_D3D12_GPU_UPLOAD_SDK)
+    if(PS3RECOMP_HAS_D3D12_GPU_UPLOAD_SDK)
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_D3D12_GPU_UPLOAD=1)
+    endif()
+endif()
 
 # HLE modules include their own headers
 target_include_directories(ps3recomp_runtime PRIVATE
