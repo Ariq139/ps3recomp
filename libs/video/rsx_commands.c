@@ -586,6 +586,7 @@ static inline void rsx_vp_ucode_word(rsx_state* state, u32 data)
         const u8 b[4] = { (u8)data, (u8)(data >> 8), (u8)(data >> 16), (u8)(data >> 24) };
         if (memcmp(&state->vp_ucode[w], b, 4) != 0) {
             memcpy(&state->vp_ucode[w], b, 4);
+            rsx_vp_generation_mark(&state->vp_generation,w,4);
             state->vp_dirty = 1;
         }
         state->vp_ucode_write = w + 4;
@@ -650,13 +651,13 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     if (tr || !count) return 0;
     const u32 end = method + count * 4;
     if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
-        if (rsx_vp_upload_words(state->vp_ucode, sizeof(state->vp_ucode),
+        if (rsx_vp_upload_words_tracked(state->vp_ucode, sizeof(state->vp_ucode),
                                 &state->vp_ucode_write, &state->vp_ucode_bytes,
-                                &state->vp_dirty, src, count))
+                                &state->vp_dirty, src, count, &state->vp_generation))
             return 1;
         if (rsx_vp_bulk_enabled() &&
-            rsx_vp_bulk_ucode(state->vp_ucode, (u32)sizeof(state->vp_ucode),
-                &state->vp_ucode_write, &state->vp_ucode_bytes, &state->vp_dirty, src, count))
+            rsx_vp_bulk_ucode_tracked(state->vp_ucode, (u32)sizeof(state->vp_ucode),
+                &state->vp_ucode_write, &state->vp_ucode_bytes, &state->vp_dirty, src, count, &state->vp_generation))
             return 1;
         for (u32 i = 0; i < count; i++) {
             u32 v; memcpy(&v, src + i * 4, 4);

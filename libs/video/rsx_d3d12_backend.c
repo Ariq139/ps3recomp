@@ -2942,6 +2942,9 @@ static int fp_buffered_constants(void)
 
 typedef struct {
     u32 bytes, available, input_mask, hash;
+    const rsx_state* owner;
+    uint64_t epoch, revision;
+    u32 start;
     u8 snapshot[1024 * 16];
 } VPMetadata;
 static VPMetadata s_vp_metadata[64];
@@ -2975,8 +2978,13 @@ static int vp_get_vs(const rsx_state* st)
     const u8* vuc = st->vp_ucode + vstart;
     u32 vlen = st->vp_ucode_bytes - vstart;
     VPMetadata* metadata = &s_vp_metadata[branch_base & 63u];
-    const int metadata_hit = metadata->bytes && metadata->available == vlen &&
-        metadata->bytes <= vlen && !memcmp(metadata->snapshot, vuc, metadata->bytes);
+    const int range_valid = metadata->bytes && metadata->available == vlen &&
+        metadata->bytes <= vlen;
+    const int generation_hit = range_valid && metadata->owner == st &&
+        metadata->start == vstart && rsx_vp_generation_unchanged(&st->vp_generation,
+            metadata->epoch,metadata->revision,vstart,metadata->bytes);
+    const int metadata_hit = range_valid && (generation_hit ||
+        !memcmp(metadata->snapshot,vuc,metadata->bytes));
     if (metadata_hit) vlen = metadata->bytes;
     else {
         extern u32 rsx_vp_program_size_instrs(const u8*, u32);
@@ -3001,6 +3009,14 @@ static int vp_get_vs(const rsx_state* st)
             metadata->input_mask = input_mask;
             metadata->hash = hash;
         }
+    }
+    /* Affected or uncertain ranges take the exact byte comparison. Refresh
+     * the watermark only after successful comparison or snapshot replacement. */
+    if (metadata_hit || (metadata->bytes == vlen && vlen <= sizeof(metadata->snapshot))) {
+        metadata->owner = st;
+        metadata->start = vstart;
+        metadata->epoch = st->vp_generation.epoch;
+        metadata->revision = st->vp_generation.revision;
     }
     u32 input_count = 0;
     for (u32 bits = input_mask; bits; bits >>= 1) input_count += bits & 1u;

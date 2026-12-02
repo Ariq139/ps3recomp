@@ -3,16 +3,17 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "rsx_vp_generation.h"
 
 /* Full 32-word contiguous legacy VP uploads only. Guest words are big endian,
  * the program store is little endian. Decode a run, compare once, and
  * publish cursor/dirty/high-water state once. Leave short or out-of-range
  * runs untouched for the existing per-word path. Source and store do not
  * overlap (guest FIFO versus renderer state). */
-static inline int rsx_vp_upload_words(uint8_t* store, size_t capacity,
+static inline int rsx_vp_upload_words_tracked(uint8_t* store, size_t capacity,
                                       uint32_t* cursor, uint32_t* used,
                                       int* dirty, const uint8_t* src,
-                                      uint32_t count)
+                                      uint32_t count, rsx_vp_generation* generation)
 {
     if (count != 32u || *cursor > capacity ||
         128u > capacity - *cursor || *cursor > UINT32_MAX - 128u)
@@ -27,6 +28,7 @@ static inline int rsx_vp_upload_words(uint8_t* store, size_t capacity,
     }
     if (memcmp(store + *cursor, decoded, bytes)) {
         memcpy(store + *cursor, decoded, bytes);
+        rsx_vp_generation_mark(generation,*cursor,bytes);
         *dirty = 1;
     }
     *cursor += bytes;
@@ -35,5 +37,10 @@ static inline int rsx_vp_upload_words(uint8_t* store, size_t capacity,
         *dirty = 1;
     }
     return 1;
+}
+static inline int rsx_vp_upload_words(uint8_t* store, size_t capacity,
+    uint32_t* cursor, uint32_t* used, int* dirty, const uint8_t* src, uint32_t count)
+{
+    return rsx_vp_upload_words_tracked(store,capacity,cursor,used,dirty,src,count,NULL);
 }
 #endif

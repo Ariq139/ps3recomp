@@ -1066,6 +1066,9 @@ if(PS3RECOMP_BUILD_TESTS)
         target_link_libraries(test_spu_const_shuffle PRIVATE m)
     endif()
     add_test(NAME spu_const_shuffle COMMAND test_spu_const_shuffle)
+    add_executable(test_rsx_vp_generation tests/test_rsx_vp_generation.c)
+    target_compile_options(test_rsx_vp_generation PRIVATE -UNDEBUG)
+    add_test(NAME rsx_vp_generation COMMAND test_rsx_vp_generation)
     set_tests_properties(vmx_fmaf PROPERTIES TIMEOUT 120)
 
     # Current colors are explicit shader inputs even when they equal the

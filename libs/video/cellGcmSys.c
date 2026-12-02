@@ -2964,7 +2964,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * that does read the context (the ring-recycle heuristic) is separately guarded
      * by s_gcm_ctx_out_ea, which stays 0 on that path. */
     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
-    if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+    if (!s_inited) {
+        rsx_state_init(&s_state);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        /* The sole tracked state has process lifetime and this walker owns
+         * its VP writes. Other states and fixtures retain exact comparison. */
+        rsx_vp_generation_init(&s_state.vp_generation,1);
+#endif
+        s_inited = 1;
+    }
     const int wdiag = gcm_word_diag();
     /* GCM_FIFO_HISTORY=0: omit the per-word failure-history ring for a
      * clean performance run. Default on preserves existing fault dumps.
