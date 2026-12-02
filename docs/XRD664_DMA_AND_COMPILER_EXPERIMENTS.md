@@ -289,3 +289,35 @@ enum mode, invalid and absent groups, explicit 0/empty/custom values
 and unrelated flags. CI adds group-mode vertex, fragment metadata,
 JobQueue and DMA fallback fixture invocations plus P5 default-precedence
 assertions. Full native integration and gameplay performance are unverified.
+
+
+### Lifter and capture-loop selection
+
+Use `tools/spu_lifter.py --optimize` for all four guarded lifting transforms
+(float/GPR regions, MFC fusion, private LS forwarding and FMA pairing).
+The existing individual positive flags remain valid; individual
+`--no-...` overrides work with the group in either argument order.
+The original tracing restrictions, proof checks, runtime fallbacks and
+region-length tuning are unchanged. Regenerate lifted code to use it.
+
+On beta use `-DP5_SPU_GEOMETRY_LOOP_MODE=CAPTURE` (or NATIVE/OFF) for both
+main40 geometry loops. The two legacy per-loop variables still override the
+common mode, and are not newly populated in the cache. Remove old cache
+entries explicitly or configure a fresh directory to follow the common mode.
+This does not opt into any previously unselected loop by default.
+
+Both beta and retail now accept `-DP5_SPU_VERIFIED_LOOP_MANIFEST=loops.json`.
+Retail's ten legacy individual loop/replay options remain accepted and are
+advanced when supplied, but no longer populate a fresh cache. Do not request
+both an active legacy retail loop and the manifest. Each manifest entry
+still requires its exact source, SHA256, function, start/entry/exit PCs,
+image and mode, and NATIVE requires real replay captures with a fixed ISA.
+An optional string `compiler` selects the replay compiler. The retail
+manifest uses the existing retail replay flags; beta retains its own
+fixed-ISA and truncation flags.
+
+The new CLI policy and CMake loop-option fixtures each passed two local
+tests (including reconfigure, precedence, invalid modes and conflicts).
+The manifest source transformation and full native builds remain unverified.
+Whole-port IPO/PGO and selected-image compiler tuning remain independent
+because their scopes, profile artifacts and compatibility checks differ.

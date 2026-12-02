@@ -385,10 +385,8 @@ endif()
 # The first two pure geometry loops in the main SPU function can be tested
 # independently. CAPTURE preserves reference execution; NATIVE uses the guarded
 # register-promoted helper after its real captured state has passed replay.
-set(P5_SPU_MAIN40_LOOP_MODE "OFF" CACHE STRING "Main SPU geometry loop: OFF, CAPTURE, NATIVE")
-set_property(CACHE P5_SPU_MAIN40_LOOP_MODE PROPERTY STRINGS OFF CAPTURE NATIVE)
-set(P5_SPU_MAIN40_LOOP2_MODE "OFF" CACHE STRING "Second main SPU geometry loop: OFF, CAPTURE, NATIVE")
-set_property(CACHE P5_SPU_MAIN40_LOOP2_MODE PROPERTY STRINGS OFF CAPTURE NATIVE)
+include("${PS3RECOMP_DIR}/cmake/PS3RecompLoopOptions.cmake")
+ps3recomp_geometry_loop_options()
 if(PORT_ENABLE_SPU AND (NOT P5_SPU_MAIN40_LOOP_MODE STREQUAL "OFF" OR
                         NOT P5_SPU_MAIN40_LOOP2_MODE STREQUAL "OFF"))
     set(P5_MAIN40_INPUT "${SPU_DIR}/spu_job_A96F7BFCEB376D57/spu_recomp.c")

@@ -53,6 +53,7 @@ from dataclasses import dataclass, field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from register_regions import SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine, promote_register_regions
 from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
+from spu_opt_flags import add_spu_optimization_arguments, apply_spu_optimization_arguments
 
 try:
     from spu_disasm import SPUInstruction, disassemble_spu, spu_decode, CHANNEL_NAMES
@@ -1252,16 +1253,7 @@ def main() -> None:
                         "read from this ELF and the positional <input> arg "
                         "is ignored.")
     p.add_argument("--report", help="Write machine-readable generation diagnostics JSON")
-    p.add_argument("--promote-float-regions", action="store_true",
-                   help="Experimental exact SPU float and integer GPR regions; never cross a context/memory/branch barrier")
-    p.add_argument("--gpr-region-length", type=int, choices=range(2,33), default=8,
-                   help="Bound promoted straight-line region length (2..32)")
-    p.add_argument("--fuse-mfc-setup", action="store_true",
-                   help="Fuse proven contiguous MFC latches before the original command")
-    p.add_argument("--forward-private-ls", action="store_true",
-                   help="Forward proven same-address private LS values across bounded pure regions")
-    p.add_argument("--pair-fma", action="store_true",
-                   help="Pair independent adjacent FMA instructions with guarded AVX-512 dispatch")
+    add_spu_optimization_arguments(p)
     p.add_argument("--trace", action="store_true",
                    help="Emit spu_trace_pc/spu_trace_rt around each instruction "
                         "for §3 diff-vs-RPCS3 validation. Output goes to stderr "
@@ -1432,11 +1424,7 @@ def main() -> None:
     insns = disassemble_spu(data, base)
 
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
-    lifter.float_regions = args.promote_float_regions
-    lifter.gpr_region_length = args.gpr_region_length
-    lifter.fuse_mfc_setup = args.fuse_mfc_setup
-    lifter.forward_private_ls = args.forward_private_ls
-    lifter.pair_fma = args.pair_fma
+    apply_spu_optimization_arguments(lifter, args)
     lifter.reloc = args.reloc
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:

@@ -329,20 +329,21 @@ endif()
 # Release loop selection is deliberately explicit: beta addresses and
 # fingerprints are not evidence for the retail build. Capture first, then
 # NATIVE requires a successful replay of supplied release captures.
-set(P5_RELEASE_SPU_LOOP_MODE "OFF" CACHE STRING "Release SPU loop: OFF, CAPTURE, NATIVE")
-set_property(CACHE P5_RELEASE_SPU_LOOP_MODE PROPERTY STRINGS OFF CAPTURE NATIVE)
-set(P5_RELEASE_SPU_LOOP_SOURCE "" CACHE FILEPATH "Exact release lifted SPU source (under SPU_DIR)")
-set(P5_RELEASE_SPU_LOOP_SHA256 "" CACHE STRING "SHA256 of the exact lifted source")
-set(P5_RELEASE_SPU_LOOP_FUNCTION "" CACHE STRING "Generated function name")
-set(P5_RELEASE_SPU_LOOP_START "" CACHE STRING "Loop start PC")
-set(P5_RELEASE_SPU_LOOP_ENTRY "" CACHE STRING "Loop entry PC")
-set(P5_RELEASE_SPU_LOOP_EXIT "" CACHE STRING "Loop exit PC")
-set(P5_RELEASE_SPU_LOOP_IMAGE "" CACHE STRING "Runtime image ID for capture verification")
-set(P5_RELEASE_SPU_LOOP_CAPTURES "" CACHE STRING "Semicolon-separated real capture files")
-set(P5_RELEASE_SPU_REPLAY_COMPILER "" CACHE FILEPATH "Optional clang/cc replay compiler")
-string(TOUPPER "${P5_RELEASE_SPU_LOOP_MODE}" release_loop_mode)
-if(NOT release_loop_mode MATCHES "^(OFF|CAPTURE|NATIVE)$")
-    message(FATAL_ERROR "Invalid P5_RELEASE_SPU_LOOP_MODE")
+include("${PS3RECOMP_DIR}/cmake/PS3RecompLoopOptions.cmake")
+ps3recomp_release_loop_options()
+if(P5_SPU_VERIFIED_LOOP_MANIFEST)
+    if(NOT PORT_ENABLE_SPU)
+        message(FATAL_ERROR "Verified loop manifest requires PORT_ENABLE_SPU")
+    endif()
+    include("${PS3RECOMP_DIR}/cmake/PS3RecompSPUExperiments.cmake")
+    # Match the existing retail replay flags rather than importing beta
+    # compile flags that this title does not use.
+    set(replay_flags "")
+    if(P5_SPU_AVX2)
+        list(APPEND replay_flags "-mavx2")
+    endif()
+    ps3recomp_verified_spu_loops(${PROJECT_NAME}
+        "${P5_SPU_VERIFIED_LOOP_MANIFEST}" RETAIL_REPLAY CFLAGS ${replay_flags})
 endif()
 if(NOT release_loop_mode STREQUAL "OFF")
     if(NOT PORT_ENABLE_SPU OR NOT P5_RELEASE_SPU_LOOP_SOURCE OR

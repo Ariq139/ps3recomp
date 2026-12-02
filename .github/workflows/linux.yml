@@ -158,6 +158,8 @@ jobs:
           done
           python3 tools/test_xrd664_float_regions.py
           python3 tools/test_spu_region_opts.py
+          python3 tools/test_spu_opt_flags.py
+          python3 tools/test_cmake_loop_options.py
           CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} CXX=${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} python3 tools/test_spu_hot_build.py
           CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} python3 tools/test_spu_multiversion.py
 
