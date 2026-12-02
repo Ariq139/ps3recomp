@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include "ppu_vmx_permute.h"
 
 /* Retain the reference implementation by default until the native path
  * has been validated for a target. SSE2 is baseline on x86-64. */

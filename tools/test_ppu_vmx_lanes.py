@@ -47,7 +47,7 @@ L = _load("ppu_lifter", "tools/ppu_lifter.py")
 # it the same word the disassembler would.
 XO = {"vmulouh": 72, "vadduws": 640, "vsubuws": 1664, "vadduhs": 576,
       "vpkuwum": 78, "vpkswss": 462, "vsrb": 516, "vsrab": 772,
-      "vmsumuhm": (3 << 6) | 38, "vmsumshm": (3 << 6) | 40}
+      "vmsumuhm": (3 << 6) | 38, "vmsumshm": (3 << 6) | 40, "vperm": (3 << 6) | 43}
 
 
 def _lift_one(mnemonic, operands):
@@ -86,6 +86,8 @@ def sat(x, lo, hi):
 
 
 def ref(mn, a, b, c):
+    if mn == "vperm":
+        return bytes((a + b)[x & 31] for x in c)
     if mn == "vmulouh":
         return pw([h(a)[2 * i + 1] * h(b)[2 * i + 1] for i in range(4)])
     if mn in ("vmsumshm", "vmsumuhm"):
@@ -110,8 +112,8 @@ def ref(mn, a, b, c):
 
 
 OPS = ["vmulouh", "vmsumshm", "vmsumuhm", "vadduws", "vsubuws", "vadduhs",
-       "vpkuwum", "vpkswss", "vsrb", "vsrab"]
-FOUR = {"vmsumshm", "vmsumuhm"}
+       "vpkuwum", "vpkswss", "vsrb", "vsrab", "vperm"]
+FOUR = {"vmsumshm", "vmsumuhm", "vperm"}
 EDGE = [bytes(16), b"\xff" * 16, b"\x7f\xff\xff\xff" * 4, b"\x80\x00\x00\x00" * 4,
         b"\x00\x01\x80\x00\xff\xfe\x7f\xff" * 2, bytes(range(16))]
 

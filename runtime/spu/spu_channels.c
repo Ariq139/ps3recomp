@@ -19,6 +19,7 @@
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "ps3emu/ps3_ftrace.h"
 #include "spu_overlay_residency.h"
+#include "spu_overlay_sig_index.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2106,6 +2107,20 @@ static int s_ovl_src_count = 0;
  * s_ovl_src_count. A reader that acquired that count cannot miss the flag.
  * This lets EA-only registries reject unrelated GETs of every size. */
 static atomic_int s_ovl_has_sig;
+static spu_ovl_sig_index s_ovl_sig_index;
+static atomic_int s_ovl_sig_index_failed;
+
+static int spu_ovl_sig_index_enabled(void)
+{
+    static atomic_int mode = ATOMIC_VAR_INIT(-1);
+    int enabled = atomic_load_explicit(&mode, memory_order_acquire);
+    if (enabled < 0) {
+        const char* e = getenv("SPU_OVERLAY_SIG_INDEX");
+        enabled = e && !strcmp(e, "1");
+        atomic_store_explicit(&mode, enabled, memory_order_release);
+    }
+    return enabled && !atomic_load_explicit(&s_ovl_sig_index_failed, memory_order_acquire);
+}
 
 /* Every MFC GET is checked against the registered sources, and a job that
  * streams its data in small pieces issues thousands of GETs a frame against
@@ -2346,6 +2361,8 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
         s_ovl_src[s_ovl_src_count].has_sig = 1;
+        if (!spu_ovl_sig_insert(&s_ovl_sig_index, sig, (unsigned)s_ovl_src_count))
+            atomic_store_explicit(&s_ovl_sig_index_failed, 1, memory_order_release);
         atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);
         __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
     }
@@ -2430,7 +2447,17 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
      * signature can only force an unnecessary scan of the older snapshot. */
     if ((size < 512 || !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)) &&
         !spu_ovl_ea_known(ea)) return;
-    for (int i = 0; i < nsrc; i++) {
+    int first = 0;
+    if (size >= 512 && spu_ovl_sig_index_enabled() && spu_ovl_ea_known(ea) == 0) {
+        /* No exact-EA registration can compete. Signature registrations have
+         * no region metadata, so the first exact indexed hit is sufficient.
+         * Known EA hits retain the entire original ordered matcher (including
+         * wrong fixed-load fallthrough and mixed EA/signature precedence). */
+        first = spu_ovl_sig_find(&s_ovl_sig_index, ls, (unsigned)nsrc);
+        if (first < 0) return;
+        nsrc = first + 1;
+    }
+    for (int i = first; i < nsrc; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
                              : (o->src_ea == ea);
@@ -2478,7 +2505,12 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
  * chunk), so resident_ovl is set at branch-in time by matching the buffer head. */
 int spu_overlay_match_sig(const uint8_t hdr[16])
 {
-    for (int i = 0; i < s_ovl_src_count; i++) {
+    const int nsrc = __atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE);
+    if (spu_ovl_sig_index_enabled()) {
+        const int match = spu_ovl_sig_find(&s_ovl_sig_index, hdr, (unsigned)nsrc);
+        return match < 0 ? 0 : s_ovl_src[match].image_id;
+    }
+    for (int i = 0; i < nsrc; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
         if (o->has_sig && memcmp(hdr, o->sig, 16) == 0)
             return o->image_id;

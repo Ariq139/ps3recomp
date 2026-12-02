@@ -19,7 +19,7 @@ env={k:v for k,v in os.environ.items() if not k.startswith(('SPU_','SPURS_','YDK
 source=(args.source or SPU/'spu_channels.c').read_text()
 def instrument(text):
     text=text.replace('#include "../','#include "'+str(SPU.parent)+'/')
-    needle='for (int i = 0; i < nsrc; i++) {'
+    needle='for (int i = first; i < nsrc; i++) {'
     assert text.count(needle)==1
     text=text.replace(needle,needle+'\n        ++allsize_scans;')
     start=text.index('void spu_overlay_register_sig(')
@@ -57,6 +57,15 @@ def run(work):
                 records.append({'name':name,'mode':mode,'case':case,'argv':argv,'returncode':r.returncode})
                 results.append(r)
                 print(name,mode,case,r.returncode,r.stdout.strip(),flush=True)
+        if not name.startswith('mutant-'):
+            for case in ['core','full']:
+                argv=[str(exe),case]
+                r=subprocess.run(argv,env=dict(env,SPU_DISPATCH_CACHE='1',SPU_OVERLAY_SIG_INDEX='1'),capture_output=True,text=True,timeout=15)
+                label='sig-index-'+case
+                (where/(label+'.stdout')).write_text(r.stdout);(where/(label+'.stderr')).write_text(r.stderr)
+                records.append({'name':name,'mode':'sig-index','case':case,'argv':argv,'returncode':r.returncode})
+                results.append(r)
+                print(name,label,r.returncode,r.stdout.strip(),flush=True)
         return results
     good=True
     for name,san in [('o2',False),('ubsan',True)]:
