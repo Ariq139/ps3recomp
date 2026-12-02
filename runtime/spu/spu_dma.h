@@ -641,7 +641,7 @@ static inline int mfc_try_fast_transfer(spu_context* spu,uint32_t lsa,uint64_t e
         bytes+=size;
         if ((gets+puts)%4096u==0)
             fprintf(stderr,"[dma-fast] img=%d gets=%llu puts=%llu bytes=%llu (thread cumulative)\n",
-                image,(unsigned long long)gets,(unsigned long long)puts,(unsigned long long)bytes);
+                spu->image_id,(unsigned long long)gets,(unsigned long long)puts,(unsigned long long)bytes);
     }
     return 1;
 }
