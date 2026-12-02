@@ -187,3 +187,13 @@ the option enabled. Native integration and performance remain unverified.
   is source-checked; CI now covers block/stream parity and each remap
   mode, along with the new drain and signal settings. Native compilation
   and actual rendering, NEON execution, and XRD664 FPS are unverified.
+
+
+Review follow-up: explicitly propagate the image-index switch through the
+interpreter fixture's sanitized environment. Add real-registry high-ID,
+wildcard precedence, exact-image and late-registration assertions in both
+modes. Exercise the actual remap API against a first-use oracle (including
+unique ascending and wrapped lists after earlier duplicate lists) and add
+the LS-probe-disabled drain variant to CI. These integration runs are added,
+not claimed to have executed locally. No whole scheduler or asynchronous
+draw-skipping changes are included.

@@ -451,6 +451,9 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
           /tmp/test_vertex_fetch_plan
           RSX_VERTEX_COMPACT_BLOCKS=1 /tmp/test_vertex_fetch_plan
+          for mode in FAST DIRECT FLAT; do
+            env PS3RECOMP_REMAP_$mode=1 /tmp/test_vertex_fetch_plan
+          done
           if grep -qw sse4_1 /proc/cpuinfo; then
             ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -msse4.1 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan_sse41 libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
             RSX_VERTEX_COMPACT_BLOCKS=1 /tmp/test_vertex_fetch_plan_sse41
@@ -751,6 +754,7 @@ jobs:
           python3 tools/test_spu_interpreter_handoff.py
           SPU_REGISTRY_IMAGE_INDEX=1 python3 tools/test_spu_interpreter_handoff.py
           python3 tools/test_spu_drain_launch.py --fast-return
+          python3 tools/test_spu_drain_launch.py --fast-return --no-ls-probes
 
       - name: Run host speed helper regressions
         run: |

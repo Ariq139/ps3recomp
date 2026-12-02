@@ -28,6 +28,7 @@ with tempfile.TemporaryDirectory(prefix='spu-interp-handoff-') as tmp:
                      'nested-stop', 'stop-code', 'halt', 'smc', 'smc-ldst', 'smc-ldst-diag', 'pure-interpreter', 'stepcap', 'negative-stepcap']:
             env = {k: v for k, v in os.environ.items()
                    if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
+            env['SPU_REGISTRY_IMAGE_INDEX'] = os.environ.get('SPU_REGISTRY_IMAGE_INDEX', '0')
             env['SPU_INTERP_DECODE_CACHE'] = cache_mode
             if mode in ('stepcap', 'negative-stepcap'):
                 env.update(YDKJ_SPU_TRACE='1', SPU_STEPCAP='2')
@@ -40,6 +41,7 @@ with tempfile.TemporaryDirectory(prefix='spu-interp-handoff-') as tmp:
     for setting in ('0', '1', 'shadow'):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
+        env['SPU_REGISTRY_IMAGE_INDEX'] = os.environ.get('SPU_REGISTRY_IMAGE_INDEX', '0')
         env.update(SPU_DISPATCH_CACHE=setting, SPU_DISPATCH_CACHE_MISSES='1')
         result = subprocess.run([str(binary), 'dcache-miss'], capture_output=True,
                                 text=True, timeout=5, cwd=tmp, env=env)
@@ -47,5 +49,15 @@ with tempfile.TemporaryDirectory(prefix='spu-interp-handoff-') as tmp:
         if result.returncode or 'shadow mismatch' in result.stderr:
             print(result.stderr[-2500:])
             failed.append('dcache-miss:' + setting)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
+    for index_mode in ('0', '1'):
+        env['SPU_REGISTRY_IMAGE_INDEX'] = index_mode
+        result = subprocess.run([str(binary), 'registry-order'], capture_output=True,
+                                text=True, timeout=5, cwd=tmp, env=env)
+        print(result.stdout.strip())
+        if result.returncode:
+            print(result.stderr[-2500:])
+            failed.append('registry-order:' + index_mode)
     if failed:
         raise SystemExit('FAILED: ' + ', '.join(failed))
