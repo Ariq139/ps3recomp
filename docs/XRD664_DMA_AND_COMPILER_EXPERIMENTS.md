@@ -108,3 +108,35 @@ Four independent experiments; all runtime fast paths default off.
 - `RSX_GPU_UPLOAD_HEAPS=1` tries device-local mapped GPU upload heaps for VP/FP constants; add `RSX_GPU_UPLOAD_VERTEX=1` for VP geometry. CMake probes modern D3D12 SDK types, and manually configured builds may define `PS3RECOMP_D3D12_GPU_UPLOAD=1` only with those headers. Driver OPTIONS16 support and a DXGI local-budget query are required. The initial allocation cap is one eighth of available budget, consumed only on success. Map or allocation failure reverts to ordinary UPLOAD heaps. The GPU_UPLOAD route retains GENERIC_READ, persistent mapping and existing parity/fences; VP buffers are unmapped/released after the existing GPU drain during shutdown. No extra staging copies. This is a conservative initial cap, not a residency guarantee; CPU reads/reordering of mapped vertices can regress, so vertex placement is independently opt-in. See [Microsoft's GPU upload heap specification](https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html).
 
 Validation: the exact standalone headers and tests for VMX scalar/SSSE3, signature collisions/precedence/publication, raw-plan snapshot/key/eviction logic, and GPU-upload budget/fallback policy passed local GCC and Clang with ASan/UBSan. The full runtime checkout, generated PPU integration, NEON, native D3D12 SDK/device execution, rendering parity, and XRD664 performance were not verified in this environment. These modes must be tested separately against the same warmed scene before changing defaults. GPU upload policy tests use mock allocation outcomes, not a GPU.
+
+
+## Upstream hot-path follow-ups (Dec 2)
+
+Adapted upstream [#888](https://github.com/sp00nznet/ps3recomp/pull/888),
+[#841](https://github.com/sp00nznet/ps3recomp/pull/841),
+[#872](https://github.com/sp00nznet/ps3recomp/pull/872),
+[#894](https://github.com/sp00nznet/ps3recomp/pull/894),
+[#899](https://github.com/sp00nznet/ps3recomp/pull/899) and
+[#889](https://github.com/sp00nznet/ps3recomp/pull/889) (MatRanc,
+MaChInEgUn3, petralithic and DriifterSelf).
+
+- `-DPS3RECOMP_SPU_DRAIN_FAST_RETURN=ON` in runtime build: skips only matched
+  ordinary returns below the existing depth-history threshold. Other
+  trampoline work, initialization, IRQ handling and guard trips stay unchanged.
+- `-DPS3RECOMP_SPU_LS_PROBES=OFF` in generated project template (or define
+  `SPU_LS_PROBES=0` on generated SPU TUs): removes quadword load/store
+  diagnostic calls. Do not use for LS/SMC/WWS diagnosis. Runtime probes and
+  private LS forwarding guards are unchanged.
+- Cache four launch-only sync diagnostic switches using existing ps3_env_once.
+- `PS3RECOMP_SPU_SIGNAL_POLL_MS=2` optionally shortens the WAIT_SIGNAL
+  fallback timeout (1..1000, default 1000 to preserve polling overhead).
+  The latched bit remains authoritative. Diagnostic drain/log elapsed time
+  uses wall time, not the number of timeouts.
+- Rate-limit the two remaining unconditional SPURS signal/idle log sites.
+- `-DPS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK=ON` on POSIX: retry 16, 32, 64
+  pause/yield iterations before starting the original timed spin. No Windows
+  lock change. The short initial retry period adds to the 20us budget.
+
+These are source adaptations, not native integration results. Rebuild and
+run the existing direct/drain, taskset wake, coherency, event, condition and
+LS diagnostic fixtures in both modes; verify rendering and audio in XRD664.

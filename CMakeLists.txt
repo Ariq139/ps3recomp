@@ -160,6 +160,14 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+option(PS3RECOMP_SPU_DRAIN_FAST_RETURN "Skip normal SPU drain returns when safe" OFF)
+option(PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK "Brief POSIX lockline retries before starting the spin timer" OFF)
+if(PS3RECOMP_SPU_DRAIN_FAST_RETURN)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPU_DRAIN_FAST_RETURN=1)
+endif()
+if(PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK=1)
+endif()
 if(PS3RECOMP_SPU_LOCKLINE_SRW)
     if(NOT WIN32)
         message(FATAL_ERROR "PS3RECOMP_SPU_LOCKLINE_SRW requires Windows")
