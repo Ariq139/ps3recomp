@@ -1,8 +1,16 @@
-# One opt-in for the CPU hot paths. Resolve old cache/normal variables without
-# creating separate cache entries: explicit legacy settings always win, and
-# unset settings follow the profile on EVERY reconfigure.
+# One XRD opt-in for CPU and experimental XRD664 build paths.
+# Resolve per-feature overrides without creating sticky cache defaults.
+# The legacy CPU-only switch still has its historical scope.
 include_guard(DIRECTORY)
-option(PS3RECOMP_OPTIMIZE "Enable experimental CPU hot-path optimizations" OFF)
+option(PS3RECOMP_XRD_OPTIMIZE "Enable XRD CPU, SPU and D3D12 build optimizations" OFF)
+option(PS3RECOMP_OPTIMIZE "Legacy CPU-only optimization profile" OFF)
+mark_as_advanced(PS3RECOMP_OPTIMIZE)
+# Preserve existing consumers of the old effective CPU-profile variable.
+# An explicit new-profile ON always includes the legacy CPU group. Do not
+# FORCE the legacy cache value: toggling XRD OFF restores its original value.
+if(PS3RECOMP_XRD_OPTIMIZE)
+    set(PS3RECOMP_OPTIMIZE ON)
+endif()
 
 function(ps3recomp_optimization_value name fallback)
     if(DEFINED ${name})
@@ -46,6 +54,31 @@ macro(ps3recomp_resolve_runtime_optimizations)
     endif()
     # This is compiled when the SDK supports it, but still gated at runtime.
     ps3recomp_optimization_value(PS3RECOMP_D3D12_GPU_UPLOAD ON)
+    foreach(_ps3_feature IN ITEMS
+            PS3RECOMP_XRD664_WIDE_VMX
+            PS3RECOMP_XRD664_SPU_HALFWORD
+            PS3RECOMP_XRD664_SMALL_DMA)
+        ps3recomp_optimization_value(${_ps3_feature} "${PS3RECOMP_XRD_OPTIMIZE}")
+    endforeach()
+    if(WIN32)
+        ps3recomp_optimization_value(PS3RECOMP_XRD664_LOCK_SHARDS "${PS3RECOMP_XRD_OPTIMIZE}")
+    else()
+        ps3recomp_optimization_value(PS3RECOMP_XRD664_LOCK_SHARDS OFF)
+    endif()
+    # Triple buffering is a Windows D3D12 experiment. An explicit slot count
+    # still wins. Unlike a CACHE default, this follows profile reconfiguration.
+    if(DEFINED PS3RECOMP_D3D12_FRAME_COUNT)
+        if(DEFINED CACHE{PS3RECOMP_D3D12_FRAME_COUNT})
+            mark_as_advanced(PS3RECOMP_D3D12_FRAME_COUNT)
+        endif()
+    elseif(WIN32 AND PS3RECOMP_XRD_OPTIMIZE)
+        set(PS3RECOMP_D3D12_FRAME_COUNT 3)
+    else()
+        set(PS3RECOMP_D3D12_FRAME_COUNT 2)
+    endif()
+    if(NOT PS3RECOMP_D3D12_FRAME_COUNT MATCHES "^[23]$")
+        message(FATAL_ERROR "PS3RECOMP_D3D12_FRAME_COUNT must be 2 or 3")
+    endif()
     unset(_ps3_feature)
     unset(_ps3_victim_default)
 endmacro()

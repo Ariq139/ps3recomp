@@ -222,7 +222,15 @@ static int spu_coh_line_enabled(void)
     int value = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
     if (value < 0) {
         const char* e = getenv("PS3RECOMP_SPU_LINE_INDEX");
+#if defined(_WIN32) && defined(PS3RECOMP_XRD_OPTIMIZE) && PS3RECOMP_XRD_OPTIMIZE && \
+    defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+        /* Sharded PPU stores require stable line membership. Select it by
+         * default only with the consolidated profile and compiled sharding.
+         * Explicit runtime OFF still forces the global-lock fallback. */
+        value = e ? !strcmp(e, "1") : 1;
+#else
         value = e && !strcmp(e, "1");
+#endif
         __atomic_store_n(&enabled, value, __ATOMIC_RELAXED);
     }
     return value;
