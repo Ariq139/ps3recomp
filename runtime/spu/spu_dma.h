@@ -483,6 +483,22 @@ static MFC_DIAG_COLD void mfc_diag_submit_hist(spu_context* spu, uint32_t lsa, u
 /* One coherent PUT implementation shared by the original path and the
  * opt-in ordinary-memory path. Preserve both scans, issuer exclusion and
  * the lockguard. The caller still performs the existing PUT notification. */
+/* Constant-length memcpy lets the host compiler select inline vector
+ * loads/stores. Eligibility and all DMA publication remain with the caller. */
+static inline void mfc_copy_bytes(void* dst,const void* src,uint32_t size)
+{
+#if defined(SPU_DMA_SMALL_COPY) && SPU_DMA_SMALL_COPY
+    switch(size) {
+    case 16: memcpy(dst,src,16);return;
+    case 32: memcpy(dst,src,32);return;
+    case 64: memcpy(dst,src,64);return;
+    case 128: memcpy(dst,src,128);return;
+    default: break;
+    }
+#endif
+    memcpy(dst,src,size);
+}
+
 static inline void mfc_copy_put(spu_context* spu,uint32_t ea,uint8_t* ea_ptr,
                                 const uint8_t* ls_ptr,uint32_t size)
 {
@@ -534,14 +550,14 @@ static inline void mfc_copy_put(spu_context* spu,uint32_t ea,uint8_t* ea_ptr,
         }
     } else if (span_reserved) {
         spu_lockline_lock();
-        memcpy(ea_ptr, ls_ptr, size);
+        mfc_copy_bytes(ea_ptr, ls_ptr, size);
         for (uint32_t a = a0; ; a += 128u) {
             if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
             if (a == a1) break;
         }
         spu_lockline_unlock();
     } else {
-        memcpy(ea_ptr, ls_ptr, size);
+        mfc_copy_bytes(ea_ptr, ls_ptr, size);
         /* Fresh scan: never recopy a line already written unlocked.
          * Resume after each notification rather than carrying a bitmap
          * byte snapshot across the lock/unlock boundary. */
@@ -620,7 +636,7 @@ static inline int mfc_try_fast_transfer(spu_context* spu,uint32_t lsa,uint64_t e
     uint8_t* ls_ptr=spu->ls+lsa;
     uint8_t* ea_ptr=vm_base+(uint32_t)ea;
     if (cmd==MFC_GET_CMD) {
-        memcpy(ls_ptr,ea_ptr,size);
+        mfc_copy_bytes(ls_ptr,ea_ptr,size);
         /* Required even for ordinary RAM: invalidate/recognize resident code. */
         extern void spu_overlay_note_get(spu_context*,uint32_t,const uint8_t*,uint32_t);
         spu_overlay_note_get(spu,(uint32_t)ea,ls_ptr,size);

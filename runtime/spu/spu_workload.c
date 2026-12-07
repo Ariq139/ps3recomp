@@ -13,6 +13,7 @@
 #include "spu_job_profile.h"
 #include "spu_image_fingerprint_tls.h"
 #include "spu_immutable_fingerprint.h"
+#include "spu_masked_hash.h"
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
 #include <stdio.h>
@@ -608,15 +609,21 @@ spu_lifted_entry_fn spu_workload_find_img_masked(const void* data, size_t n,
                                                  int* image_id_out)
 {
     const uint8_t* p = (const uint8_t*)data;
+    const char* opt=ps3_env_once("SPU_MASKED_HASH_CACHE");
+    const int fast=opt && !strcmp(opt,"1");
+    spu_masked_hash_cache cache={0};
     for (unsigned i = 0; i < s_registry_count; i++) {
         const spu_workload_entry* e = &s_registry[i];
         if (!e->var_len || e->size != n) continue;
-        /* spu_workload_fingerprint() with the variable area read as zero. */
-        uint64_t h = 1469598103934665603ULL;
-        for (size_t k = 0; k < n; k++) {
-            const uint8_t b = (k - e->var_off < e->var_len) ? 0 : p[k];
-            h ^= b;
-            h *= 1099511628211ULL;
+        /* Preserve first registered match, including duplicate geometries. */
+        uint64_t h;
+        if (fast) h=spu_masked_hash_get(&cache,p,n,e->var_off,e->var_len);
+        else {
+            h=1469598103934665603ULL;
+            for (size_t k=0;k<n;++k) {
+                const uint8_t b=(k-e->var_off<e->var_len)?0:p[k];
+                h^=b;h*=1099511628211ULL;
+            }
         }
         if (h != e->fp) continue;
         if (fp_out) *fp_out = h;

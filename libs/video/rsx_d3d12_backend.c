@@ -9020,6 +9020,12 @@ static void render_frame_impl(void)
             UINT last_stencil = 0;
             float last_blend[4] = {0};
             UINT64 last_srv = 0, last_sampler = 0, last_vpcb = 0, last_fpcb = 0;
+            const char* vertex_cache_env=getenv("RSX_D3D12_VERTEX_BIND_CACHE");
+            const int vertex_cache=state_cache && vertex_cache_env && !strcmp(vertex_cache_env,"1");
+            int vb_valid=0,ib_valid=0,raw_valid=0,raw_mode=0;
+            D3D12_VERTEX_BUFFER_VIEW last_vbv={0};
+            D3D12_INDEX_BUFFER_VIEW last_ibv={0};
+            UINT64 last_raw=0;
             for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
                 const D3D12DrawRecord* dr = &s_d3d.draws[d];
                 if (!dr->is_vp) continue;
@@ -9035,6 +9041,7 @@ static void render_frame_impl(void)
                              dr->vp_w == s_d3d.width && is_display_target_key(dr->rt_off)) {
                         captured = 1;
                         raster_valid = output_valid = root_valid = fpcb_valid = pso_valid = 0;
+                        vb_valid=ib_valid=raw_valid=0;
                         screen_copy_capture(fi, cur_rt);
                         subvp_capture(fi, cur_rt);
                         s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(
@@ -9061,6 +9068,7 @@ static void render_frame_impl(void)
                     wantm[0] != cur_m[0] ||
                     wantm[1] != cur_m[1] || wantm[2] != cur_m[2]) {
                     raster_valid = output_valid = root_valid = fpcb_valid = pso_valid = 0;
+                        vb_valid=ib_valid=raw_valid=0;
                     D3D12_CPU_DESCRIPTOR_HANDLE rh[4];
                     UINT nrt = want_none ? 0u : 1u;
                     if (nrt) rh[0] = rtv_handle;
@@ -9146,6 +9154,7 @@ static void render_frame_impl(void)
                 }
                 if (dr->is_clear) {
                     raster_valid = output_valid = root_valid = fpcb_valid = pso_valid = 0;
+                        vb_valid=ib_valid=raw_valid=0;
                     D3D12_CPU_DESCRIPTOR_HANDLE rh =
                         (cur_rt >= 0) ? off_rt_rtv(cur_rt) : rtv_handle;
                     /* RT_CLEARDBG=1: clear offscreen targets to magenta rather
@@ -9425,20 +9434,31 @@ static void render_frame_impl(void)
                 draw_vbv.SizeInBytes = dr->vertex_count * draw_stride;
                 draw_vbv.StrideInBytes = draw_stride;
                 if (dr->vp_raw_bytes) {
-                    s_d3d.cmd_list->lpVtbl->SetGraphicsRootShaderResourceView(
-                        s_d3d.cmd_list, 4, draw_vbv.BufferLocation);
-                    s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(
-                        s_d3d.cmd_list, 0, 0, NULL);
+                    /* Root SRV is re-established after any pipeline/root
+                     * invalidation, and IA state is separate from root state. */
+                    if (!vertex_cache || !raw_valid || last_raw!=draw_vbv.BufferLocation || !raw_mode)
+                        s_d3d.cmd_list->lpVtbl->SetGraphicsRootShaderResourceView(
+                            s_d3d.cmd_list, 4, draw_vbv.BufferLocation);
+                    if (!vertex_cache || !vb_valid || !raw_mode)
+                        s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 0, NULL);
+                    last_raw=draw_vbv.BufferLocation;raw_valid=vertex_cache;raw_mode=1;vb_valid=vertex_cache;
                 } else {
-                    s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(
-                        s_d3d.cmd_list, 0, 1, &draw_vbv);
+                    if (!vertex_cache || !vb_valid || raw_mode ||
+                        last_vbv.BufferLocation!=draw_vbv.BufferLocation ||
+                        last_vbv.SizeInBytes!=draw_vbv.SizeInBytes ||
+                        last_vbv.StrideInBytes!=draw_vbv.StrideInBytes)
+                        s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &draw_vbv);
+                    last_vbv=draw_vbv;raw_mode=0;vb_valid=vertex_cache;raw_valid=0;
                 }
                 if (dr->vp_raw_index_offset) {
                     D3D12_INDEX_BUFFER_VIEW ibv;
                     ibv.BufferLocation = draw_vbv.BufferLocation + dr->vp_raw_index_offset;
                     ibv.SizeInBytes = dr->vertex_count * 4u;
                     ibv.Format = DXGI_FORMAT_R32_UINT;
-                    s_d3d.cmd_list->lpVtbl->IASetIndexBuffer(s_d3d.cmd_list, &ibv);
+                    if (!vertex_cache || !ib_valid || last_ibv.BufferLocation!=ibv.BufferLocation ||
+                        last_ibv.SizeInBytes!=ibv.SizeInBytes || last_ibv.Format!=ibv.Format)
+                        s_d3d.cmd_list->lpVtbl->IASetIndexBuffer(s_d3d.cmd_list, &ibv);
+                    last_ibv=ibv;ib_valid=vertex_cache;
                     s_d3d.cmd_list->lpVtbl->DrawIndexedInstanced(s_d3d.cmd_list,
                         dr->vertex_count, 1, 0, 0, 0);
                 } else {
