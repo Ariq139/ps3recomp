@@ -5772,6 +5772,8 @@ static DXGI_FORMAT vp_tex_dxgi(rsx_texfmt fmt)
     }
 }
 
+#include "rsx_d3d12_gpu_tex_decode.h"
+
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int cube, u32 mips)
 {
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
@@ -6215,6 +6217,21 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
             fprintf(stderr, "[TEXEXACT] snapshot unavailable key=0x%08X bytes=%llu resident=%zu; no reuse\n",
                     key_off, (unsigned long long)exact_face_bytes * faces, s_vp_tex_snapshot_bytes);
     }
+    /* All inputs must be captured before GPU execution. The existing
+     * per-texture upload staging and submission fence protect their lifetime.
+     * Scratch is reused only in command-list order; growth retires old storage.
+     * Disable for CPU-pixel diagnostics or anything other than exact RGBA8 layout. */
+    const char* gpu_decode_env = getenv("RSX_D3D12_GPU_TEX_DECODE");
+    const u64 raw_bytes = (u64)w * h * 4u;
+    const int gpu_decode = gpu_decode_env && !strcmp(gpu_decode_env,"1") &&
+        _nfaces == 1 && upload_levels == 1 && swz && (basef == 0x85u || basef == 0x9Eu) &&
+        dxfmt == DXGI_FORMAT_R8G8B8A8_UNORM && bpp == 4 &&
+        !(w & (w-1u)) && !(h & (h-1u)) &&
+        raw_bytes >= 256u*1024u && raw_bytes <= 64u*1024u*1024u &&
+        raw_bytes == tl.face_bytes && raw_bytes <= upload_bytes &&
+        footprints[0].Offset == 0 && (u64)pitch*h <= UINT32_MAX &&
+        !getenv("TEX_SAVE") && !getenv("TEX_HILITE") && !getenv("TEX_MARKEMPTY") &&
+        d3d12_decode_prepare(upload_slot, (u64)pitch*h);
     for (u32 _f = 0; _f < _nfaces; _f++) {
     off    = _off0 + _f * _face_bytes;
     if (cube && getenv("CUBEDBG")) { u32 _s=0; const u8* _p = vm_base + off;
@@ -6227,8 +6244,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
      * it by calling this rather than porting the loops again. */
     const u8* decode_src = snapshot->bytes
         ? snapshot->bytes + (size_t)_f * exact_face_bytes : vm_base + off;
-    rsx_texture_decode(mapped, pitch, decode_src, w, h, &tl,
-                       rsx_texture_argb_is_rgba());
+    if (gpu_decode) memcpy(mapped, decode_src, (size_t)raw_bytes);
+    else rsx_texture_decode(mapped, pitch, decode_src, w, h, &tl,
+                            rsx_texture_argb_is_rgba());
     for (u32 level = 1; level < upload_levels; ++level) {
         const rsx_tex_level* lv = &levels[level];
         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp = &footprints[_f * upload_levels + level];
@@ -6510,7 +6528,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     }
     D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
     dst.pResource = t->res; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    src.pResource = t->up[upload_slot]; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    if (gpu_decode) d3d12_decode_record(upload_slot, t->up[upload_slot], w, h, pitch, basef);
+    src.pResource = gpu_decode ? s_decode_scratch[upload_slot] : t->up[upload_slot];
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     for (u32 sub = 0; sub < subresources; ++sub) {
         dst.SubresourceIndex = sub; /* mip + face * mip count */
         src.PlacedFootprint = footprints[sub];
@@ -13056,6 +13076,7 @@ void rsx_d3d12_backend_shutdown(void)
     wait_for_gpu();
     d3d12_collect_retired(1);
     rsx_gpu_timer_destroy(&s_gpu_timer);
+    d3d12_decode_destroy();
 
     d3d12_pipeline_cache_save();
     srv_batch_reset();
