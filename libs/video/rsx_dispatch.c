@@ -303,11 +303,19 @@ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u3
     memcpy(rsx->vp, words, count * sizeof(u32));
 }
 
+static inline void rsx_dispatch_constant_write(rsx_dispatch* rsx,u32 slot,u32 lane,u32 value)
+{
+    if(rsx->constants_track && rsx->constants[slot][lane]!=value)
+        rsx->constants_dirty|=1u<<(slot/16u);
+    rsx->constants[slot][lane]=value;
+}
+
 void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, u32 count)
 {
     const u32 max_words = RSX_DSP_NUM_CONSTANTS * 4;
     if (count > max_words)
         count = max_words;
+    if(rsx->constants_track && count)rsx->constants_dirty=UINT32_MAX;
     memcpy(rsx->constants, words, count * sizeof(u32));
 }
 
@@ -405,7 +413,7 @@ int rsx_dispatch_vp_run(rsx_dispatch* rsx, u32 method, const u8* src, u32 count)
         for (u32 i=0;i<count;++i) {
             const u32 word=(method-M_VP_UPLOAD_CONST)/4u+i, slot=load+(word>>2);
             ++rsx->seen[idx+i]; rsx->regs[idx+i]=words[i];
-            if (slot<RSX_DSP_NUM_CONSTANTS) rsx->constants[slot][word&3u]=words[i];
+            if (slot<RSX_DSP_NUM_CONSTANTS) rsx_dispatch_constant_write(rsx,slot,word&3u,words[i]);
         }
     }
     return 1;
@@ -482,7 +490,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
         const u32 slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
         if (slot < RSX_DSP_NUM_CONSTANTS)
-            rsx->constants[slot][word & 3] = arg;
+            rsx_dispatch_constant_write(rsx,slot,word&3u,arg);
         /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
          * slot range (first 400) -- what a shader's constants really were. */
         { static int lo = -2, hi = 0, n = 0;

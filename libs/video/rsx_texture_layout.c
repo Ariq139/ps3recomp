@@ -400,6 +400,24 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
         }
         return;
     }
+#if RSX_TEXTURE_AVX2
+    if(wide && tl->swizzled && w>=4u && h>=2u && !(w&(w-1u)) && !(h&(h-1u)) &&
+       sbpp==4u && dbpp==4u && (size_t)w*4u<=dst_pitch &&
+       (tl->base_format==0x85u || tl->base_format==0x9Eu)) {
+        const u32 mask=rsx_swizzle_offset(w-1u,0,l2w,l2h)&~5u;
+        for(u32 y=0;y<h;y+=2u) {
+            const u32 yoff=rsx_swizzle_offset(0,y,l2w,l2h);
+            u8* top=d+(size_t)y*dst_pitch;
+            u32 xoff=0;
+            for(u32 x=0;x<w;x+=4u) {
+                rsx_decode_argb_tile4x2_avx2(top+(size_t)x*4u,top+dst_pitch+(size_t)x*4u,
+                    src+(size_t)(xoff|yoff)*4u,argb_as_rgba,tl->base_format==0x9Eu);
+                xoff=(xoff-mask)&mask;
+            }
+        }
+        return;
+    }
+#endif
     if (tl->swizzled && w >= 2u && h >= 2u && !(w & (w - 1u)) && !(h & (h - 1u)) &&
         sbpp == 4u && dbpp == 4u &&
         (tl->base_format == 0x85u || tl->base_format == 0x9Eu)) {

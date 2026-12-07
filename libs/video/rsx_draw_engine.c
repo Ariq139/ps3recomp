@@ -4187,7 +4187,15 @@ static void sink_end(void* user, const rsx_dispatch* r)
         xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
         xf[6] = vp.translate[2];
     }
-    memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
+    if(g.rsx.constants_track) {
+        u32 dirty=g.rsx.constants_dirty;
+        /* Initial full dirty mask, then exact changed chunks. The staging
+         * bank is persistent; backend binding is still performed each draw. */
+        if(dirty==UINT32_MAX)memcpy(g.vp_cb,g.rsx.constants,RSX_DSP_NUM_CONSTANTS*16u);
+        else for(unsigned i=0;dirty;++i,dirty>>=1)
+            if(dirty&1u)memcpy(g.vp_cb+i*256u,&g.rsx.constants[i*16u],256u);
+        g.rsx.constants_dirty=0;
+    } else memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
     memcpy(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf);
     {
         float ps[RSX_VP_POINT_SIZE_ROW_FLOATS];
@@ -4571,6 +4579,7 @@ int rsx_draw_engine_init(u32 width, u32 height)
     sink.inline_index_array = sink_inline_indices;
     sink.flip             = sink_flip;
     rsx_dispatch_init(&g.rsx, &sink);
+    {const char* e=getenv("RSX_ENG_CONSTANT_DIRTY");g.rsx.constants_track=e && !strcmp(e,"1");g.rsx.constants_dirty=UINT32_MAX;}
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
     rsx_vp_generation_init(&g.rsx.vp_generation,1);
 #endif

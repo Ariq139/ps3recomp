@@ -135,6 +135,8 @@ struct rsx_dispatch {
     u32 vp[RSX_DSP_VP_WORDS];         /* transform (vertex) program words   */
     rsx_vp_generation vp_generation; /* opt-in on the sole-writer draw engine */
     u32 constants[RSX_DSP_NUM_CONSTANTS][4]; /* vec4 f32 bit patterns       */
+    u32 constants_dirty; /* 32 chunks of 16 vec4s, sole-consumer opt-in */
+    int constants_track;
 
     rsx_dispatch_sink sink;
 

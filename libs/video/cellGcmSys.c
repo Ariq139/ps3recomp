@@ -33,6 +33,9 @@ static u32 s_gcm_context_ea = 0;
 #include <stdlib.h>
 #include "../../include/ps3emu/ps3_opt_env.h"
 #include <stdint.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "ps3emu/log_first.h"
 #include "../../runtime/ps3_log.h"   /* ps3_log_verbose: the per-call tile/zcull lines */
 
@@ -1675,6 +1678,48 @@ static u8* gcm_rows(u32 bytes)
     return rows;
 }
 
+/* Coordinates are computed once for a clipped, staged 32-bit source row.
+ * The AVX2 gather only reads four-byte pixels inside the existing row
+ * buffer. No new direct guest-memory access or write ordering is introduced. */
+static int nv3089_simd_enabled(void)
+{
+#if defined(__AVX2__)
+    static int mode=-1;
+    if(mode<0){const char* e=getenv("GCM_NV3089_SIMD_SCALE");mode=e && !strcmp(e,"1");}
+    return mode;
+#else
+    return 0;
+#endif
+}
+static u32* nv3089_scale_indices(u32 xa,u32 xb,u32 in_w,u32 u0)
+{
+    static u32* indices;
+    static u32 cap;
+    if(!nv3089_simd_enabled() || !in_w || xb<=xa || xb-xa<8u)return NULL;
+    if(cap<xb-xa) {
+        u32* next=(u32*)realloc(indices,(size_t)(xb-xa)*sizeof(u32));
+        if(!next)return NULL;
+        indices=next;cap=xb-xa;
+    }
+    for(u32 x=xa;x<xb;++x) {
+        const u32 sx=(u32)((nv3089_origin(u0)+(u64)x*s_nv3089.ds_dx)>>20);
+        indices[x-xa]=sx<in_w?sx:in_w-1u;
+    }
+    return indices;
+}
+static void nv3089_scale_row32(u8* dst,const u8* src,const u32* indices,u32 n)
+{
+    u32 i=0;
+#if defined(__AVX2__)
+    for(;n-i>=8u;i+=8u) {
+        const __m256i ix=_mm256_loadu_si256((const __m256i*)(indices+i));
+        const __m256i pixels=_mm256_i32gather_epi32((const int*)src,ix,4);
+        _mm256_storeu_si256((__m256i*)(dst+(size_t)i*4u),pixels);
+    }
+#endif
+    for(;i<n;++i)memcpy(dst+(size_t)i*4u,src+(size_t)indices[i]*4u,4u);
+}
+
 static void nv3089_blit(void)
 {
     u32 out_w = s_nv3089.out_sz & 0xFFFF, out_h = s_nv3089.out_sz >> 16;
@@ -1892,12 +1937,14 @@ static void nv3089_blit(void)
         u32 xa = 0, xb = out_w;
         if (out_x < cx0) xa = cx0 - out_x;
         if ((u64)out_x + xb > cx1) xb = cx1 > out_x ? cx1 - out_x : 0;
+        const u32* scale_indices=bpp==4u?nv3089_scale_indices(xa,xb,in_w,u0):NULL;
         for (u32 y = 0; y < out_h && xa < xb; y++) {
             const u32 dy = out_y + y;
             if (dy < cy0 || dy >= cy1) continue;
             const u32 sy = (u32)((nv3089_origin(v0) + (u64)y * s_nv3089.dt_dy) >> 20);
             rsx_tiled_read(&s_gcm_mem, sloc, s_nv3089.in_off + sy * in_pitch, srow, in_w * bpp);
-            for (u32 x = xa; x < xb; x++) {
+            if(scale_indices)nv3089_scale_row32(drow+(size_t)xa*4u,srow,scale_indices,xb-xa);
+            else for (u32 x = xa; x < xb; x++) {
                 u32 sx = (u32)((nv3089_origin(u0) + (u64)x * s_nv3089.ds_dx) >> 20);
                 if (sx >= in_w) sx = in_w - 1u;
                 memcpy(drow + x * bpp, srow + sx * bpp, bpp);

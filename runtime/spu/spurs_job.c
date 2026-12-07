@@ -279,7 +279,15 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
             (void)spu_job_reset_add_tail(&reset_plan, job_desc_size);
         }
     }
-    if (planned) {
+    const int watched_reset=job_context_clear_watched_ls(ctx,ctx->ls_store,sizeof(ctx->ls_store));
+    if (watched_reset) {
+        const size_t ls_offset=offsetof(spu_context,ls_store);
+        const size_t ls_end=ls_offset+sizeof(ctx->ls_store);
+        memset(ctx,0,ls_offset);
+        memset((uint8_t*)ctx+ls_end,0,sizeof(*ctx)-ls_end);
+        spu_context_init_defaults(ctx,0);
+        job_context_reset_watch(ctx);
+    } else if (planned) {
         const size_t ls_offset = offsetof(spu_context, ls_store);
         const size_t ls_end = ls_offset + sizeof(ctx->ls_store);
         memset(ctx, 0, ls_offset);
