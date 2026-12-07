@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 # We import the disassembler from the same directory.
 # ---------------------------------------------------------------------------
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ppu_memory_runs import MEMORY_MNEMONICS, fuse_adjacent_memory
 from register_regions import (PPU_PURE_GPR, PPU_CFG_GPR, PureGprLine,
                               promote_register_regions, promote_ppu_cfg_loops)
 
@@ -1263,6 +1264,7 @@ class PPULifter:
         emitted_labels: set[int] = set()
         promote_cfg = os.environ.get("PS3RECOMP_PPU_CFG_REGIONS") == "1" and not self.insn_patches
         promote_gprs = os.environ.get("PS3RECOMP_PROMOTE_PPU_GPRS") == "1" and not self.insn_patches
+        adjacent_mem = os.environ.get("PS3RECOMP_PPU_ADJACENT_MEMORY") == "1" and not self.insn_patches
         for insn in range_insns:
             # Label
             if insn.addr in internal_targets:
@@ -1277,7 +1279,8 @@ class PPULifter:
             if c_line:
                 emitted = f"    {c_line}"
                 if patch is None and ((promote_gprs and insn.mnemonic in PPU_PURE_GPR)
-                                      or (promote_cfg and insn.mnemonic in PPU_CFG_GPR)):
+                                      or (promote_cfg and insn.mnemonic in PPU_CFG_GPR)
+                                      or (adjacent_mem and insn.mnemonic in MEMORY_MNEMONICS)):
                     emitted = PureGprLine(emitted, "ppu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
 
@@ -4325,6 +4328,8 @@ class PPULifter:
         lines.append(f"void {weak}{func.name}(ppu_context* ctx) {{")
         lines.append("    PPU_MM_SNAP")
         body = func.body_lines
+        if os.environ.get("PS3RECOMP_PPU_ADJACENT_MEMORY") == "1" and not self.insn_patches:
+            body = fuse_adjacent_memory(body)
         if os.environ.get("PS3RECOMP_PPU_CFG_REGIONS") == "1" and not self.insn_patches:
             body = promote_ppu_cfg_loops(body)
         body = _fuse_cr(body)

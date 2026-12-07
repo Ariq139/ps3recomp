@@ -1237,14 +1237,18 @@ class SPULifter:
             if leaves:
                 # Only substitute the exact direct-call bracket. No tail,
                 # indirect, stub or external calls are changed.
-                pattern = r"(ctx->host_depth\+\+; )([A-Za-z_]\w*spu_func_[0-9A-Fa-f]{8}|spu_func_[0-9A-Fa-f]{8})\(ctx\);(?= spu_drain_call\(ctx,)"
+                pattern = r"(ctx->host_depth\+\+; )([A-Za-z_]\w*spu_func_[0-9A-Fa-f]{8}|spu_func_[0-9A-Fa-f]{8})\(ctx\);( spu_drain_call\(ctx,)"
+                leaf_drain=os.environ.get("PS3RECOMP_SPU_LEAF_DRAIN")=="1"
                 def inline_call(match):
                     code=leaves.get(match[2])
-                    return match[1]+"{ "+code+" }" if code is not None else match[0]
+                    if code is None: return match[0]
+                    drain=" spu_drain_leaf_return(ctx," if leaf_drain else match[3]
+                    return match[1]+"{ "+code+" }"+drain
                 body=[re.sub(pattern,inline_call,x) if "ctx->host_depth++; " in x else x for x in body]
             if not self.trace and (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma):
                 body = optimize_spu_regions(body,dma=self.fuse_mfc_setup,
-                                            ls=self.forward_private_ls,pair=self.pair_fma)
+                                            ls=self.forward_private_ls,pair=self.pair_fma,
+                                            ls_region=self.forward_private_ls and os.environ.get("PS3RECOMP_SPU_LS_REGION")=="1")
             if not self.trace and os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1":
                 body = promote_spu_cfg_loops(body)
             if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:

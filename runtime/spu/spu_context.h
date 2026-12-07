@@ -1158,6 +1158,23 @@ static inline void spu_pchist_tick(const spu_context* ctx)
 extern volatile int g_spu_direct;                /* spu_drain.c: -1 unread, 0 off, 1 on */
 extern uint8_t g_spu_stack_reset_hint[1024];     /* spu_channels.c, by (entry >> 2) & 1023 */
 void spu_direct_init(void);
+/* Generated proven integer leaves already retain the outer depth/return
+ * bracket. Inline only the exact no-transfer return that spu_drain_call
+ * already permits; everything else must enter the original runtime. */
+static inline void spu_drain_leaf_return(spu_context* ctx,uint32_t return_pc)
+{
+#if defined(PS3RECOMP_SPU_DRAIN_FAST_RETURN) && PS3RECOMP_SPU_DRAIN_FAST_RETURN
+    const uint32_t limit=g_spu_depth_guard_limit;
+    if(g_spu_direct>=0 && limit && ctx->host_depth<limit/2u &&
+       (ctx->pc&SPU_LS_MASK)==(return_pc&SPU_LS_MASK)) {
+        if(!g_spu_trampoline_fn)return;
+        if(g_spu_trampoline_fn==spu_indirect_branch) {
+            g_spu_trampoline_fn=0;return;
+        }
+    }
+#endif
+    spu_drain_call(ctx,return_pc);
+}
 #if defined(__clang__) && defined(__has_attribute)
 #  if __has_attribute(musttail)
 #    define SPU_DIRECT_TAILCALLS 1
