@@ -27,10 +27,12 @@ static inline void jq_heads_refresh(JqDispatchHeads* h,unsigned q)
     else h->ready&=~(1u<<q);
 }
 
-static inline JqTask* jq_heads_take_ready(JqDispatchHeads* h)
+/* Restrict selection to a subset without changing the authoritative ready
+ * mask or the original per-queue barrier predicates. */
+static inline JqTask* jq_heads_take_ready_mask(JqDispatchHeads* h,uint32_t allowed)
 {
     JqTask* best=NULL;
-    uint32_t mask=h->ready;
+    uint32_t mask=h->ready&allowed;
     while(mask) {
         unsigned q=0;
         uint32_t bits=mask;
@@ -49,6 +51,11 @@ static inline JqTask* jq_heads_take_ready(JqDispatchHeads* h)
         jq_heads_refresh(h,q);
     }
     return best;
+}
+
+static inline JqTask* jq_heads_take_ready(JqDispatchHeads* h)
+{
+    return jq_heads_take_ready_mask(h,UINT32_MAX);
 }
 
 static inline JqTask* jq_heads_take(JqDispatchHeads* h)

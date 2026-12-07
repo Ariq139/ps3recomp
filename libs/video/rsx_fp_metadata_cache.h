@@ -17,6 +17,7 @@
 typedef struct {
     const u8* source;
     u32 bytes, hash, units;
+    u64 watch_epoch;
     /* Derived metadata survives a validated constant-payload refresh. */
     rsx_fp_texture_usage usage;
     int usage_state, structural_valid;
@@ -39,6 +40,12 @@ typedef struct {
     unsigned char next[32];
     u64 decoded_vectors, deferred_refreshes;
     u64 sparse_decodes, dirty_slots_skipped;
+    /* Optional backend-owned guest watch callbacks. Zero-initialized caches
+     * (including tests and non-guest consumers) keep exact comparisons. */
+    u64 (*watch_arm)(const u8*,u32);
+    int (*watch_clean)(const u8*,u32,u64);
+    u64 watch_hits,watch_audits;
+    int watch_failed;
 } rsx_fp_metadata_cache;
 
 static inline rsx_fp_metadata* rsx_fp_metadata_slot(rsx_fp_metadata_cache* cache,
@@ -103,6 +110,20 @@ static inline void rsx_fp_metadata_decode_dirty(rsx_fp_metadata_cache* cache,
     e->dirty_count = 0;
 }
 
+/* Arm BEFORE confirming the stored snapshot against live memory. A write
+ * during confirmation invalidates the stamp. Never watch an unvalidated
+ * program extent, or treat a hash match as proof of unchanged bytes. */
+static inline void rsx_fp_metadata_watch_publish(rsx_fp_metadata_cache* cache,
+    rsx_fp_metadata* e)
+{
+    e->watch_epoch=0;
+    if(!cache->watch_arm || !cache->watch_clean || cache->watch_failed ||
+       e->bytes<512u)return;
+    const u64 epoch=cache->watch_arm(e->source,e->bytes);
+    if(epoch && !memcmp(e->snapshot,e->source,e->bytes) &&
+       cache->watch_clean(e->source,e->bytes,epoch))e->watch_epoch=epoch;
+}
+
 static rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* cache,
     const u8* code, int need_constants)
 {
@@ -121,7 +142,19 @@ static rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* cache,
     const int decode_now = need_constants || !lazy_constants;
     rsx_fp_metadata* e = rsx_fp_metadata_slot(cache, code, associative);
     if (e->bytes && e->source == code) {
+        if(e->watch_epoch && cache->watch_clean && !cache->watch_failed &&
+           cache->watch_clean(code,e->bytes,e->watch_epoch)) {
+            if((++cache->watch_audits&31u)!=0 ||
+               !memcmp(e->snapshot,code,e->bytes)) {
+                ++cache->watch_hits;
+                if(decode_now)rsx_fp_metadata_decode_dirty(cache,e,indexed_dirty);
+                return e;
+            }
+            if(cache->watch_clean(code,e->bytes,e->watch_epoch))cache->watch_failed=1;
+        }
+        e->watch_epoch=0;
         if (!memcmp(e->snapshot, code, e->bytes)) {
+            rsx_fp_metadata_watch_publish(cache,e);
             if (decode_now) rsx_fp_metadata_decode_dirty(cache, e, indexed_dirty);
             return e;
         }
@@ -149,6 +182,7 @@ static rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* cache,
                 }
             }
             memcpy(e->snapshot, captured, e->bytes);
+            rsx_fp_metadata_watch_publish(cache,e);
             if (decode_now) rsx_fp_metadata_decode_dirty(cache, e, indexed_dirty);
             else if (e->dirty_count) ++cache->deferred_refreshes;
             return e;
@@ -172,6 +206,7 @@ static rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* cache,
     e->constants.count = count;
     memcpy(e->offsets, offsets, count * sizeof(offsets[0]));
     memcpy(e->snapshot, captured, bytes);
+    rsx_fp_metadata_watch_publish(cache,e);
     rsx_fp_metadata_mark_all(e, indexed_dirty);
     if (decode_now) rsx_fp_metadata_decode_dirty(cache, e, indexed_dirty);
     else if (count) ++cache->deferred_refreshes;

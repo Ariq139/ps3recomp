@@ -2984,6 +2984,26 @@ static const char* d3d12_setting_rtt_savea(void)
 
 #include "rsx_fp_metadata_cache.h"
 static rsx_fp_metadata_cache s_fp_metadata;
+static int d3d12_fp_watch_ea(const u8* code,u32 bytes,u32* ea)
+{
+    extern u8* vm_base;
+    const uintptr_t base=(uintptr_t)vm_base,p=(uintptr_t)code;
+    if(!vm_base || p<base || p-base>UINT32_MAX ||
+       (u64)(p-base)+bytes>UINT64_C(0x100000000))return 0;
+    *ea=(u32)(p-base);
+    return 1;
+}
+static u64 d3d12_fp_watch_arm(const u8* code,u32 bytes)
+{
+    u32 ea;
+    return d3d12_fp_watch_ea(code,bytes,&ea) && vm_watch_enable()
+        ? vm_watch_arm_writable(ea,bytes) : 0;
+}
+static int d3d12_fp_watch_clean(const u8* code,u32 bytes,u64 epoch)
+{
+    u32 ea;
+    return d3d12_fp_watch_ea(code,bytes,&ea) && vm_watch_stamp_clean(ea,bytes,epoch);
+}
 
 static u32 vp_hash_ucode(const u8* p, u32 n)
 {
@@ -13344,6 +13364,12 @@ static rsx_backend s_d3d12_backend = {0};
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
+    memset(&s_fp_metadata,0,sizeof(s_fp_metadata));
+    { const char* e=ps3_opt_env("RSX_D3D12_FP_WATCH");
+      if(e && !strcmp(e,"1")) {
+          s_fp_metadata.watch_arm=d3d12_fp_watch_arm;
+          s_fp_metadata.watch_clean=d3d12_fp_watch_clean;
+      } }
     s_vp_cb_cache.valid=0;
     s_vp_const_owner=NULL;
     s_vp_const_epoch=s_vp_const_revision=0;

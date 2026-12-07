@@ -594,6 +594,7 @@ static JqTask* jq_alloc_task(u32 bytes)
     const unsigned c = jq_alloc_class(bytes);
     if (c < JQ_MAILBOX_CLASSES && jq_worker_mailbox_enabled())
         for (unsigned w = 0; w < JQ_WORKER_MAX; ++w) {
+            if(!atomic_load_explicit(&s_worker_mailbox[w][c],memory_order_relaxed))continue;
             JqTask* cached = atomic_exchange_explicit(&s_worker_mailbox[w][c], NULL,
                                                       memory_order_acq_rel);
             if (cached) return cached;
@@ -741,10 +742,41 @@ static void jq_enqueue_locked(JqTask* t)
     }
 }
 
+/* Only already eligible queue heads that satisfy a concrete registered
+ * completion dependency can bypass the global oldest head. Force at least
+ * one oldest dispatch between preference dispatches. No inferred dependency,
+ * no barrier relaxation; cross-queue dependency graphs remain unknown. */
+static JqTask* jq_take_wait_preferred(void)
+{
+    static int mode=-1;
+    static unsigned prefer_next=1;
+    if(mode<0) { const char* e=ps3_opt_env("SPURS_JQ_WAIT_PRIORITY");
+        mode=e && !strcmp(e,"1"); }
+    if(mode && prefer_next && jq_targeted_wake_enabled()) {
+        uint32_t mask=0;
+        for(unsigned slot=0;slot<CELL_SPURS_JQ_MAX_QUEUES;++slot) {
+            if(!(s_dispatch_heads.ready&(1u<<slot)))continue;
+            JqTask* t=s_dispatch_heads.head[slot];
+            if(!t || !jq_task_runnable(t))continue;
+            for(JqCompletionWaiter* w=s_jq_targeted_waiters[slot];w;w=w->next) {
+                if(w->generation!=s_jq_queue_generation[slot])continue;
+                if(w->id ? w->id==t->id :
+                   ((w->mask&(1u<<t->tag)) && t->tag_serial<=w->target[t->tag])) {
+                    mask|=1u<<slot; break;
+                }
+            }
+        }
+        JqTask* t=jq_heads_take_ready_mask(&s_dispatch_heads,mask);
+        if(t) {prefer_next=0;return t;}
+    }
+    prefer_next=1;
+    return jq_heads_take_ready(&s_dispatch_heads);
+}
+
 static JqTask* jq_take_runnable(void)
 {
     if (jq_heads_enabled()) {
-        JqTask* t = jq_ready_enabled()?jq_heads_take_ready(&s_dispatch_heads):jq_heads_take(&s_dispatch_heads);
+        JqTask* t = jq_ready_enabled()?jq_take_wait_preferred():jq_heads_take(&s_dispatch_heads);
         if (t) { assert(s_waiting_tasks); --s_waiting_tasks; }
         return t;
     }
