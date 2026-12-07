@@ -296,11 +296,14 @@ static int jq_completion_pending(uint32_t slot, uint32_t mask,
 }
 #include "jq_completion_wait.h"
 
+static void jq_ready_refresh_locked(unsigned q);
+
 /* Both sync and async completions use this path under the lock. */
 static void jq_finish_locked(JqTask* t, s32 status)
 {
     JqState* q = &s_queues[t->queue_slot];
     jq_pending_remove(q, t);
+    jq_ready_refresh_locked(t->queue_slot);
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
     jq_id_remove(&q->completed_ids,q->completedIds[q->completedHead],q->completedHead);
     jq_id_insert(&q->completed_ids,t->id,q->completedHead);
@@ -607,11 +610,23 @@ static int jq_heads_enabled(void)
     return cached;
 }
 
+static int jq_ready_enabled(void)
+{
+    static int mode=-1;
+    if(mode<0){const char* e=getenv("SPURS_JQ_READY_HEADS");mode=e && !strcmp(e,"1");}
+    return mode && jq_heads_enabled();
+}
+static void jq_ready_refresh_locked(unsigned q)
+{
+    if(jq_ready_enabled())jq_heads_refresh(&s_dispatch_heads,q);
+}
+
 static void jq_enqueue_locked(JqTask* t)
 {
     ++s_waiting_tasks;
     if (jq_heads_enabled()) {
         jq_heads_enqueue(&s_dispatch_heads, t);
+        jq_ready_refresh_locked(t->queue_slot);
     } else {
         t->next = NULL;
         if (s_task_tail) s_task_tail->next = t;
@@ -623,7 +638,7 @@ static void jq_enqueue_locked(JqTask* t)
 static JqTask* jq_take_runnable(void)
 {
     if (jq_heads_enabled()) {
-        JqTask* t = jq_heads_take(&s_dispatch_heads);
+        JqTask* t = jq_ready_enabled()?jq_heads_take_ready(&s_dispatch_heads):jq_heads_take(&s_dispatch_heads);
         if (t) { assert(s_waiting_tasks); --s_waiting_tasks; }
         return t;
     }

@@ -51,7 +51,7 @@ import sys
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from register_regions import (SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine,
+from register_regions import (_candidate, SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine,
                               promote_register_regions, promote_spu_cfg_loops)
 from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
 from spu_const_shuffle import ShuffleFacts
@@ -588,6 +588,7 @@ class SPULifter:
         promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1"
                         or os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1") and not self.trace
         pure = SPU_PURE_GPR | (SPU_FLOAT_GPR if self.float_regions else frozenset())
+        leaf_inline = os.environ.get("PS3RECOMP_SPU_INLINE_LEAVES") == "1" and not self.trace
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
                 continue
@@ -624,7 +625,9 @@ class SPULifter:
                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")
                 emitted = f"    {c}"
                 region = (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma) and not self.trace
-                if (promote_gprs and insn.mnemonic in pure) or (region and insn.mnemonic in REGION_MNEMONICS):
+                if ((promote_gprs and insn.mnemonic in pure) or
+                        (leaf_inline and insn.mnemonic in SPU_PURE_GPR) or
+                        (region and insn.mnemonic in REGION_MNEMONICS)):
                     emitted = PureGprLine(emitted, "spu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
@@ -1202,12 +1205,41 @@ class SPULifter:
         lines.append("")
         return "\n".join(lines)
 
+    def _inlineable_leaves(self):
+        """Only exact decoded, context-free integer statements followed by
+        a normal link return. Keep the original call bracket and drain:
+        depth guards, diagnostics, pending transfers and return-PC checks
+        therefore still execute at the same architectural boundary."""
+        if (self.trace or self.reloc or getattr(self,"weak_emit",False)
+                or os.environ.get("PS3RECOMP_SPU_INLINE_LEAVES") != "1"):
+            return {}
+        leaves={}
+        for f in self.functions:
+            b=f.body_lines
+            if not 2<=len(b)<=9 or str(b[-1]).strip()!="SPU_RET(ctx);":
+                continue
+            if all(isinstance(x,PureGprLine) and x.arch=="spu"
+                   and x.mnemonic in SPU_PURE_GPR and _candidate(x,"spu")
+                   for x in b[:-1]):
+                # Preserve actual r0 value even if an instruction changed it.
+                leaves[f.name]=" ".join(str(x).strip() for x in b[:-1])+" ctx->pc = ctx->gpr[0]._u32[0];"
+        return leaves
+
     def emit_source(self,header_name: str) -> str:
         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
+        leaves = self._inlineable_leaves()
         for f in self.functions:
             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
             body = f.body_lines
+            if leaves:
+                # Only substitute the exact direct-call bracket. No tail,
+                # indirect, stub or external calls are changed.
+                pattern = r"(ctx->host_depth\+\+; )([A-Za-z_]\w*spu_func_[0-9A-Fa-f]{8}|spu_func_[0-9A-Fa-f]{8})\(ctx\);(?= spu_drain_call\(ctx,)"
+                def inline_call(match):
+                    code=leaves.get(match[2])
+                    return match[1]+"{ "+code+" }" if code is not None else match[0]
+                body=[re.sub(pattern,inline_call,x) if "ctx->host_depth++; " in x else x for x in body]
             if not self.trace and (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma):
                 body = optimize_spu_regions(body,dma=self.fuse_mfc_setup,
                                             ls=self.forward_private_ls,pair=self.pair_fma)

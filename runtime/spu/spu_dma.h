@@ -1462,6 +1462,26 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
     }
 }
 
+/* Private-image ordinary commands can bypass the submit diagnostic body,
+ * but never the repeat watchdog, tag bookkeeping or transfer eligibility.
+ * Resolve every omitted diagnostic's presence at startup. */
+static inline int mfc_submit_fast_enabled(void)
+{
+    static int mode=-1;
+    int on=__atomic_load_n(&mode,__ATOMIC_ACQUIRE);
+    if(on<0) {
+        const char* e=getenv("SPU_DMA_FAST_SUBMIT");
+        on=e && !strcmp(e,"1") && !mfc_diag_mask() &&
+            !getenv("SPU_WATCHEA") && !getenv("SPU_WATCHLSA") &&
+            !getenv("SPU_ROWCOV") && !getenv("SPU_VRAMPC") &&
+            !getenv("SPU_H2LSRC") && !getenv("SPU_DMATRACE") &&
+            !getenv("SPU_DMATRACE_ALL") && !getenv("SPU_DMATRACE_RAW") &&
+            !getenv("YDKJ_CRI_CHAIN") && !getenv("SPU_CMDDUMP");
+        __atomic_store_n(&mode,on,__ATOMIC_RELEASE);
+    }
+    return on;
+}
+
 static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 {
     const unsigned diag = mfc_diag_mask();
@@ -1471,7 +1491,12 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     uint32_t size = spu->mfc_size;
     uint32_t tag  = spu->mfc_tag & 0x1F;
     int rc = 0;
-
+    const int fast_submit=mfc_submit_fast_enabled() && mfc_fast_image()>=0 &&
+        spu->image_id==mfc_fast_image() && spu->spurs_job_services &&
+        !spu->policy_mode && !spu->spu_group_id && spu->ls==spu->ls_store &&
+        (cmd==MFC_GET_CMD || cmd==MFC_PUT_CMD) &&
+        ea>=0x10000u && ea<0x10000000ull;
+    if(!fast_submit) {
     /* SPU_WATCHEA=<hex guest addr>: report every DMA whose destination range
      * covers one word, with the SPU id, its pc and the value the word holds
      * after the transfer.
@@ -1715,6 +1740,8 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
         }
     }
 
+    } /* full submit diagnostics and title-specific repair */
+
     /* A job re-issuing the SAME transfer forever is wedged, not slow: nothing
      * about its state can change if the DMA is all it is doing. This used to
      * count only REJECTED transfers, so once the EA check started committing
@@ -1806,6 +1833,11 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
         /* For synchronous emulation these are no-ops; all prior DMAs
          * have already completed. */
         mfc->tag_completed |= (1u << tag);
+        return 0;
+    }
+
+    if(fast_submit && mfc_try_fast_transfer(spu,lsa,ea,size,cmd)) {
+        if(!(spu->list_stall_mask & (1u<<tag)))mfc->tag_completed|=1u<<tag;
         return 0;
     }
 

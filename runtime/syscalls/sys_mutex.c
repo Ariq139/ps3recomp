@@ -71,6 +71,40 @@ void sys_mutex_unpin(sys_mutex_info* m)
     __atomic_sub_fetch(&s_lifetime[m - g_sys_mutexes], 1, __ATOMIC_ACQ_REL);
 }
 
+#ifdef _WIN32
+typedef BOOL (WINAPI *mtx_wait_address_fn)(volatile VOID*,PVOID,SIZE_T,DWORD);
+typedef VOID (WINAPI *mtx_wake_address_fn)(PVOID);
+static mtx_wait_address_fn s_mtx_wait_address;
+static mtx_wake_address_fn s_mtx_wake_address;
+static INIT_ONCE s_mtx_wait_once=INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK mtx_wait_init(PINIT_ONCE once,PVOID arg,PVOID* out)
+{
+    (void)once;(void)arg;(void)out;
+    const char* e=getenv("PS3RECOMP_MUTEX_ADDRESS_WAIT");
+    if(e && !strcmp(e,"1")) {
+        HMODULE kernel=GetModuleHandleW(L"kernel32.dll");
+        if(kernel) {
+            s_mtx_wait_address=(mtx_wait_address_fn)GetProcAddress(kernel,"WaitOnAddress");
+            s_mtx_wake_address=(mtx_wake_address_fn)GetProcAddress(kernel,"WakeByAddressAll");
+        }
+    }
+    return TRUE;
+}
+static int mtx_address_wait_enabled(void)
+{
+    InitOnceExecuteOnce(&s_mtx_wait_once,mtx_wait_init,NULL,NULL);
+    return s_mtx_wait_address && s_mtx_wake_address;
+}
+void sys_mutex_notify_unlocked(sys_mutex_info* m)
+{
+    if(mtx_address_wait_enabled()) {
+        __atomic_fetch_add(&m->unlock_generation,1u,__ATOMIC_RELEASE);
+        if(__atomic_load_n(&m->waiters,__ATOMIC_ACQUIRE)>0)
+            s_mtx_wake_address(&m->unlock_generation);
+    }
+}
+#endif
+
 static int mtx_find_free(void)
 {
     for (int i = 0; i < SYS_MUTEX_MAX; i++) {
@@ -337,14 +371,19 @@ int64_t sys_mutex_lock(ppu_context* ctx)
          * Safe to poll: TryEnterCriticalSection's success IS the atomic
          * acquire, so there's no separate signal to miss between polls. */
         int64_t deadline = lv2_usec_deadline(timeout_us);
-        while (!TryEnterCriticalSection(&m->cs)) {
+        const int address_wait=timeout_us>=1000 && mtx_address_wait_enabled();
+        for (;;) {
+            uint32_t generation=address_wait?__atomic_load_n(&m->unlock_generation,__ATOMIC_ACQUIRE):0;
+            if(TryEnterCriticalSection(&m->cs))break;
             if (lv2_deadline_passed(deadline)) {
                 __atomic_sub_fetch(&m->waiters, 1, __ATOMIC_SEQ_CST);
                 sys_mutex_unpin(m);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
             if (timeout_us < 1000) SwitchToThread();
-            else                   Sleep(1);
+            else if(address_wait)
+                (void)s_mtx_wait_address(&m->unlock_generation,&generation,sizeof(generation),1);
+            else Sleep(1);
         }
     }
 #else
@@ -508,6 +547,7 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
 
 #ifdef _WIN32
     LeaveCriticalSection(&m->cs);
+    if(!depth)sys_mutex_notify_unlocked(m);
 #else
     pthread_mutex_unlock(&m->mtx);
 #endif
