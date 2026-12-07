@@ -48,7 +48,15 @@ No matching runtime replay capture was available during this round.
 ## Validation and limitations
 
 Added targeted PPU adjacent-memory, SPU forwarding and capture-only discovery
-fixtures. The local container cannot resolve github.com or raw.githubusercontent.com
+fixtures. The three PPU generator fixture tests passed in an isolated local copy.
+The module and fixture match committed Git blobs
+`76569725292b2fcc268a67fb86abfcec427604cf` and
+`d1867301eaf8af15ed55325a77548a9cb693a00d`; only the `PureGprLine`
+class was copied from the otherwise unavailable dependency. This validates
+emission and rejection cases, not generated native execution. The new SPU
+forwarding and discovery fixtures have not been executed here.
+
+The local container cannot resolve github.com or raw.githubusercontent.com
 and has no full checkout; integrated builds and tests have not been run.
 These source changes require actual Windows/Linux compilation, SPURS race
 and shutdown stress, reservation/watch checks, generated-code differential
