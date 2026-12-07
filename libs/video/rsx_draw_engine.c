@@ -4561,6 +4561,13 @@ void rsx_draw_engine_shutdown(void)
     g.be = be;
 }
 
+int rsx_draw_engine_vp_run(u32 method, const u8* src, u32 count)
+{
+    if (!g.ready) return 0;
+    /* VP upload windows cannot touch the texture decode cache. */
+    return rsx_dispatch_vp_run(&g.rsx, method, src, count);
+}
+
 void rsx_draw_engine_method(u32 method, u32 arg)
 {
     if (!g.ready) return;

@@ -183,6 +183,8 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
 
 /* Dispatch one register write. */
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
+/* Pure incrementing shader upload window; no mutation on rejection. */
+int rsx_dispatch_vp_run(rsx_dispatch* rsx, u32 method, const u8* src, u32 count);
 
 /* ---- decoded state getters -------------------------------------------- */
 

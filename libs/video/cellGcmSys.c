@@ -2990,6 +2990,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
         const char* e = ps3_opt_env("RSX_RAW_COALESCE_PAIR");
         pair_enabled = e && !strcmp(e, "1") && !getenv("TCONST_FIFO");
     }
+    static int shader_runs = -1;
+    if (shader_runs < 0) {
+        const char* e = getenv("GCM_SHADER_RUNS");
+        shader_runs = e && !strcmp(e,"1") && !getenv("TCONST_FIFO") &&
+            !getenv("RSX_VERTEX_STATE_TRACE");
+    }
     const int live_draw = rsx_live_draw_enabled();
     const int draw_engine = rsx_draw_engine_enabled();
     /* rsx_state feeds only the legacy vtable backend. With the draw engine
@@ -3504,6 +3510,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                 const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
                 if (dea) {
+                    /* Only fully published incrementing subchannel-0 shader
+                     * uploads. Restrict to exactly one register-file engine so
+                     * rejection never leaves a partially dispatched packet.
+                     * The legacy mirror still receives every applicable word. */
+                    if (shader_runs && !s_rsx_trace && !history && !PS3_FT_ON() &&
+                        type == 0 && subch == 0 && count >= 2 &&
+                        (live_draw != draw_engine) && s_fifo_getoff < put &&
+                        (u64)s_fifo_getoff + 4u + (u64)count*4u <= put &&
+                        (u64)dea + (u64)count*4u <= 0x100000000ull &&
+                        (live_draw ? rsx_live_draw_vp_run(method, vm_base + dea, count)
+                                   : rsx_draw_engine_vp_run(method, vm_base + dea, count))) {
+                        if (legacy_state_live &&
+                            !rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {
+                            for (u32 i=0;i<count;++i)
+                                gcm_3d_method(&s_state,method+i*4u,vm_read32(dea+i*4u),
+                                    legacy_state_live,s_fifo_getoff+4u+(i+1u)*4u);
+                        }
+                        s_fifo_getoff += 4 + count * 4;
+                        continue;
+                    }
                     if (!live_draw && !draw_engine && type == 0 &&
                         rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {
                         s_fifo_getoff += 4 + count * 4;

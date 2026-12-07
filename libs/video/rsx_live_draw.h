@@ -69,6 +69,7 @@ void rsx_live_draw_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
 
 /* Feed one NV method write. No-op when disabled or uninitialized. */
 void rsx_live_draw_method(u32 method, u32 arg);
+int rsx_live_draw_vp_run(u32 method, const u8* src, u32 count);
 
 /* Publish the FIFO bounds associated with the next flip method.  The live
  * consumer calls this only for driver-queue methods; ordinary method traffic
