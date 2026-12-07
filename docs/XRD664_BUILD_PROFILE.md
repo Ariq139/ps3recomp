@@ -17,6 +17,7 @@ additional PR #56 build-time experiments.
 | PS3RECOMP_XRD664_WIDE_VMX | OFF | ON |
 | PS3RECOMP_XRD664_SPU_HALFWORD | OFF | ON |
 | PS3RECOMP_XRD664_SMALL_DMA | OFF | ON |
+| PS3RECOMP_XRD664_SSE_ESTIMATES | OFF | ON (SSE2-compatible compilation) |
 | PS3RECOMP_XRD664_LOCK_SHARDS | OFF | ON on Windows |
 | PS3RECOMP_D3D12_FRAME_COUNT | 2 | 3 on Windows |
 
@@ -40,7 +41,7 @@ you intend to inherit, e.g.:
 cmake -S <title-source> -B <build-dir> -DPS3RECOMP_XRD_OPTIMIZE=ON \
   -UPS3RECOMP_XRD664_WIDE_VMX -UPS3RECOMP_XRD664_SPU_HALFWORD \
   -UPS3RECOMP_XRD664_SMALL_DMA -UPS3RECOMP_XRD664_LOCK_SHARDS \
-  -UPS3RECOMP_D3D12_FRAME_COUNT
+  -UPS3RECOMP_D3D12_FRAME_COUNT -UPS3RECOMP_XRD664_SSE_ESTIMATES
 ```
 
 For A/B testing, explicitly set any individual feature OFF (or set the frame
@@ -56,3 +57,6 @@ The existing beta-only compiler/source options retain their original scope.
 This profile enables experimental code. It is not a claim of a successful
 native game build, rendering equivalence or higher FPS. Run the CMake policy
 fixture and the native regression tests before enabling all paths in a release.
+
+See [additional hot-path experiments](XRD664_NEXT_HOTPATHS_ROUND2.md) for
+independent runtime/generation switches, eligibility and validation.
