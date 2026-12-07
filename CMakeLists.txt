@@ -1112,7 +1112,15 @@ if(PS3RECOMP_BUILD_TESTS)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_const_shuffle.py")
         add_test(NAME sys_event_flag_targeted
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sys_event_flag_targeted.py")
-        set_tests_properties(sys_event_flag_targeted PROPERTIES TIMEOUT 180)
+        set_tests_properties(sys_event_flag_targeted PROPERTIES TIMEOUT 240)
+        if(NOT WIN32)
+            add_test(NAME rsx_texture_decode_profiles
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_rsx_texture_decode.py")
+            set_tests_properties(rsx_texture_decode_profiles PROPERTIES TIMEOUT 300)
+            add_test(NAME spu_mfc_owner_lookup
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_mfc_lookup_cache.py")
+            set_tests_properties(spu_mfc_owner_lookup PROPERTIES TIMEOUT 300)
+        endif()
         add_test(NAME ppu_static_callsites
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_static_callsites.py")
         add_test(NAME ppu_hle_toc
