@@ -240,3 +240,133 @@ def promote_spu_cfg_loops(lines, *, max_lines=64, max_regs=16):
         out.append("    }")
         i = end + 1
     return out
+
+
+# Decoded non-record integer compares and carry arithmetic. These are the
+# only extra architectural effects admitted to the PPU closed-region pass.
+PPU_CFG_COMPARE = frozenset(("cmpwi", "cmpdi", "cmplwi", "cmpldi",
+                            "cmpw", "cmpd", "cmplw", "cmpld"))
+PPU_CFG_CARRY = frozenset(("adde", "addze", "subfe", "addc", "subfc",
+                          "addme", "subfme", "subfze"))
+PPU_CFG_GPR = PPU_PURE_GPR | PPU_CFG_COMPARE | PPU_CFG_CARRY
+_PPU_CR_BRANCH = re.compile(
+    r"\s*if \(\(\(\(ctx->cr >> (\d+)\) & 1\) == ([01])\)\) "
+    r"goto (loc_[0-9A-Fa-f]{8});\s*")
+_PPU_GOTO = re.compile(r"\s*goto (loc_[0-9A-Fa-f]{8});\s*")
+_PPU_CMP = re.compile(
+    r"\s*\{ (int64_t|uint64_t) a = \((?:u?int(?:32|64)_t)\)"
+    r"ctx->gpr\[(\d+)\]; (int64_t|uint64_t) b = "
+    r"\((?:u?int(?:32|64)_t)\)(?:ctx->gpr\[(\d+)\]|-?\d+); "
+    r"uint32_t cr_val = \(\(a < b\) \? 8 : \(a > b\) \? 4 : 2\) "
+    r"\| \(\(ctx->xer >> 31\) & 1u\); "
+    r"ctx->cr = \(ctx->cr & ~\(0xFu << (\d+)\)\) \| \(cr_val << (\d+)\); \}\s*")
+# Carry blocks are produced by the existing lifter from decoded non-OE,
+# non-record instructions. Check every identifier and restrict writes to
+# the exact two architectural fields permitted by this effect declaration.
+_PPU_CARRY_WORDS = frozenset(("uint64_t", "uint32_t", "ca", "a", "b",
+                             "s1", "co", "result", "R", "X", "N"))
+
+
+def _ppu_cfg_effect(line):
+    if not isinstance(line, PureGprLine) or line.arch != "ppu":
+        return None
+    regs = set(map(int, _REG.findall(line)))
+    if any(r >= 32 for r in regs):
+        return None
+    if line.mnemonic in PPU_PURE_GPR:
+        c = _candidate(line, "ppu")
+        return (regs, {c[0]}, False, False) if c else None
+    if line.mnemonic in PPU_CFG_COMPARE:
+        m = _PPU_CMP.fullmatch(line)
+        if m and m[1] == m[3] and m[5] == m[6] and int(m[5]) in range(0, 29, 4):
+            return regs, set(), True, False
+    if line.mnemonic in PPU_CFG_CARRY:
+        m = re.fullmatch(r"\s*\{ .*ctx->xer = .*; ctx->gpr\[(\d+)\] = result; \}\s*", line)
+        if not m:
+            return None
+        simple = _REG.sub("R", line).replace("ctx->xer", "X")
+        simple = re.sub(r"(?<![\w])(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*(?![\w])", "N", simple)
+        if (not set(re.findall(r"\b[A-Za-z_][A-Za-z_0-9]*\b", simple)) <= _PPU_CARRY_WORDS
+                or not re.fullmatch(r"[\w\s{}();,=+~&|<>?:!-]+", simple)
+                or "++" in simple or "--" in simple):
+            return None
+        return regs, {int(m[1])}, False, True
+    return None
+
+
+def promote_ppu_cfg_loops(lines, *, max_lines=96, max_regs=16):
+    """Promote a bounded closed loop, including CR and XER when used.
+
+    Only decoded effect declarations and exact generated shapes qualify.
+    Internal entries from outside the region, indirect branches, calls,
+    memory accesses, tracing and unknown effects force the original path.
+    All possibly written architectural values are materialized on the sole
+    fallthrough exit; the host compiler handles dead local assignments.
+    """
+    if not 2 <= max_lines <= 256 or not 1 <= max_regs <= 32:
+        raise ValueError("invalid PPU CFG bounds")
+    if re.search(r"\bgoto\s*\*|&&\s*loc_|rr_ppu_loc_", "\n".join(lines)):
+        return lines
+    incoming = {}
+    for k, line in enumerate(lines):
+        for target in re.findall(r"\bgoto\s+(loc_[0-9A-Fa-f]+)\s*;", line):
+            incoming.setdefault(target, []).append(k)
+    out, i = [], 0
+    while i < len(lines):
+        first = _CFG_LABEL.fullmatch(lines[i])
+        if not first:
+            out.append(lines[i]); i += 1; continue
+        start = first[1]
+        labels, edges, regs, written = {start}, set(), set(), set()
+        cr_write = xer_write = False
+        chosen = None
+        for j in range(i+1, min(len(lines), i+max_lines)):
+            line = lines[j]
+            lab = _CFG_LABEL.fullmatch(line)
+            cond = _PPU_CR_BRANCH.fullmatch(line)
+            jump = _PPU_GOTO.fullmatch(line)
+            if lab:
+                if lab[1] in labels: break
+                labels.add(lab[1])
+            elif cond:
+                if int(cond[1]) >= 32: break
+                edges.add(cond[3])
+                if (cond[3] == start and written and edges <= labels
+                        and all(i <= k <= j for l in labels - {start}
+                                for k in incoming.get(l, ()))):
+                    chosen = (j, set(regs), set(written), cr_write, xer_write)
+                    break
+            elif jump:
+                edges.add(jump[1])
+            else:
+                eff = _ppu_cfg_effect(line)
+                if eff is None: break
+                r, w, cr, xer = eff
+                regs |= r; written |= w
+                cr_write |= cr; xer_write |= xer
+            if len(regs) > max_regs: break
+        if chosen is None:
+            out.append(lines[i]); i += 1; continue
+        end, regs, written, cr_write, xer_write = chosen
+        out.extend([lines[i], "    ; { /* closed PPU integer CFG loop */"])
+        for r in sorted(regs):
+            out.append(f"        uint64_t _pcfg{r} = ctx->gpr[{r}];")
+        out += ["        uint32_t _pcfg_cr = ctx->cr;",
+                "        uint32_t _pcfg_xer = ctx->xer;",
+                f"rr_ppu_{start}: ;"]
+        for line in lines[i+1:end+1]:
+            lab = _CFG_LABEL.fullmatch(line)
+            if lab:
+                out.append(f"rr_ppu_{lab[1]}: ;")
+                continue
+            code = _REG.sub(lambda m: "_pcfg"+m[1], line)
+            code = code.replace("ctx->cr", "_pcfg_cr").replace("ctx->xer", "_pcfg_xer")
+            out.append(re.sub(r"\bgoto (loc_[0-9A-Fa-f]+);",
+                              lambda m: "goto rr_ppu_"+m[1]+";", code))
+        for r in sorted(written):
+            out.append(f"        ctx->gpr[{r}] = _pcfg{r};")
+        if cr_write: out.append("        ctx->cr = _pcfg_cr;")
+        if xer_write: out.append("        ctx->xer = _pcfg_xer;")
+        out.append("    }")
+        i = end + 1
+    return out

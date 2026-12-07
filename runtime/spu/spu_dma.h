@@ -1212,18 +1212,58 @@ static inline unsigned mfc_try_list_get_run(spu_context* spu, uint32_t el,
     return count;
 }
 
+
+/* Private-image, contiguous ordinary-RAM PUT lists. Keep the original
+ * per-element path if a consumer observes individual PUT publications, if
+ * the target has reservation history, or if diagnostics are enabled.
+ * The selected fast-image contract must guarantee no peer reads or modifies
+ * the payload until tag completion. mfc_copy_put still handles a reservation
+ * racing the preflight; this is not a replacement for its coherence checks. */
+static inline int mfc_put_list_runs_enabled(void)
+{
+    static int mode=-1;
+    int on=__atomic_load_n(&mode,__ATOMIC_RELAXED);
+    if(on<0){
+        const char* e=getenv("SPU_DMA_PUT_LIST_RUNS");
+        on=e && !strcmp(e,"1") && !getenv("SPU_LOCKGUARD") &&
+           !getenv("SPU_DMA_FAST_STATS") && !getenv("SPU_DUMP_OVL");
+        __atomic_store_n(&mode,on,__ATOMIC_RELAXED);
+    }
+    return on;
+}
+static inline unsigned mfc_try_list_put_run(spu_context* spu,uint32_t el,
+        uint32_t remaining,uint32_t src_lsa,uint64_t ea_base,uint32_t* next_lsa)
+{
+    extern void (*g_spu_put_hook)(uint32_t,uint32_t);
+    if(!mfc_put_list_runs_enabled() || g_spu_put_hook || (ea_base>>32))return 0;
+    spu_dma_list_run run;
+    unsigned count=spu_dma_plan_get_run(spu->ls,SPU_LS_SIZE,el,remaining,src_lsa,&run);
+    if(!count || !mfc_fast_eligible(spu,run.lsa,run.ea,run.bytes,MFC_PUT_CMD))return 0;
+    const uint32_t first=run.ea&~127u,last=(run.ea+run.bytes-1u)&~127u;
+    if(spu_coh_next_reserved(first,last)!=UINT32_MAX)return 0;
+    mfc_copy_put(spu,run.ea,vm_base+run.ea,spu->ls+run.lsa,run.bytes);
+    *next_lsa=run.lsa+run.bytes;
+    return count;
+}
+
 static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
     const int runs = base_cmd == MFC_GET_CMD && mfc_list_runs_enabled() &&
                      mfc_fast_image() == spu->image_id;
+    const int put_runs=base_cmd==MFC_PUT_CMD && mfc_put_list_runs_enabled() &&
+                       mfc_fast_image()==spu->image_id;
     for (uint32_t i = 0; i < num_left; i++) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
         if (runs && num_left - i >= 2u) {
             unsigned count = mfc_try_list_get_run(spu, el, num_left - i,
                                          dest_lsa, ea_base, base_cmd, &dest_lsa);
             if (count) { i += count - 1u; continue; }
+        }
+        if(put_runs && num_left-i>=2u) {
+            unsigned count=mfc_try_list_put_run(spu,el,num_left-i,dest_lsa,ea_base,&dest_lsa);
+            if(count){i+=count-1u;continue;}
         }
         uint32_t size_and_flags = spu_ls_read32(spu, el);
         uint32_t eal = spu_ls_read32(spu, el + 4);

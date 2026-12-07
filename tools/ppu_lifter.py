@@ -24,7 +24,8 @@ from dataclasses import dataclass, field
 # We import the disassembler from the same directory.
 # ---------------------------------------------------------------------------
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from register_regions import PPU_PURE_GPR, PureGprLine, promote_register_regions
+from register_regions import (PPU_PURE_GPR, PPU_CFG_GPR, PureGprLine,
+                              promote_register_regions, promote_ppu_cfg_loops)
 
 try:
     from ppu_disasm import (Instruction, disassemble_bytes, detect_functions,
@@ -1260,6 +1261,7 @@ class PPULifter:
                         internal_targets.add(_c)
 
         emitted_labels: set[int] = set()
+        promote_cfg = os.environ.get("PS3RECOMP_PPU_CFG_REGIONS") == "1" and not self.insn_patches
         promote_gprs = os.environ.get("PS3RECOMP_PROMOTE_PPU_GPRS") == "1" and not self.insn_patches
         for insn in range_insns:
             # Label
@@ -1274,7 +1276,8 @@ class PPULifter:
                 c_line = self._translate(insn, func)
             if c_line:
                 emitted = f"    {c_line}"
-                if promote_gprs and patch is None and insn.mnemonic in PPU_PURE_GPR:
+                if patch is None and ((promote_gprs and insn.mnemonic in PPU_PURE_GPR)
+                                      or (promote_cfg and insn.mnemonic in PPU_CFG_GPR)):
                     emitted = PureGprLine(emitted, "ppu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
 
@@ -4321,7 +4324,10 @@ class PPULifter:
                       f"extern int {g};", "#endif"]
         lines.append(f"void {weak}{func.name}(ppu_context* ctx) {{")
         lines.append("    PPU_MM_SNAP")
-        body = _fuse_cr(func.body_lines)
+        body = func.body_lines
+        if os.environ.get("PS3RECOMP_PPU_CFG_REGIONS") == "1" and not self.insn_patches:
+            body = promote_ppu_cfg_loops(body)
+        body = _fuse_cr(body)
         if os.environ.get("PS3RECOMP_PROMOTE_PPU_GPRS") == "1" and not self.insn_patches:
             body = promote_register_regions(body, "ppu")
         for bline in body:

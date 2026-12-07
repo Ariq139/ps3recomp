@@ -374,24 +374,60 @@ static int jq_share_images(void)
     }
     return on == 2;
 }
+
+/* Optional independent resource lock. No resource-locked path acquires the
+ * scheduler lock. Shutdown uses scheduler -> resources and the published
+ * stopping flag; all image refs and recycle lists share this one domain. */
+#ifdef _WIN32
+static SRWLOCK s_jq_resource_mutex=SRWLOCK_INIT;
+#else
+static pthread_mutex_t s_jq_resource_mutex=PTHREAD_MUTEX_INITIALIZER;
+#endif
+static int jq_split_resources(void)
+{
+    static atomic_int mode;
+    int v=atomic_load_explicit(&mode,memory_order_relaxed);
+    if(!v){const char* e=ps3_opt_env("SPURS_JQ_RESOURCE_LOCK");
+        v=e && !strcmp(e,"1")?2:1;atomic_store_explicit(&mode,v,memory_order_relaxed);}
+    return v==2;
+}
+static void jq_resources_lock(void)
+{
+    if(!jq_split_resources()){jq_lock();return;}
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_jq_resource_mutex);
+#else
+    pthread_mutex_lock(&s_jq_resource_mutex);
+#endif
+}
+static void jq_resources_unlock(void)
+{
+    if(!jq_split_resources()){jq_unlock();return;}
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_jq_resource_mutex);
+#else
+    pthread_mutex_unlock(&s_jq_resource_mutex);
+#endif
+}
+
 static void jq_image_release(JqImage* image)
 {
     if (!image) return;
-    jq_lock();
+    jq_resources_lock();
     const int destroy = jq_directory_drop(s_jq_images, image, jq_persist_images(),
         atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
-    jq_unlock();
+    jq_resources_unlock();
     if (destroy) free(image);
 }
 static JqImage* jq_image_capture(u32 ea, u32 size)
 {
     const u32 slot = ((ea >> 4) ^ (ea >> 16) ^ (size >> 4)) & (JQ_IMAGE_SLOTS - 1u);
-    jq_lock();
+    jq_resources_lock();
     JqImage* old = s_jq_images[slot];
     if (old && old->ea == ea && old->size == size && old->refs != UINT32_MAX)
         ++old->refs;
     else old = NULL;
-    jq_unlock();
+    jq_resources_unlock();
     /* Guest reads outside the queue lock (may fault); pin protects snapshot.
      * The title must synchronize binary writes with submission, as for memcpy. */
     static atomic_int watch_mode;
@@ -426,10 +462,10 @@ static JqImage* jq_image_capture(u32 ea, u32 size)
         image->watch_epoch=vm_watch_arm_writable(ea,size);
     memcpy(image->bytes, vm_base + ea, size);
     if(!vm_watch_stamp_clean(ea,size,image->watch_epoch)) image->watch_epoch=0;
-    jq_lock();
+    jq_resources_lock();
     JqImage* evicted = jq_directory_publish(s_jq_images, image,
         jq_persist_images() && atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
-    jq_unlock();
+    jq_resources_unlock();
     free(evicted);
     return image;
 }
@@ -466,13 +502,13 @@ static JqTask* jq_alloc_task(u32 bytes)
 {
     if (!jq_recycle_enabled()) return (JqTask*)malloc(sizeof(JqTask) + bytes);
     const unsigned c = jq_alloc_class(bytes);
-    jq_lock();
+    jq_resources_lock();
     JqTask* t = s_alloc_free[c];
     if (t) {
         s_alloc_free[c] = t->next;
         --s_alloc_count[c];
     }
-    jq_unlock();
+    jq_resources_unlock();
     return t ? t : (JqTask*)malloc(sizeof(JqTask) + (c == JQ_ALLOC_HEADER_CLASS ? 0u : (256u << c)));
 }
 #include "jq_task_retire.h"
@@ -494,11 +530,11 @@ static void jq_free_task(JqTask* t)
     /* Shared-image headers have their own size class. Release the image
      * reference and recycle the private task in one pool-lock acquisition. */
     const unsigned c = recycle ? jq_alloc_class(image ? 0u : t->binary_size) : 0u;
-    jq_lock();
+    jq_resources_lock();
     const unsigned retired = jq_retire_locked(t, c, recycle,
         image && jq_persist_images(),
         atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
-    jq_unlock();
+    jq_resources_unlock();
     /* No access to a recycled task after unlocking. Free only objects
      * whose ownership was returned by the retirement operation. */
     if (retired & JQ_RETIRE_FREE_IMAGE) free(image);
@@ -960,10 +996,13 @@ s32 cellSpursShutdownJobQueue(void)
     jq_lock();
     s_pool_workers = 0;
     s_pool_stopping = 0;
+    const int split_resources=jq_split_resources();
+    if(split_resources)jq_resources_lock();
     jq_release_recycled_locked();
     if (jq_persist_images())
         for (unsigned i = 0; i < JQ_IMAGE_SLOTS; ++i)
             free(jq_directory_detach(s_jq_images, i));
+    if(split_resources)jq_resources_unlock();
     const JqRejectProfile rejected = s_jq_reject_profile;
     const int report_rejected = s_jq_reject_profile_enabled == 1;
     memset(&s_jq_reject_profile, 0, sizeof(s_jq_reject_profile));

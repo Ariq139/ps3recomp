@@ -51,6 +51,7 @@ extern "C" const char* cellGame_get_boot_path(void);
 #endif
 #include "ppu_recomp.h"
 #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
+#include "ppu_resv_contexts.h"
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
@@ -1136,6 +1137,13 @@ static int s_resv_open_armed;                    /* a note has run */
 static int s_resv_line_open[PPU_RESV_LINE_SLOTS];   /* the same, by line hash */
 static PPU_THREAD_LOCAL ppu_context* t_resv_open_ctx;   /* context this thread counted */
 static PPU_THREAD_LOCAL uint32_t     t_resv_open_line;
+static PPU_THREAD_LOCAL ppu_resv_context_table t_resv_contexts;
+static int s_resv_context_overflow;
+static bool ppu_resv_context_mode()
+{
+    static const bool enabled=[](){const char* e=getenv("PS3RECOMP_PPU_RESV_CONTEXTS");return e && !strcmp(e,"1");}();
+    return enabled;
+}
 static inline int* ppu_resv_line_slot(uint32_t ea)
 {
     return &s_resv_line_open[(ea >> 7) & (PPU_RESV_LINE_SLOTS - 1u)];
@@ -1160,7 +1168,18 @@ extern "C" void ppu_resv_open_note(ppu_context* ctx, uint32_t ea)
 {
     if (ppu_resv_open_resolve() <= 0) return;
     const uint32_t line = ea & ~127u;
-    if (t_resv_open_ctx == ctx && ctx) {
+    if (ppu_resv_context_mode()) {
+        ppu_resv_context_entry* e=ppu_resv_context_find(&t_resv_contexts,ctx,1);
+        if(!e) {
+            /* An untracked reservation invalidates the skip proof. Publish
+             * before the guest load and retain conservative scans thereafter. */
+            __atomic_store_n(&s_resv_context_overflow,1,__ATOMIC_SEQ_CST);
+        } else if(!e->ctx || e->line!=line) {
+            __atomic_fetch_add(ppu_resv_line_slot(line),1,__ATOMIC_SEQ_CST);
+            if(e->ctx)__atomic_fetch_sub(ppu_resv_line_slot(e->line),1,__ATOMIC_RELEASE);
+            e->ctx=ctx;e->line=line;
+        }
+    } else if (t_resv_open_ctx == ctx && ctx) {
         if (t_resv_open_line != line) {
             __atomic_fetch_add(ppu_resv_line_slot(line), 1, __ATOMIC_SEQ_CST);
             __atomic_fetch_sub(ppu_resv_line_slot(t_resv_open_line), 1, __ATOMIC_RELEASE);
@@ -1179,6 +1198,14 @@ extern "C" void ppu_resv_open_note(ppu_context* ctx, uint32_t ea)
  * after the conditional store and its breaks. */
 extern "C" void ppu_resv_open_done(ppu_context* ctx)
 {
+    if(ppu_resv_context_mode()) {
+        ppu_resv_context_entry* e=ppu_resv_context_find(&t_resv_contexts,ctx,0);
+        if(e) {
+            __atomic_fetch_sub(ppu_resv_line_slot(e->line),1,__ATOMIC_RELEASE);
+            e->ctx=nullptr;
+        }
+        return;
+    }
     if (!ctx || t_resv_open_ctx != ctx) return;
     t_resv_open_ctx = nullptr;
     __atomic_fetch_sub(ppu_resv_line_slot(t_resv_open_line), 1, __ATOMIC_RELEASE);
@@ -1206,7 +1233,14 @@ static inline bool ppu_resv_line_clear(ppu_context* self, uint32_t ea)
         !__atomic_load_n(&s_resv_open_armed, __ATOMIC_RELAXED)) return false;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     int* slot = ppu_resv_line_slot(ea);
-    const int own = self && t_resv_open_ctx == self && ppu_resv_line_slot(t_resv_open_line) == slot;
+    int own;
+    if(ppu_resv_context_mode()) {
+        if(__atomic_load_n(&s_resv_context_overflow,__ATOMIC_SEQ_CST))return false;
+        ppu_resv_context_entry* e=ppu_resv_context_find(&t_resv_contexts,self,0);
+        own=e && ppu_resv_line_slot(e->line)==slot;
+    } else {
+        own=self && t_resv_open_ctx==self && ppu_resv_line_slot(t_resv_open_line)==slot;
+    }
     return __atomic_load_n(slot, __ATOMIC_SEQ_CST) <= own;
 }
 
