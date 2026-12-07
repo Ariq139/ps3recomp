@@ -166,6 +166,9 @@ void spu_lockline_lock(void)
 #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
 
 static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+static spu_coh_summary s_coh_summary = { s_coh_bitmap, {0} };
+#endif
 
 /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
  * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
@@ -333,9 +336,15 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
      * from every other core: each PPU store then missed on the pointer and on
      * the bitmap byte. */
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    spu_coh_bitmap_mark_indexed(s_coh_bitmap, &s_coh_summary, line);
+    if (!__atomic_load_n(&g_spu_coh_summary, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_spu_coh_summary, &s_coh_summary, __ATOMIC_RELEASE);
+#else
     const unsigned char bit = (unsigned char)(1u << (line & 7));
     unsigned char* byte = &s_coh_bitmap[line >> 3];
     spu_coh_bitmap_mark_bit(byte, bit);
+#endif
     if (!__atomic_load_n(&g_spu_coh_bits, __ATOMIC_RELAXED))
         __atomic_store_n(&g_spu_coh_bits, s_coh_bitmap, __ATOMIC_RELEASE);
 

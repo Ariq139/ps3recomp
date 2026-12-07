@@ -6,11 +6,14 @@
 #include <string.h>
 
 static unsigned char bitmap[1u << (32 - SPU_COH_LINE_SHIFT - 3)];
+static spu_coh_summary summary = { bitmap, {0} };
+static int indexed;
 
 static void mark(uint32_t addr)
 {
     const uint32_t line = addr >> SPU_COH_LINE_SHIFT;
-    spu_coh_bitmap_mark_bit(&bitmap[line >> 3], (unsigned char)(1u << (line & 7u)));
+    if (indexed) spu_coh_bitmap_mark_indexed(bitmap,&summary,line);
+    else spu_coh_bitmap_mark_bit(&bitmap[line >> 3], (unsigned char)(1u << (line & 7u)));
 }
 
 static uint32_t scalar_next(uint32_t first, uint32_t last)
@@ -83,6 +86,29 @@ int main(void)
 
     for (unsigned i = 0; i < 129u; ++i) mark(fresh + i * 128u);
     check_range(fresh + 127u, fresh + 127u + 16383u);
-    puts("PASS: reservation bitmap range scanner matches scalar lookup");
+    /* Start a fresh monotonic bitmap before publishing its summary. */
+    memset(bitmap,0,sizeof bitmap);
+    indexed=1;
+    __atomic_store_n(&g_spu_coh_summary,&summary,__ATOMIC_RELEASE);
+    assert(spu_coh_next_reserved(0,UINT32_MAX)==UINT32_MAX);
+    mark(0); mark(0x0000FF80u); mark(0x00010000u);
+    mark(0x00800000u); mark(0x7FFF0000u); mark(0xFFFFFF80u);
+    check_range(0,0x00020000u);
+    check_range(0x0000FF81u,0x00010001u);
+    check_range(0x007F0001u,0x00800010u);
+    check_range(0xFFFF0000u,UINT32_MAX);
+    assert(spu_coh_next_reserved(0x00800080u,UINT32_MAX)==0x7FFF0000u);
+    assert(spu_coh_next_reserved(0x7FFF0080u,UINT32_MAX)==0xFFFFFF80u);
+    assert(spu_coh_next_reserved(0x10000000u,0x20000000u)==UINT32_MAX);
+    mark(0x18000080u);
+    assert(spu_coh_next_reserved(0x10000000u,0x20000000u)==0x18000080u);
+    /* A different publisher must retain the authoritative flat scan. */
+    static unsigned char other[sizeof bitmap];
+    other[1]=1;
+    __atomic_store_n(&g_spu_coh_bits,other,__ATOMIC_RELEASE);
+    assert(spu_coh_next_reserved(0,1024)==1024);
+    __atomic_store_n(&g_spu_coh_summary,0,__ATOMIC_RELEASE);
+    __atomic_store_n(&g_spu_coh_bits,0,__ATOMIC_RELEASE);
+    puts("PASS: flat and hierarchical reservation scans match scalar lookup");
     return 0;
 }
