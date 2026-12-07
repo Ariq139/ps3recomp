@@ -448,6 +448,7 @@ typedef struct {
     char* source;
     ID3DBlob* blob;
     u64 last_use;
+    u32 hash_next; /* exact source hash chain, slot + 1 */
 } VPFPBlobEntry;
 /* Persona 5's effects and scene materials use more than 1024 distinct
  * fragment-program/RSX-state PSO combinations. The old FIFO cache evicted
@@ -635,6 +636,29 @@ static D3D12State s_d3d;
 /* Used by initialization before the frame-sync helper definitions. */
 static int s_gpu_work_pending;
 static int s_batch_slot_acquired;
+/* Monotonic allocations within a fence-owned slot, never reused until the
+ * submission slot is acquired again. Exhaustion falls back to dedicated
+ * staging resources rather than waiting or overwriting live GPU input. */
+#define D3D12_TEX_UPLOAD_ARENA_BYTES (32ull*1024u*1024u)
+typedef struct {
+    ID3D12Resource* resource;
+    void* mapped;
+    u64 cursor;
+} d3d12_tex_upload_arena;
+static d3d12_tex_upload_arena s_tex_upload_arena[FRAME_COUNT];
+#define D3D12_FOOTPRINT_CACHE_SLOTS 32u
+typedef struct {
+    D3D12_RESOURCE_DESC desc;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[6 * RSX_MAX_TEXTURE_LEVELS];
+    UINT rows[6 * RSX_MAX_TEXTURE_LEVELS];
+    UINT64 row_sizes[6 * RSX_MAX_TEXTURE_LEVELS], native_bytes;
+    u32 count;
+} d3d12_footprint_entry;
+static d3d12_footprint_entry s_footprints[D3D12_FOOTPRINT_CACHE_SLOTS];
+static u32 s_fp_blob_heads[512];
+static u32 s_rt_key_index[128];
+static int s_rt_key_index_valid;
+static uint64_t s_rt_free_mask;
 
 static D3D12_COMPARISON_FUNC d3d12_shadow_sample_func(u32 raw_func);
 char g_rsx_title_base[128] = "ps3recomp";
@@ -2225,6 +2249,7 @@ static int d3d12_acquire_submission_slot(void)
         rsx_raw_upload_rollover(d3d12_raw_cache());
     else
         rsx_raw_upload_reset(d3d12_raw_cache());
+    s_tex_upload_arena[slot].cursor=0;
     s_batch_slot_acquired = 1;
     return 1;
 }
@@ -4612,6 +4637,23 @@ static void d3d12_vp_fp_hash_remove(u32 entry_index)
     }
 }
 
+
+static unsigned d3d12_fp_blob_bucket(u64 hash) {return (unsigned)(hash^(hash>>32))&511u;}
+static int d3d12_fp_blob_index_enabled(void)
+{
+    static int on=-1;if(on<0){const char* e=getenv("RSX_D3D12_FP_BLOB_INDEX");on=e && !strcmp(e,"1");}
+    return on;
+}
+static void d3d12_fp_blob_remove(u32 i)
+{
+    VPFPBlobEntry* e=&s_d3d.vp_fp_blob[i];
+    u32* link=&s_fp_blob_heads[d3d12_fp_blob_bucket(e->source_hash)];
+    while(*link) {
+        if(*link==i+1u){*link=e->hash_next;break;}
+        link=&s_d3d.vp_fp_blob[*link-1u].hash_next;
+    }
+}
+
 static u64 d3d12_fp_ps_source_hash(const char* source, u32 size)
 {
     u64 hash = 14695981039346656037ull;
@@ -4638,8 +4680,12 @@ static ID3DBlob* d3d12_fp_ps_blob(const char* source, ID3DBlob** errors,
     if (errors) *errors = NULL;
     if (result) *result = S_OK;
 
-    for (int i = 0; i < s_d3d.vp_fp_blob_n; i++) {
-        VPFPBlobEntry* entry = &s_d3d.vp_fp_blob[i];
+    const int indexed=d3d12_fp_blob_index_enabled();
+    const unsigned bucket=d3d12_fp_blob_bucket(hash);
+    for(u32 link=indexed?s_fp_blob_heads[bucket]:1u;
+        link && link<=(u32)s_d3d.vp_fp_blob_n;
+        link=indexed?s_d3d.vp_fp_blob[link-1u].hash_next:link+1u) {
+        VPFPBlobEntry* entry=&s_d3d.vp_fp_blob[link-1u];
         if (entry->source_hash == hash && entry->source_size == size &&
             entry->source && memcmp(entry->source, source, size) == 0) {
             entry->last_use = ++s_d3d.vp_fp_blob_clock;
@@ -4673,6 +4719,7 @@ static ID3DBlob* d3d12_fp_ps_blob(const char* source, ID3DBlob** errors,
                 s_d3d.vp_fp_blob[slot].last_use)
                 slot = i;
         VPFPBlobEntry* old = &s_d3d.vp_fp_blob[slot];
+        if(indexed)d3d12_fp_blob_remove((u32)slot);
         if (old->blob) old->blob->lpVtbl->Release(old->blob);
         free(old->source);
     }
@@ -4682,6 +4729,8 @@ static ID3DBlob* d3d12_fp_ps_blob(const char* source, ID3DBlob** errors,
     entry->source = source_copy;
     entry->blob = blob;
     entry->last_use = ++s_d3d.vp_fp_blob_clock;
+    entry->hash_next=0;
+    if(indexed){entry->hash_next=s_fp_blob_heads[bucket];s_fp_blob_heads[bucket]=(u32)slot+1u;}
     blob->lpVtbl->AddRef(blob); /* cache owns one reference; caller owns one */
     return blob;
 }
@@ -5774,6 +5823,68 @@ static DXGI_FORMAT vp_tex_dxgi(rsx_texfmt fmt)
 
 #include "rsx_d3d12_gpu_tex_decode.h"
 
+static int d3d12_footprint_equal(const D3D12_RESOURCE_DESC* a,const D3D12_RESOURCE_DESC* b)
+{
+    return a->Dimension==b->Dimension && a->Alignment==b->Alignment &&
+        a->Width==b->Width && a->Height==b->Height &&
+        a->DepthOrArraySize==b->DepthOrArraySize && a->MipLevels==b->MipLevels &&
+        a->Format==b->Format && a->SampleDesc.Count==b->SampleDesc.Count &&
+        a->SampleDesc.Quality==b->SampleDesc.Quality && a->Layout==b->Layout && a->Flags==b->Flags;
+}
+static void d3d12_texture_footprints(const D3D12_RESOURCE_DESC* td,u32 n,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp,UINT* rows,UINT64* sizes,UINT64* bytes)
+{
+    static int enabled=-1;
+    if(enabled<0){const char* e=getenv("RSX_D3D12_FOOTPRINT_CACHE");enabled=e && !strcmp(e,"1");}
+    d3d12_footprint_entry* entry=NULL;
+    if(enabled && n && n<=6*RSX_MAX_TEXTURE_LEVELS) {
+        u64 key=td->Width*UINT64_C(0x9e3779b1) ^ (u64)td->Height*131u ^
+            (u64)td->Format*65537u ^ ((u64)td->MipLevels<<16) ^ td->DepthOrArraySize;
+        entry=&s_footprints[(key^(key>>32)^(key>>16))&(D3D12_FOOTPRINT_CACHE_SLOTS-1u)];
+        if(entry->count==n && d3d12_footprint_equal(&entry->desc,td)) {
+            memcpy(fp,entry->footprints,n*sizeof(*fp));
+            memcpy(rows,entry->rows,n*sizeof(*rows));
+            memcpy(sizes,entry->row_sizes,n*sizeof(*sizes));
+            *bytes=entry->native_bytes;return;
+        }
+    }
+    s_d3d.device->lpVtbl->GetCopyableFootprints(s_d3d.device,td,0,n,0,fp,rows,sizes,bytes);
+    if(entry && *bytes && *bytes!=UINT64_MAX) {
+        entry->desc=*td;entry->count=n;entry->native_bytes=*bytes;
+        memcpy(entry->footprints,fp,n*sizeof(*fp));
+        memcpy(entry->rows,rows,n*sizeof(*rows));
+        memcpy(entry->row_sizes,sizes,n*sizeof(*sizes));
+    }
+}
+static int d3d12_tex_arena_take(u32 slot,u64 bytes,ID3D12Resource** resource,
+                                void** mapped,u64* offset)
+{
+    static int enabled=-1;
+    if(enabled<0){const char* e=getenv("RSX_D3D12_TEX_UPLOAD_ARENA");enabled=e && !strcmp(e,"1");}
+    if(!enabled || !s_batch_slot_acquired || slot>=FRAME_COUNT ||
+        slot!=(u32)s_d3d.vp_parity || !bytes || bytes>D3D12_TEX_UPLOAD_ARENA_BYTES)return 0;
+    d3d12_tex_upload_arena* a=&s_tex_upload_arena[slot];
+    const u64 start=(a->cursor+511u)&~UINT64_C(511);
+    if(start>D3D12_TEX_UPLOAD_ARENA_BYTES-bytes)return 0;
+    if(!a->resource) {
+        D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd={0};
+        bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width=D3D12_TEX_UPLOAD_ARENA_BYTES;bd.Height=1;bd.DepthOrArraySize=1;
+        bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if(FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device,&hp,
+            D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,
+            &IID_ID3D12Resource,(void**)&a->resource)))return 0;
+        D3D12_RANGE nr={0,0};
+        if(FAILED(a->resource->lpVtbl->Map(a->resource,0,&nr,&a->mapped)) || !a->mapped) {
+            a->resource->lpVtbl->Release(a->resource);a->resource=NULL;a->mapped=NULL;return 0;
+        }
+    }
+    *resource=a->resource;*mapped=(u8*)a->mapped+start;*offset=start;
+    a->cursor=start+bytes;
+    return 1;
+}
+
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int cube, u32 mips)
 {
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
@@ -6098,8 +6209,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     UINT rows[6 * RSX_MAX_TEXTURE_LEVELS];
     UINT64 row_sizes[6 * RSX_MAX_TEXTURE_LEVELS], native_bytes = 0;
     const u32 subresources = faces * upload_levels;
-    s_d3d.device->lpVtbl->GetCopyableFootprints(s_d3d.device, &td, 0,
-        subresources, 0, footprints, rows, row_sizes, &native_bytes);
+    d3d12_texture_footprints(&td,subresources,footprints,rows,row_sizes,&native_bytes);
     u64 upload_bytes = 0;
     if (!native_bytes || native_bytes == UINT64_MAX) {
         vp_tex_upload_fail("copy-footprints", off, w, h, fmt, upload_levels);
@@ -6146,6 +6256,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
         t->resource_mips = upload_levels;
     }
     const u32 upload_slot = (u32)s_d3d.vp_parity;
+    ID3D12Resource* upload_resource=NULL;
+    void* mapped=NULL;
+    u64 upload_offset=0;
+    const int arena_upload=d3d12_tex_arena_take(upload_slot,upload_bytes,
+                                                &upload_resource,&mapped,&upload_offset);
+    if(!arena_upload) {
     if (t->up[upload_slot] && t->up_bytes[upload_slot] < upload_bytes) {
         if (!d3d12_retire_resource(&t->up[upload_slot])) return -1;
         t->up_bytes[upload_slot] = 0;
@@ -6167,10 +6283,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
         }
         t->up_bytes[upload_slot] = upload_bytes;
     }
-    void* mapped = NULL; D3D12_RANGE nr = {0,0};
+    D3D12_RANGE nr = {0,0};
     if (FAILED(t->up[upload_slot]->lpVtbl->Map(t->up[upload_slot], 0, &nr, &mapped)) || !mapped) {
         vp_tex_upload_fail("upload-map", off, w, h, fmt, upload_slot);
         return -1;
+    }
+    upload_resource=t->up[upload_slot];
     }
     { static int _tp=0; if (d3d12_setting_rtt_dump() && PS3_LOG_FIRST(_tp, 6)) {
         const u8* sp = vm_base + off;
@@ -6514,7 +6632,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
       } }
     }   /* end per-face conversion */
     off = _off0; mapped = _map0;
-    t->up[upload_slot]->lpVtbl->Unmap(t->up[upload_slot], 0, NULL);
+    if(!arena_upload)upload_resource->lpVtbl->Unmap(upload_resource,0,NULL);
 
     if (t->uploaded) { /* reused initialized resource: PSR -> COPY_DEST */
         D3D12_RESOURCE_BARRIER b = {0};
@@ -6528,12 +6646,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     }
     D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
     dst.pResource = t->res; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    if (gpu_decode) d3d12_decode_record(upload_slot, t->up[upload_slot], w, h, pitch, basef);
-    src.pResource = gpu_decode ? s_decode_scratch[upload_slot] : t->up[upload_slot];
+    if (gpu_decode) d3d12_decode_record(upload_slot,upload_resource,upload_offset,w,h,pitch,basef);
+    src.pResource = gpu_decode ? s_decode_scratch[upload_slot] : upload_resource;
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     for (u32 sub = 0; sub < subresources; ++sub) {
         dst.SubresourceIndex = sub; /* mip + face * mip count */
         src.PlacedFootprint = footprints[sub];
+        if(!gpu_decode)src.PlacedFootprint.Offset+=upload_offset;
         s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
     }
     {
@@ -6963,9 +7082,42 @@ static DXGI_FORMAT rsx_surface_dxgi(u32 fmt)
     }
 }
 
+
+static int d3d12_rt_index_enabled(void)
+{
+    static int on=-1;if(on<0){const char* e=getenv("RSX_D3D12_RT_INDEX");on=e && !strcmp(e,"1");}
+    return on;
+}
+static unsigned rt_index_bucket(u32 off){return ((off>>8)^off^(off>>16))*0x9E3779B1u>>25;}
+static void rt_index_rebuild(void)
+{
+    memset(s_rt_key_index,0,sizeof(s_rt_key_index));
+    s_rt_free_mask=0;
+    for(unsigned i=0;i<MAX_OFF_RTS;++i) {
+        const OffRT* r=&s_d3d.off_rt[i];
+        if(!r->res){s_rt_free_mask|=UINT64_C(1)<<i;continue;}
+        unsigned b=rt_index_bucket(r->off);
+        while(s_rt_key_index[b]){
+            if(s_d3d.off_rt[s_rt_key_index[b]-1u].off==r->off)break;
+            b=(b+1u)&127u;
+        }
+        if(!s_rt_key_index[b])s_rt_key_index[b]=i+1u;
+    }
+    s_rt_key_index_valid=1;
+}
+
 static int off_rt_find_key(u32 off)
 {
     if (!off) return -1;
+    if(d3d12_rt_index_enabled()) {
+        if(!s_rt_key_index_valid)rt_index_rebuild();
+        for(unsigned b=rt_index_bucket(off),n=0;n<128;++n,b=(b+1u)&127u) {
+            u32 link=s_rt_key_index[b];
+            if(!link)return -1;
+            if(s_d3d.off_rt[link-1u].res && s_d3d.off_rt[link-1u].off==off)return (int)link-1;
+        }
+        return -1;
+    }
     static u32 hints[256];
     const u32 key=((off>>8)^(off>>16)^off)&255u;
     const u32 hint=hints[key];
@@ -7004,22 +7156,28 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
         /* Retain the old version through the next submission fence, including
          * commands already recorded into the current open list. */
         if (perf_on()) s_perf_rt_recreates++;
+        s_rt_key_index_valid=0;
         if (!d3d12_retire_resource(&r->res) ||
             !d3d12_retire_resource(&r->up) ||
             !d3d12_retire_resource(&r->feedback)) return -1;
     } else {
-        for (int i = 0; i < MAX_OFF_RTS; i++)
+        if(d3d12_rt_index_enabled()) {
+            if(!s_rt_key_index_valid)rt_index_rebuild();
+            if(s_rt_free_mask)slot=(int)__builtin_ctzll(s_rt_free_mask);
+        } else for (int i = 0; i < MAX_OFF_RTS; i++)
             if (!s_d3d.off_rt[i].res) { slot = i; break; }
         if (slot < 0) {   /* evict an entry not used this frame */
             for (int i = 0; i < MAX_OFF_RTS; i++)
                 if (!s_d3d.off_rt[i].used) { slot = i; break; }
             if (slot < 0) return -1;
             if (perf_on()) s_perf_rt_evicts++;
+            s_rt_key_index_valid=0;
             if (!d3d12_retire_resource(&s_d3d.off_rt[slot].res) ||
                 !d3d12_retire_resource(&s_d3d.off_rt[slot].feedback) ||
                 !d3d12_retire_resource(&s_d3d.off_rt[slot].up)) return -1;
         }
     }
+    s_rt_key_index_valid=0;
     OffRT* r = &s_d3d.off_rt[slot];
     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC td = {0};
@@ -12955,6 +13113,9 @@ static rsx_backend s_d3d12_backend = {0};
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
+    memset(s_fp_blob_heads,0,sizeof(s_fp_blob_heads));
+    memset(s_footprints,0,sizeof(s_footprints));
+    s_rt_key_index_valid=0;
     memset(s_vp_tex_watch, 0, sizeof(s_vp_tex_watch));
     s_tex_watch_failed = 0;
     memset(&s_tex_layout_cache, 0, sizeof(s_tex_layout_cache));
@@ -13077,6 +13238,11 @@ void rsx_d3d12_backend_shutdown(void)
     d3d12_collect_retired(1);
     rsx_gpu_timer_destroy(&s_gpu_timer);
     d3d12_decode_destroy();
+    for(u32 i=0;i<FRAME_COUNT;++i) {
+        d3d12_release_mapped_vp_upload(&s_tex_upload_arena[i].resource,&s_tex_upload_arena[i].mapped);
+        s_tex_upload_arena[i].cursor=0;
+    }
+    s_rt_key_index_valid=0;
 
     d3d12_pipeline_cache_save();
     srv_batch_reset();

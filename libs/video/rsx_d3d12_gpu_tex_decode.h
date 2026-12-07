@@ -86,7 +86,7 @@ static int d3d12_decode_prepare(u32 slot, u64 bytes)
     return 1;
 }
 
-static void d3d12_decode_record(u32 slot, ID3D12Resource* source, u32 w, u32 h,
+static void d3d12_decode_record(u32 slot, ID3D12Resource* source, u64 source_offset, u32 w, u32 h,
                                 u32 pitch, u32 basef)
 {
     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
@@ -100,7 +100,7 @@ static void d3d12_decode_record(u32 slot, ID3D12Resource* source, u32 w, u32 h,
     cl->lpVtbl->ResourceBarrier(cl, 1, &b);
     cl->lpVtbl->SetComputeRootSignature(cl, s_decode_root);
     cl->lpVtbl->SetPipelineState(cl, s_decode_pso);
-    cl->lpVtbl->SetComputeRootShaderResourceView(cl, 0, source->lpVtbl->GetGPUVirtualAddress(source));
+    cl->lpVtbl->SetComputeRootShaderResourceView(cl, 0, source->lpVtbl->GetGPUVirtualAddress(source)+source_offset);
     cl->lpVtbl->SetComputeRootUnorderedAccessView(cl, 1, scratch->lpVtbl->GetGPUVirtualAddress(scratch));
     u32 params[6] = {w,h,pitch,rsx_log2_ceil(w),rsx_log2_ceil(h),
         (rsx_texture_argb_is_rgba() ? 1u : 0u) | (basef == 0x9Eu ? 2u : 0u)};

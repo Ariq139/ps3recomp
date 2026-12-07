@@ -1275,9 +1275,52 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
 
 /* Signal the per-SPU wait CV so a blocked spu_rdch re-checks its predicate.
  * MUST be called by every producer AFTER it makes a read predicate true. */
+
+#ifdef _WIN32
+typedef BOOL (WINAPI *spu_wait_address_fn)(volatile VOID*,PVOID,SIZE_T,DWORD);
+typedef VOID (WINAPI *spu_wake_address_fn)(PVOID);
+static spu_wait_address_fn s_spu_wait_address;
+static spu_wake_address_fn s_spu_wake_address;
+static INIT_ONCE s_spu_address_once=INIT_ONCE_STATIC_INIT;
+static int s_spu_address_mode;
+static BOOL CALLBACK spu_address_init(PINIT_ONCE once,PVOID arg,PVOID* unused)
+{
+    (void)once;(void)arg;(void)unused;
+    const char* e=getenv("SPU_CHANNEL_ADDRESS_WAIT");
+    if(e && !strcmp(e,"1")) {
+        HMODULE kernel=GetModuleHandleW(L"kernel32.dll");
+        if(kernel) {
+            s_spu_wait_address=(spu_wait_address_fn)GetProcAddress(kernel,"WaitOnAddress");
+            s_spu_wake_address=(spu_wake_address_fn)GetProcAddress(kernel,"WakeByAddressAll");
+        }
+    }
+    __atomic_store_n(&s_spu_address_mode,
+        s_spu_wait_address && s_spu_wake_address?2:1,__ATOMIC_RELEASE);
+    return TRUE;
+}
+static int spu_address_wait_enabled(void)
+{
+    int mode=__atomic_load_n(&s_spu_address_mode,__ATOMIC_ACQUIRE);
+    if(!mode){InitOnceExecuteOnce(&s_spu_address_once,spu_address_init,NULL,NULL);
+        mode=__atomic_load_n(&s_spu_address_mode,__ATOMIC_ACQUIRE);}
+    return mode==2;
+}
+#endif
+
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+#ifdef _WIN32
+    if(spu_address_wait_enabled()) {
+        /* Predicate publication precedes the generation increment. A waiter
+         * registers before sampling the generation; either the producer sees
+         * it, or it observes the new generation before testing readiness. */
+        __atomic_fetch_add(&ctx->ch_wait_generation,1u,__ATOMIC_SEQ_CST);
+        if(__atomic_load_n(&ctx->ch_address_waiters,__ATOMIC_SEQ_CST))
+            s_spu_wake_address(&ctx->ch_wait_generation);
+        return;
+    }
+#endif
     /* Pass through the waiter's lock first. spu_ch_wait tests its predicate and
      * goes to sleep under ch_wait_lock, but a producer makes the predicate true
      * outside it. A wake issued between the waiter's test and its sleep found
@@ -1353,17 +1396,30 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
                 yz_lockstep_block_end(ctx);
                 spu_honour_stop_request(ctx);
             }
-            AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-            if (!spu_ch_ready(ctx, channel)) {
-                const BOOL signaled = SleepConditionVariableSRW(
-                    (CONDITION_VARIABLE*)&ctx->ch_wait_cv,
-                    (SRWLOCK*)&ctx->ch_wait_lock, poll_ms, 0);
-                if (poll_diag) {
-                    ++wait_calls;
-                    if (!signaled) ++wait_unsignaled;
+#ifdef _WIN32
+            if(spu_address_wait_enabled()) {
+                __atomic_fetch_add(&ctx->ch_address_waiters,1u,__ATOMIC_SEQ_CST);
+                uint32_t generation=__atomic_load_n(&ctx->ch_wait_generation,__ATOMIC_SEQ_CST);
+                if(!spu_ch_ready(ctx,channel) && !ctx->stop_request) {
+                    BOOL signaled=s_spu_wait_address(&ctx->ch_wait_generation,&generation,sizeof(generation),poll_ms);
+                    if(poll_diag){++wait_calls;if(!signaled)++wait_unsignaled;}
                 }
+                __atomic_fetch_sub(&ctx->ch_address_waiters,1u,__ATOMIC_SEQ_CST);
+            } else
+#endif
+            {
+                AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+                if (!spu_ch_ready(ctx, channel)) {
+                    const BOOL signaled = SleepConditionVariableSRW(
+                        (CONDITION_VARIABLE*)&ctx->ch_wait_cv,
+                        (SRWLOCK*)&ctx->ch_wait_lock, poll_ms, 0);
+                    if (poll_diag) {
+                        ++wait_calls;
+                        if (!signaled) ++wait_unsignaled;
+                    }
+                }
+                ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             }
-            ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             unsigned long long waited = GetTickCount64() - start;
             if (waited >= next_hb) {
                 fprintf(stderr, "[ch-wait] spu=%X pc=0x%05X ch=%u waited=%llums evstat=0x%X evmask=0x%X resv[valid=%d ea=0x%08X]\n",

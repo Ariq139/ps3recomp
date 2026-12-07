@@ -452,6 +452,10 @@ typedef struct spu_context {
      * pointer comparison validates the hint before using it. */
     unsigned coh_holder_slot;
     uint32_t coh_index_line; /* last line bound under the lock; same-line fast reserve only */
+    /* Optional Windows address-based wait. Appended to preserve all earlier
+     * offsets in the generated context layout. Full context rebuild required. */
+    uint32_t ch_wait_generation;
+    uint32_t ch_address_waiters;
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own

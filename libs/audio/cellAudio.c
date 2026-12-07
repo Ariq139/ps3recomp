@@ -492,12 +492,61 @@ static inline void audio_mix_stereo_constant(float* dst, const float* src,
 
 #endif /* AUDIO_MIX_SSE2 */
 
+
+#if AUDIO_MIX_SSE2
+/* Only stable-gain blocks whose existing mixer has a SIMD path. Copy and
+ * consume in the original port order under the mutex, then mix private
+ * snapshots in the same order without holding a port pointer or lifetime.
+ * Unsupported/ramping/diagnostic ports retain the original locked path. */
+static int audio_mix_snapshot_locked(void)
+{
+    static int mode=-1;
+    if(mode<0){const char* e=getenv("AUDIO_MIX_SNAPSHOT");
+        mode=e && !strcmp(e,"1") && !getenv("AUDIO_RATE") && !getenv("AUDIO_PEAK");}
+    if(!mode)return 0;
+    const char* surround_env=getenv("AUDIO_SURROUND_SIMD");
+    const int surround=surround_env && !strcmp(surround_env,"1");
+    for(unsigned p=0;p<CELL_AUDIO_PORT_MAX;++p) {
+        const AudioPortSlot* port=&s_ports[p];
+        if(!port->in_use || !port->buffer)continue;
+        if(!port->running || port->level_remaining || !port->param.nBlock ||
+            (port->param.nChannel!=2 && !(surround && port->param.nChannel==8)))return 0;
+    }
+    /* Mixer thread is the sole owner; producers never see these copies. */
+    static float blocks[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES*8];
+    u32 channels[CELL_AUDIO_PORT_MAX]={0};
+    float gains[CELL_AUDIO_PORT_MAX];
+    for(unsigned p=0;p<CELL_AUDIO_PORT_MAX;++p) {
+        AudioPortSlot* port=&s_ports[p];
+        if(!port->in_use || !port->running || !port->buffer)continue;
+        const u32 nch=(u32)port->param.nChannel,nblock=(u32)port->param.nBlock;
+        const u32 idx=(u32)(port->read_index%nblock);
+        float* src=port->buffer+idx*CELL_AUDIO_BLOCK_SAMPLES*nch;
+        const size_t bytes=CELL_AUDIO_BLOCK_SAMPLES*nch*sizeof(float);
+        memcpy(blocks[p],src,bytes);
+        channels[p]=nch;gains[p]=port->level_current;
+        memset(src,0,bytes);
+        ++port->read_index;
+        if(port->read_idx_addr)vm_write64((u32)port->read_idx_addr,port->read_index%nblock);
+    }
+    mutex_unlock(&s_audio_mutex);
+    for(unsigned p=0;p<CELL_AUDIO_PORT_MAX;++p) {
+        if(channels[p]==2)audio_mix_stereo_constant(s_mix_buffer,blocks[p],CELL_AUDIO_BLOCK_SAMPLES,gains[p]);
+        else if(channels[p]==8)audio_mix_surround_constant(s_mix_buffer,blocks[p],CELL_AUDIO_BLOCK_SAMPLES,gains[p]);
+    }
+    return 1;
+}
+#endif
+
 /* Mix one block from all active ports into s_mix_buffer (stereo float) */
 static void audio_mix_one_block(void)
 {
     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
 
     mutex_lock(&s_audio_mutex);
+#if AUDIO_MIX_SSE2
+    if(audio_mix_snapshot_locked())goto clip;
+#endif
 
     for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
         AudioPortSlot* port = &s_ports[p];
@@ -621,6 +670,9 @@ static void audio_mix_one_block(void)
     }
 
     mutex_unlock(&s_audio_mutex);
+#if AUDIO_MIX_SSE2
+clip: ;
+#endif
 
     /* Clip to [-1.0, 1.0] */
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
