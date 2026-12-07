@@ -20,6 +20,8 @@
 #include "rsx_vertex_formats.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_tex_layout_cache.h"
+#include "rsx_texture_watch_shadow.h"
+#include "../../runtime/memory/vm_watch_hooks.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,6 +171,7 @@ typedef struct {
     u32 levels;                 /* SET_TEXTURE_FORMAT mipmap count it was built with */
     u32 span;                   /* exact guest span for this full texture key */
     int rewritten;              /* guest bytes rewritten by the engine itself */
+    rsx_tex_watch_stamp watch;
 
 } eng_texture;
 
@@ -1690,6 +1693,25 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
  * cache full evicts the least recently used entry rather than returning
  * nothing: returning white "made the recovered orphanage render as flat
  * green/black geometry" (rsx_live_draw.c:2326-2334). */
+/* Watch only a contiguous range resolved by the runtime's own VM. Never
+ * trust a replay arena, tiled translation, cubemap, volume or remapping. */
+static int eng_texture_watch_failed;
+static int eng_texture_watch_enabled(void)
+{
+    static int on=-1;
+    if(on<0){const char* e=getenv("RSX_ENG_TEXTURE_WATCH");on=e && !strcmp(e,"1");}
+    return on && !eng_texture_watch_failed;
+}
+static u32 eng_texture_watch_ea(u32 location,u32 offset,u32 span,int cube,u32 depth)
+{
+    if(!eng_texture_watch_enabled() || !vm_base || cube || depth!=1 ||
+        rsx_tiling_active() || span<4096u || span>1024u*1024u) return 0;
+    const u32 ea=cellGcmResolveLocated(location==RSX_LOCATION_LOCAL,offset);
+    if(!ea || ea==0xFFFFFFFFu || (u64)ea+span>0x100000000ull ||
+        (ppu_vm_size && (u64)ea+span>ppu_vm_size))return 0;
+    return eng_guest_ptr(NULL,location,offset,span)==vm_base+ea?ea:0;
+}
+
 static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                             u32 levels, u32 pitch, int cube, u32 remap, u32 depth)
 {
@@ -1729,6 +1751,14 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     if (hit) {
         eng_texture* e = hit;
         if (e->handle && e->last_hash_frame != g.frames) {
+            const u32 wea=eng_texture_watch_ea(location,offset,span,cube,depth);
+            rsx_tex_watch_observation obs=RSX_TEX_WATCH_UNTRACKED;
+            if(wea && !e->rewritten)
+                obs=rsx_tex_watch_observe(&e->watch,wea,span,vm_watch_stamp_clean);
+            else rsx_tex_watch_clear(&e->watch);
+            if(rsx_tex_watch_try_skip(&e->watch,wea!=0,eng_texture_watch_failed,obs)) {
+                e->last_hash_frame=g.frames;
+            } else {
             /* Every cached texture used to be hashed in full every frame;
              * in a big scene that is hundreds of MB a second for the few
              * that change. Now the sparse check every frame, and the full
@@ -1743,6 +1773,21 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                 e->last_full_frame = g.frames;
             } else {
                 sparse = eng_texture_sparse_hash(location, offset, span, &readable);
+            }
+            /* An audited clean watch must agree with a full content hash,
+             * not just a sparse sample. Keep the ordinary sparse metadata. */
+            if(obs==RSX_TEX_WATCH_CLEAN) {
+                hash=eng_texture_content_hash(location,offset,span,&readable);
+                if(readable && hash==e->content_hash &&
+                   vm_watch_stamp_clean(wea,span,e->watch.epoch))
+                    rsx_tex_watch_agree(&e->watch);
+                else {
+                    if(readable && hash!=e->content_hash &&
+                       vm_watch_stamp_clean(wea,span,e->watch.epoch))
+                        eng_texture_watch_failed=1;
+                    rsx_tex_watch_clear(&e->watch);
+                }
+                e->last_full_frame=g.frames;
             }
             /* The engine just stored a surface or depth target over these
              * bytes: they are new, so upload without hashing them all. The
@@ -1764,6 +1809,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                  * that sampled the old bytes; a volume keeps create-and-swap,
                  * and so does a different mip count (the key does not hold it,
                  * and the levels to upload would not all exist). */
+                rsx_tex_watch_clear(&e->watch);
                 const u32 into = (g.be->texture_upload_ordered && depth <= 1 &&
                                   e->levels == levels) ? e->handle : 0u;
                 const u32 fresh = eng_texture_upload(location, offset, fmt, w, h,
@@ -1774,6 +1820,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                     e->levels = levels;
                 }
                 if (fresh) e->content_hash = hash;
+            }
             }
         }
         e->last_use_serial = ++g.texture_use_serial;
@@ -1809,11 +1856,16 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     e.last_hash_frame = g.frames;
     e.last_full_frame = g.frames - (index & (ENG_TEXHASH_FULL_EVERY - 1u));
     e.last_use_serial = ++g.texture_use_serial;
-    { int readable = 0;
-      e.content_hash = eng_texture_content_hash(location, offset, span, &readable);
-      e.sparse_hash = eng_texture_sparse_hash(location, offset, span, &readable); }
+    const u32 wea=eng_texture_watch_ea(location,offset,span,cube,depth);
+    rsx_tex_watch_stamp pending=rsx_tex_watch_begin(wea,span,1,vm_watch_arm_writable);
+    int readable_full=0,readable_sparse=0;
+    e.content_hash=eng_texture_content_hash(location,offset,span,&readable_full);
+    e.sparse_hash=eng_texture_sparse_hash(location,offset,span,&readable_sparse);
     e.handle = eng_texture_upload(location, offset, fmt, w, h, levels, pitch,
                                   cube, remap, depth, 0u);
+    if(readable_full && readable_sparse && e.handle &&
+        wea==eng_texture_watch_ea(location,offset,span,cube,depth))
+        rsx_tex_watch_publish(&e.watch,&pending,wea,span,vm_watch_stamp_clean);
     if(!e.handle) return 0; /* failed creation leaves the old index/LRU intact */
     if(evicted) g.be->texture_release(g.be->user,evicted);
     g.textures[index]=e;
@@ -1843,6 +1895,8 @@ static void eng_textures_touch(u32 location, u32 offset, u32 bytes)
 {
     for (u32 i = 0; i < g.n_textures; i++) {
         eng_texture* e = &g.textures[i];
+        if(e->location==location && (u64)e->offset+e->span>offset &&
+            (u64)offset+bytes>e->offset) rsx_tex_watch_clear(&e->watch);
         if (e->location == location && e->offset >= offset && e->offset - offset < bytes) {
             e->last_hash_frame = g.frames - 1u;
             e->last_full_frame = g.frames - ENG_TEXHASH_FULL_EVERY;   /* hash it all */

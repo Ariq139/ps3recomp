@@ -260,6 +260,31 @@ static int flag(const char* name)
     return v && v[0] == '1' && !v[1];
 }
 
+/* A snapshot reader must never make a guard or executable mapping writable.
+ * Windows can establish the current protection without touching guest data.
+ * On other platforms this conservative optional hook refuses the range. */
+static uint64_t arm_writable(uint32_t ea,uint32_t len)
+{
+#ifdef _WIN32
+    if(!vm_watch_active() || !vm_base || !ea || !len ||
+        (uint64_t)ea+len>SPACE) return 0;
+    const uintptr_t start=host_of(ea);
+    if(start>UINTPTR_MAX-len) return 0;
+    uintptr_t p=start,end=start+len;
+    while(p<end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if(!VirtualQuery((void*)p,&mbi,sizeof(mbi)) || mbi.State!=MEM_COMMIT ||
+            mbi.Protect!=PAGE_READWRITE) return 0;
+        const uintptr_t b=(uintptr_t)mbi.BaseAddress;
+        if(b>UINTPTR_MAX-mbi.RegionSize || b+mbi.RegionSize<=p)return 0;
+        p=b+mbi.RegionSize;
+    }
+    return vm_watch(ea,len);
+#else
+    (void)ea;(void)len;return 0;
+#endif
+}
+
 int vm_watch_enable(void)
 {
     static int s_tried;
@@ -303,6 +328,8 @@ int vm_watch_enable(void)
     ps3_vm_watch_hook.note_write = note_write;
     ps3_vm_watch_hook.note_host_write = note_host_write;
     ps3_vm_watch_hook.note_write_check = note_write_check;
+    ps3_vm_watch_hook.arm_writable = arm_writable;
+    ps3_vm_watch_hook.clean_since = vm_clean_since;
     __atomic_store_n(&s_active, 1, __ATOMIC_RELEASE);
     fprintf(stderr, "[vm-watch] guest write watch active (host page %llu bytes%s)\n",
             (unsigned long long)s_page, s_strict ? ", strict" : "");

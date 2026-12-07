@@ -37,6 +37,10 @@ typedef struct {
     /* After an announced OS write: `failed_access` is nonzero when it failed
      * with an access error. Fatal in strict mode, naming `site`. */
     void (*note_write_check)(int failed_access, const char* site);
+    /* Optional snapshot readers. Arming checks committed writable pages
+     * before changing protection; absent hooks mean exact fallback. */
+    uint64_t (*arm_writable)(uint32_t ea,uint32_t len);
+    int (*clean_since)(uint32_t ea,uint32_t len,uint64_t epoch);
 } ps3_vm_watch_hooks;
 #ifdef _MSC_VER
 __declspec(selectany) ps3_vm_watch_hooks ps3_vm_watch_hook = {0};
@@ -63,6 +67,15 @@ static inline void vm_note_write_check(int failed_access, const char* site)
 {
     if (failed_access && ps3_vm_watch_hook.note_write_check)
         ps3_vm_watch_hook.note_write_check(failed_access, site);
+}
+static inline uint64_t vm_watch_arm_writable(uint32_t ea,uint32_t len)
+{
+    return ps3_vm_watch_hook.arm_writable ? ps3_vm_watch_hook.arm_writable(ea,len) : 0;
+}
+static inline int vm_watch_stamp_clean(uint32_t ea,uint32_t len,uint64_t epoch)
+{
+    return epoch && ps3_vm_watch_hook.clean_since &&
+        ps3_vm_watch_hook.clean_since(ea,len,epoch);
 }
 #ifdef __cplusplus
 }

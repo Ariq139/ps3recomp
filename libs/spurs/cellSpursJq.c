@@ -11,6 +11,7 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
 #include "../../runtime/spu/spu_workload.h"
 #include "../../runtime/spu/spu_immutable_fingerprint.h"
+#include "../../runtime/memory/vm_watch_hooks.h"
 #include "../system/sysPrxForUser.h"
 #include "ps3emu/ps3_ftrace.h"
 #include <stdio.h>
@@ -344,6 +345,7 @@ static int jq_descriptor_recycle_enabled(void)
 struct JqImage {
     u32 ea, size, refs, slot;
     spu_immutable_fingerprint fingerprint;
+    uint64_t watch_epoch; /* immutable once published */
     uint8_t bytes[];
 };
 static JqImage* s_jq_images[JQ_IMAGE_SLOTS];
@@ -392,13 +394,38 @@ static JqImage* jq_image_capture(u32 ea, u32 size)
     jq_unlock();
     /* Guest reads outside the queue lock (may fault); pin protects snapshot.
      * The title must synchronize binary writes with submission, as for memcpy. */
+    static atomic_int watch_mode;
+    int mode=atomic_load_explicit(&watch_mode,memory_order_relaxed);
+    if(!mode) {
+        const char* e=ps3_opt_env("SPURS_JQ_IMAGE_WATCH");
+        mode=e && !strcmp(e,"1")?2:1;
+        atomic_store_explicit(&watch_mode,mode,memory_order_relaxed);
+    }
+    /* Exact immutable snapshots still define identity. A clean watch was
+     * armed before the original copy and published only after that copy.
+     * Keep a periodic byte-for-byte audit and globally fall back if a
+     * supposedly clean epoch disagrees with the old immutable image. */
+    static atomic_uint audits;
+    static atomic_int watch_failed;
+    if (old && mode==2 && !atomic_load_explicit(&watch_failed,memory_order_relaxed) &&
+        vm_watch_stamp_clean(ea,size,old->watch_epoch)) {
+        if((atomic_fetch_add_explicit(&audits,1,memory_order_relaxed)&15u)!=0) return old;
+        if(!memcmp(old->bytes,vm_base+ea,size)) return old;
+        if(vm_watch_stamp_clean(ea,size,old->watch_epoch))
+            atomic_store_explicit(&watch_failed,1,memory_order_relaxed);
+    }
     if (old && !memcmp(old->bytes, vm_base + ea, size)) return old;
     jq_image_release(old);
     JqImage* image = (JqImage*)malloc(sizeof(*image) + (size_t)size);
     if (!image) return NULL;
     image->ea = ea; image->size = size; image->slot = slot; image->refs = 1;
     spu_immutable_fingerprint_init(&image->fingerprint);
+    image->watch_epoch=0;
+    if(mode==2 && size>=4096u && size<=65536u &&
+       !atomic_load_explicit(&watch_failed,memory_order_relaxed))
+        image->watch_epoch=vm_watch_arm_writable(ea,size);
     memcpy(image->bytes, vm_base + ea, size);
+    if(!vm_watch_stamp_clean(ea,size,image->watch_epoch)) image->watch_epoch=0;
     jq_lock();
     JqImage* evicted = jq_directory_publish(s_jq_images, image,
         jq_persist_images() && atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
