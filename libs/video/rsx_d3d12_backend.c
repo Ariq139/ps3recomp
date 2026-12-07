@@ -37,6 +37,7 @@
 #include "../../runtime/memory/vm_watch.h"
 #include "rsx_d3d12_mip_plan.h"
 #include "rsx_d3d12_depth_layout.h"
+#include "rsx_depth_slot_index.h"
 #include "rsx_surface_membership.h"
 #include "rsx_texture_slot_picker.h"
 #include "rsx_sampler_table_index.h"
@@ -676,6 +677,8 @@ static d3d12_footprint_entry s_footprints[D3D12_FOOTPRINT_CACHE_SLOTS];
 static u32 s_fp_blob_heads[512];
 static u32 s_rt_key_index[128];
 static int s_rt_key_index_valid;
+static rsx_depth_slot_index s_depth_index;
+static int s_depth_index_valid;
 static uint64_t s_rt_free_mask;
 
 static D3D12_COMPARISON_FUNC d3d12_shadow_sample_func(u32 raw_func);
@@ -7498,13 +7501,33 @@ static int d3d12_depth_layout_enabled(void)
     return enabled;
 }
 
+static int d3d12_depth_index_enabled(void)
+{
+    static int on=-1;
+    if(on<0){const char* e=getenv("RSX_D3D12_DEPTH_INDEX");on=e && !strcmp(e,"1");}
+    return on;
+}
+static uint32_t d3d12_depth_candidates(u32 ea)
+{
+    if(!d3d12_depth_index_enabled())return UINT32_MAX;
+    if(!s_depth_index_valid) {
+        rsx_depth_slot_index_clear(&s_depth_index);
+        for(unsigned i=0;i<MAX_OFF_DEPTHS;++i)
+            if(s_d3d.off_depth[i].res)
+                rsx_depth_slot_index_add(&s_depth_index,s_d3d.off_depth[i].ea,i);
+        s_depth_index_valid=1;
+    }
+    return rsx_depth_slot_candidates(&s_depth_index,ea);
+}
+
 static int off_depth_find(u32 ea)
 {
     if (!ea || ea == 0xFFFFFFFFu) return -1;
     if (d3d12_depth_layout_enabled()) {
         int best = -1;
         u64 serial = 0;
-        for (int i = 0; i < MAX_OFF_DEPTHS; ++i) {
+        uint32_t candidates=d3d12_depth_candidates(ea);
+        for(unsigned i=rsx_depth_slot_next(&candidates);i<MAX_OFF_DEPTHS;i=rsx_depth_slot_next(&candidates)) {
             const OffDepth* d = &s_d3d.off_depth[i];
             if (d->res && d->ea == ea && rsx_depth_newer(best, serial, d->depth_serial)) {
                 best = i;
@@ -7517,7 +7540,8 @@ static int off_depth_find(u32 ea)
     const u32 key=((ea>>8)^(ea>>16)^ea)&255u;
     const u32 hint=hints[key];
     if(hint && s_d3d.off_depth[hint-1].res && s_d3d.off_depth[hint-1].ea==ea) return (int)hint-1;
-    for(int i=0;i<MAX_OFF_DEPTHS;++i)
+    uint32_t candidates=d3d12_depth_candidates(ea);
+    for(unsigned i=rsx_depth_slot_next(&candidates);i<MAX_OFF_DEPTHS;i=rsx_depth_slot_next(&candidates))
         if(s_d3d.off_depth[i].res && s_d3d.off_depth[i].ea==ea) {hints[key]=(u32)i+1;return i;}
     return -1;
 }
@@ -7528,7 +7552,8 @@ static int off_depth_find_layout(rsx_depth_key key)
 {
     if (!d3d12_depth_layout_enabled()) return off_depth_find(key.ea);
     if (!key.ea || key.ea == 0xFFFFFFFFu) return -1;
-    for (int i = 0; i < MAX_OFF_DEPTHS; ++i) {
+    uint32_t candidates=d3d12_depth_candidates(key.ea);
+    for(unsigned i=rsx_depth_slot_next(&candidates);i<MAX_OFF_DEPTHS;i=rsx_depth_slot_next(&candidates)) {
         const OffDepth* d = &s_d3d.off_depth[i];
         if (d->res && rsx_depth_key_equal(
                 (rsx_depth_key){d->ea, d->pitch, d->zeta_format}, key, 1))
@@ -7813,6 +7838,7 @@ static int off_depth_get(u32 ea, u32 w, u32 h, u32 pitch, u32 zeta_format)
             d->used = 1;
             return slot;
         }
+        s_depth_index_valid=0;
         if (!d3d12_retire_resource(&d->res)) return -1;
     } else {
         for (int i = 0; i < MAX_OFF_DEPTHS; i++)
@@ -7821,10 +7847,12 @@ static int off_depth_get(u32 ea, u32 w, u32 h, u32 pitch, u32 zeta_format)
             for (int i = 0; i < MAX_OFF_DEPTHS; i++)
                 if (!s_d3d.off_depth[i].used) { slot = i; break; }
             if (slot < 0) return -1;
+            s_depth_index_valid=0;
             if (!d3d12_retire_resource(&s_d3d.off_depth[slot].res)) return -1;
         }
     }
 
+    s_depth_index_valid=0;
     OffDepth* d = &s_d3d.off_depth[slot];
     D3D12_HEAP_PROPERTIES hp = {0};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -7934,6 +7962,75 @@ static void off_rt_feedback_capture(int slot)
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
     off_rt_transition(slot, prior);
+}
+
+/* Only independent sampled-surface transitions within one replay draw are
+ * collected. Feedback copies execute before the batch; attachment clears,
+ * copies, UAV barriers and all other operation boundaries remain immediate.
+ * A simultaneous fragment/vertex read needs the union of read states. */
+static void d3d12_sample_transition(D3D12_RESOURCE_BARRIER* list,UINT* n,
+    ID3D12Resource* resource,D3D12_RESOURCE_STATES* state,D3D12_RESOURCE_STATES need)
+{
+    const D3D12_RESOURCE_STATES read_mask=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if(!resource || (*state==need) ||
+       ((*state&~read_mask)==0 && (*state&need)==need))return;
+    D3D12_RESOURCE_BARRIER* b=&list[(*n)++];
+    memset(b,0,sizeof(*b));
+    b->Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b->Transition.pResource=resource;
+    b->Transition.StateBefore=*state;
+    b->Transition.StateAfter=need;
+    b->Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    *state=need;
+}
+static void d3d12_sample_barriers(const D3D12DrawRecord* dr,int cur_rt,int cur_ds,const int cur_m[3])
+{
+    uint64_t rt_read=0,rt_vertex=0;
+    uint32_t ds_read=0,ds_vertex=0;
+    for(unsigned stage=0;stage<2;++stage) {
+        const unsigned units=stage?RSX_MAX_VERTEX_TEXTURES:RSX_TEXTURE_UNITS;
+        for(unsigned u=0;u<units;++u) {
+            const int ds=stage?dr->vtex_depth[u]:dr->tex_depth[u];
+            const int rt=stage?dr->vtex_rt[u]:dr->tex_rt[u];
+            if(ds>=0 && ds<MAX_OFF_DEPTHS && ds!=cur_ds) {
+                ds_read|=UINT32_C(1)<<ds;
+                if(stage)ds_vertex|=UINT32_C(1)<<ds;
+            }
+            if(rt>=0 && rt<MAX_OFF_RTS && rt!=cur_rt && rt!=cur_m[0] &&
+                rt!=cur_m[1] && rt!=cur_m[2]) {
+                rt_read|=UINT64_C(1)<<rt;
+                if(stage)rt_vertex|=UINT64_C(1)<<rt;
+            }
+        }
+    }
+    D3D12_RESOURCE_BARRIER list[MAX_OFF_RTS+MAX_OFF_DEPTHS];
+    UINT n=0;
+    while(ds_read) {
+        unsigned i=(unsigned)__builtin_ctz(ds_read);ds_read&=ds_read-1u;
+        OffDepth* ds=&s_d3d.off_depth[i];
+        D3D12_RESOURCE_STATES need=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        if(ds_vertex&(UINT32_C(1)<<i))need|=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        d3d12_sample_transition(list,&n,ds->res,&ds->st,need);
+    }
+    while(rt_read) {
+        unsigned i=(unsigned)__builtin_ctzll(rt_read);rt_read&=rt_read-1u;
+        OffRT* rt=&s_d3d.off_rt[i];
+        D3D12_RESOURCE_STATES need=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        if(rt_vertex&(UINT64_C(1)<<i))need|=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        d3d12_sample_transition(list,&n,rt->res,&rt->st,need);
+    }
+    if(n)s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list,n,list);
+}
+static uint64_t d3d12_replay_color_mask(int primary,const int mrt[3],unsigned primary_write,u32 mrt_write)
+{
+    uint64_t mask=0;
+    if(primary>=0 && primary<MAX_OFF_RTS && primary_write)
+        mask|=UINT64_C(1)<<primary;
+    for(unsigned i=0;i<3;++i)
+        if(mrt[i]>=0 && mrt[i]<MAX_OFF_RTS && ((mrt_write>>((i+1u)*4u))&15u))
+            mask|=UINT64_C(1)<<mrt[i];
+    return mask;
 }
 
 static int s_present_this_frame = 1;
@@ -9305,6 +9402,15 @@ static void render_frame_impl(void)
             const char* vertex_cache_env=getenv("RSX_D3D12_VERTEX_BIND_CACHE");
             const int vertex_cache=state_cache && vertex_cache_env && !strcmp(vertex_cache_env,"1");
             int vb_valid=0,ib_valid=0,raw_valid=0,raw_mode=0;
+            const char* feedback_env=getenv("RSX_D3D12_FEEDBACK_REUSE");
+            const int feedback_reuse=feedback_env && !strcmp(feedback_env,"1") &&
+                !getenv("RT_CLEARDBG") && !getenv("VP_TESTTRI") &&
+                !getenv("CMASK_FORCE") && !getenv("RT_REBIND");
+            const char* barrier_env=getenv("RSX_D3D12_SAMPLE_BARRIERS");
+            const int batch_barriers=barrier_env && !strcmp(barrier_env,"1");
+            /* Command-list-local validity, independent of prepass alias serials.
+             * No reuse across batches or alternate/debug recording paths. */
+            uint64_t feedback_valid=0;
             D3D12_VERTEX_BUFFER_VIEW last_vbv={0};
             D3D12_INDEX_BUFFER_VIEW last_ibv={0};
             UINT64 last_raw=0;
@@ -9327,6 +9433,7 @@ static void render_frame_impl(void)
                         captured = 1;
                         raster_valid = output_valid = root_valid = fpcb_valid = pso_valid = 0;
                         vb_valid=ib_valid=raw_valid=0;
+                        feedback_valid=0;
                         screen_copy_capture(fi, cur_rt);
                         subvp_capture(fi, cur_rt);
                         s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(
@@ -9463,6 +9570,7 @@ static void render_frame_impl(void)
                     }
                     if (!(dr->clear_mask & 0xF0u))
                         continue;
+                    feedback_valid&=~d3d12_replay_color_mask(cur_rt,cur_m,15u,UINT32_MAX);
                     { static int cd = -1;
                       if (cd < 0) { const char* e = getenv("RT_CLEARDBG"); cd = e ? atoi(e) : 0; }
                       if (cd && cur_rt >= 0) {
@@ -9608,10 +9716,16 @@ static void render_frame_impl(void)
                 u64 feedback_captured = 0;
                 for (int _u = 0; _u < RSX_TEXTURE_UNITS; _u++) {
                     int feedback_rt = dr->tex_feedback[_u];
-                    if (feedback_rt >= 0 && !(feedback_captured & (1ull << feedback_rt))) {
-                        off_rt_feedback_capture(feedback_rt);
-                        feedback_captured |= 1ull << feedback_rt;
+                    if (feedback_rt >= 0 && feedback_rt<MAX_OFF_RTS &&
+                        !(feedback_captured & (UINT64_C(1) << feedback_rt))) {
+                        const uint64_t bit=UINT64_C(1)<<feedback_rt;
+                        if(!feedback_reuse || !(feedback_valid&bit)) {
+                            off_rt_feedback_capture(feedback_rt);
+                            if(feedback_reuse && s_d3d.off_rt[feedback_rt].feedback)feedback_valid|=bit;
+                        }
+                        feedback_captured|=bit;
                     }
+                    if(batch_barriers)continue;
                     int ds = dr->tex_depth[_u];
                     if (ds >= 0 && ds != cur_ds)
                         off_depth_transition(ds, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -9620,7 +9734,8 @@ static void render_frame_impl(void)
                         rt != cur_m[0] && rt != cur_m[1] && rt != cur_m[2])
                         off_rt_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 }
-                for (int _u = 0; _u < RSX_MAX_VERTEX_TEXTURES; _u++) {
+                if(batch_barriers)d3d12_sample_barriers(dr,cur_rt,cur_ds,cur_m);
+                else for (int _u = 0; _u < RSX_MAX_VERTEX_TEXTURES; _u++) {
                     int ds = dr->vtex_depth[_u];
                     if (ds >= 0 && ds != cur_ds)
                         off_depth_transition(ds,
@@ -9750,6 +9865,12 @@ static void render_frame_impl(void)
                     s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
                         dr->vertex_count, 1, 0, 0);
                 }
+                /* Only a successfully selected guest PSO guarantees the
+                 * guest color masks; fallback pipelines invalidate all
+                 * potentially bound color targets. */
+                if(feedback_reuse && !cur_none)
+                    feedback_valid&=~d3d12_replay_color_mask(cur_rt,cur_m,
+                        dpso?(dr->cmask&15u):15u,dpso?dr->color_mask_mrt:UINT32_MAX);
                 /* VP_SUBMIT=<N>: prove the VP pass actually reaches the GPU.
                  * "records exist" and "draws were submitted" are different
                  * claims, and every blank-output investigation conflates them. */
@@ -13196,6 +13317,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     memset(s_fp_blob_heads,0,sizeof(s_fp_blob_heads));
     memset(s_footprints,0,sizeof(s_footprints));
     s_rt_key_index_valid=0;
+    s_depth_index_valid=0;
     memset(s_vp_tex_watch, 0, sizeof(s_vp_tex_watch));
     s_tex_watch_failed = 0;
     memset(&s_tex_layout_cache, 0, sizeof(s_tex_layout_cache));
@@ -13323,6 +13445,7 @@ void rsx_d3d12_backend_shutdown(void)
         s_tex_upload_arena[i].cursor=0;
     }
     s_rt_key_index_valid=0;
+    s_depth_index_valid=0;
 
     d3d12_pipeline_cache_save();
     srv_batch_reset();

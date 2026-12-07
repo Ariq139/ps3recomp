@@ -1222,7 +1222,9 @@ class SPULifter:
                    and x.mnemonic in SPU_PURE_GPR and _candidate(x,"spu")
                    for x in b[:-1]):
                 # Preserve actual r0 value even if an instruction changed it.
-                leaves[f.name]=" ".join(str(x).strip() for x in b[:-1])+" ctx->pc = ctx->gpr[0]._u32[0];"
+                leaves[f.name]=" ".join(str(x).strip() for x in b[:-1])+(
+                    " ctx->pc = ctx->gpr[0]._u32[0];"
+                    " if (ctx->host_depth == 0) g_spu_trampoline_fn = spu_indirect_branch;")
         return leaves
 
     def emit_source(self,header_name: str) -> str:
