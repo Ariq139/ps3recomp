@@ -2004,12 +2004,21 @@ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
 static int s_texture_decode_bypass;
 static u64 s_texture_decodes;
 void rsx_draw_engine_test_texture_decode_bypass(int bypass)
-{ s_texture_decode_bypass = bypass; s_texture_decodes = 0; }
+{
+    /* Switching from the uncached oracle must not expose any derived state
+     * it computed without updating the reusable descriptor cache. */
+    if (s_texture_decode_bypass != bypass) {
+        g.decoded_textures_valid = 0;
+        g.texture_features_valid = 0;
+        g.vtex_mask_valid = 0;
+    }
+    s_texture_decode_bypass = bypass; s_texture_decodes = 0;
+}
 u64 rsx_draw_engine_test_texture_decodes(void) { return s_texture_decodes; }
 #endif
 
-/* A texture descriptor depends only on its eight-word register block and
- * SIZE1 word. Keep this pure decode across draws; guest content, aliases,
+/* A texture descriptor depends on its eight-word register block, SIZE1
+ * and CONTROL2. Keep this pure decode across draws; guest content, aliases,
  * uploads and bindings are still checked at every normal consumption point.
  * All writes to these registers enter through rsx_draw_engine_method. */
 static void eng_texture_decode_invalidate(u32 method, u32 arg)
@@ -2021,6 +2030,8 @@ static void eng_texture_decode_invalidate(u32 method, u32 arg)
         unit = (method - 0x1A00u) >> 5;
     else if (method >= 0x1840u && method < 0x1880u)
         unit = (method - 0x1840u) >> 2;
+    else if (method >= 0x0B00u && method < 0x0B40u)
+        unit = (method - 0x0B00u) >> 2; /* SET_TEXTURE_CONTROL2 */
     else
         return;
     if (rsx_dsp_reg(&g.rsx, method) != arg) {
@@ -2088,7 +2099,11 @@ static const eng_texture_features* eng_get_texture_features(u32 u)
 static u32 eng_vtex_mask(void)
 {
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+#ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+    if(s_texture_decode_bypass!=1 && g.vtex_mask_valid) return g.vtex_mask;
+#else
     if(g.vtex_mask_valid) return g.vtex_mask;
+#endif
 #endif
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
@@ -3910,7 +3925,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
     /* Reproduce the measured fork's existing within-draw-only memo as a
      * second baseline, without changing normal builds. */
-    if (s_texture_decode_bypass == 2) g.decoded_textures_valid = 0;
+    if (s_texture_decode_bypass == 2) {
+        g.decoded_textures_valid = 0;
+        g.texture_features_valid = 0;
+        g.vtex_mask_valid = 0;
+    }
 #endif
     (void)user; (void)r;
     if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
