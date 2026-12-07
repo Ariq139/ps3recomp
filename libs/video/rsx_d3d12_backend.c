@@ -100,7 +100,14 @@ static void d3d12_pipeline_cache_save(void);
  * Constants
  * -----------------------------------------------------------------------*/
 
-#define FRAME_COUNT         2   /* double buffering */
+#ifndef PS3RECOMP_D3D12_FRAME_COUNT
+#define PS3RECOMP_D3D12_FRAME_COUNT 2
+#endif
+#if PS3RECOMP_D3D12_FRAME_COUNT != 2 && PS3RECOMP_D3D12_FRAME_COUNT != 3
+#error "PS3RECOMP_D3D12_FRAME_COUNT must be 2 or 3"
+#endif
+#define FRAME_COUNT PS3RECOMP_D3D12_FRAME_COUNT
+#define RSX_GPU_TIMER_SLOTS FRAME_COUNT
 #define MAX_VERTICES    393216  /* per-frame vertex buffer (dbgfont submits
                                  * ~7.5k verts/frame; leave generous headroom) */
 #define RSX_CLEAR_DEPTH_MASK   0x01u
@@ -854,7 +861,7 @@ static int s_perf_disk_shader_hits = 0, s_perf_disk_shader_misses = 0;
 static int s_perf_disk_pso_hits = 0, s_perf_disk_pso_misses = 0;
 static u64    s_perf_nverts = 0;
 static u64    s_perf_vtx_pool_items = 0, s_perf_vtx_expanded_primitives = 0;
-static rsx_raw_upload_cache s_raw_upload_cache[2];
+static rsx_raw_upload_cache s_raw_upload_cache[FRAME_COUNT];
 static int s_raw_upload_persistent;
 static u64 s_perf_raw_prior_hits;
 static rsx_raw_upload_cache* d3d12_raw_cache(void)
@@ -2011,7 +2018,7 @@ static int init_d3d12(u32 width, u32 height)
         bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-        bd.Width = (u64)MAX_VERTICES * 256 * 2;  /* generic VP vertex: 16 float4 slots,
+        bd.Width = (u64)MAX_VERTICES * 256 * FRAME_COUNT;  /* generic VP vertex: 16 float4 slots,
                                           * DOUBLE-buffered by frame parity so a
                                           * new frame's upload never overwrites
                                           * vertices the in-flight GPU frame is
@@ -2027,7 +2034,7 @@ static int init_d3d12(u32 width, u32 height)
                 &s_d3d.vp_vb, &s_d3d.vp_vb_mapped, "vertex"))
             fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
 
-        bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * 2;   /* per-draw constant slots, x2 parity */
+        bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * FRAME_COUNT;   /* per-draw constant slots, x2 parity */
         /* A failure here is silent and catastrophic: vp_record_cb returns early,
          * every draw loses its constants, and the whole scene transforms by
          * zeros -- indistinguishable from a broken vertex program. Say so. */
@@ -2037,7 +2044,7 @@ static int init_d3d12(u32 width, u32 height)
                 &s_d3d.vp_cb, &s_d3d.vp_cb_mapped, "vertex constants"))
             fprintf(stderr, "[VPCB] ALLOCATION FAILED -- VP constants unavailable\n");
 
-        bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * 2;  /* per-draw FP slots (b1), x2 parity */
+        bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * FRAME_COUNT;  /* per-draw FP slots (b1), x2 parity */
         if (!d3d12_create_mapped_vp_upload(&bd, &gpu_upload_allowance, gpu_constants,
                 &s_d3d.vp_fpcb, &s_d3d.vp_fpcb_mapped, "fragment constants"))
             fprintf(stderr, "[FP-CB] ALLOCATION FAILED -- FP constants unavailable\n");
@@ -2475,7 +2482,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
     for (u32 d = 0; d < ndraws && d < MAX_DRAWS; d++) {
         const D3D12DrawRecord* r = &s_d3d.draws[d];
         if (!r->is_vp || r->is_clear || r->cb_slot >= MAX_DRAWS) continue;
-        const u64 cb = (u64)(s_d3d.vp_parity ^ 1) * MAX_DRAWS + r->vp_cb_slot;
+        const u64 cb = (u64)((s_d3d.vp_parity + FRAME_COUNT - 1) % FRAME_COUNT) * MAX_DRAWS + r->vp_cb_slot;
         snprintf(path, sizeof path, "%s/cb_%03u.bin", dir, d);
         FILE* out = fopen(path, "wb");
         if (out) {
@@ -2522,7 +2529,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                     (u64)r->vb_byte_offset + (u64)r->vertex_count * vp_stride <=
                         (u64)MAX_VERTICES * VP_VERT_STRIDE) {
                     const float* verts = (const float*)((const u8*)s_d3d.vp_vb_mapped +
-                        (u64)(s_d3d.vp_parity ^ 1) * MAX_VERTICES * VP_VERT_STRIDE + r->vb_byte_offset);
+                        (u64)((s_d3d.vp_parity + FRAME_COUNT - 1) % FRAME_COUNT) * MAX_VERTICES * VP_VERT_STRIDE + r->vb_byte_offset);
                     for (u32 v = 0; v < r->vertex_count && v < 3; ++v) {
                         u32 packed = 0;
                         for (u32 a = 0; a < 16; ++a) {
@@ -2541,7 +2548,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                     FILE* raw = fopen(path, "wb");
                     if (raw) {
                         const u8* vertices = (const u8*)s_d3d.vp_vb_mapped +
-                            (u64)(s_d3d.vp_parity ^ 1) * MAX_VERTICES * VP_VERT_STRIDE +
+                            (u64)((s_d3d.vp_parity + FRAME_COUNT - 1) % FRAME_COUNT) * MAX_VERTICES * VP_VERT_STRIDE +
                             r->vb_byte_offset;
                         fwrite(vertices, 1, r->vp_raw_bytes, raw);
                         fclose(raw);
@@ -2566,7 +2573,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
          * live at slot==draw-index; parity is post-^1 here (capture is after the
          * frame's vp_parity flip), so read the other half. */
         if (s_d3d.vp_cb_mapped) {
-            u32 par = (u32)(s_d3d.vp_parity ^ 1);
+            u32 par = (u32)((s_d3d.vp_parity + FRAME_COUNT - 1) % FRAME_COUNT);
             fprintf(mf, "--- vp constants (first offscreen geometry draws) ---\n");
             int shown = 0;
             for (u32 d = 0; d < ndraws && d < MAX_DRAWS && shown < 4; d++) {
@@ -9591,7 +9598,7 @@ static void render_frame_impl(void)
     if (!s_raw_upload_persistent) rsx_raw_upload_reset(d3d12_raw_cache());
     s_d3d.vp_vb_vertex_count = 0;
     s_d3d.draw_count = 0;
-    s_d3d.vp_parity ^= 1;  /* next frame's records go to the other half */
+    s_d3d.vp_parity = (s_d3d.vp_parity + 1) % FRAME_COUNT; /* next fence-protected slot */
     s_batch_slot_acquired = 0;
 
     /* Debug: RTT_SAVERT=<hex raw offset>[:frame] copies that offscreen RT
@@ -10053,14 +10060,16 @@ static void render_frame(void)
         fprintf(stderr, "[PERF-GPUFETCH] %u draws | %llu raw bytes | %llu upload bytes saved\n",
                 s_perf_raw_draws, (unsigned long long)s_perf_raw_bytes,
                 (unsigned long long)s_perf_raw_saved);
+        u64 secondary_hits = 0, snapshot_bytes = 0;
+        for (u32 i = 0; i < FRAME_COUNT; ++i) {
+            secondary_hits += s_raw_upload_cache[i].secondary_hits;
+            s_raw_upload_cache[i].secondary_hits = 0;
+            snapshot_bytes += rsx_raw_upload_snapshot_bytes(&s_raw_upload_cache[i]);
+        }
         fprintf(stderr, "[PERF-RAWREUSE] %u reused packets | %u indexed draws | %llu second-way hits\n",
-                s_perf_raw_reused, s_perf_raw_indexed,
-                (unsigned long long)(s_raw_upload_cache[0].secondary_hits + s_raw_upload_cache[1].secondary_hits));
-        s_raw_upload_cache[0].secondary_hits = s_raw_upload_cache[1].secondary_hits = 0;
+                s_perf_raw_reused, s_perf_raw_indexed, (unsigned long long)secondary_hits);
         fprintf(stderr, "[PERF-RAW-CAPACITY] %u slots per cache | %llu allocated snapshot bytes\n",
-                rsx_raw_upload_slots(&s_raw_upload_cache[0]),
-                (unsigned long long)(rsx_raw_upload_snapshot_bytes(&s_raw_upload_cache[0]) +
-                                     rsx_raw_upload_snapshot_bytes(&s_raw_upload_cache[1])));
+                rsx_raw_upload_slots(&s_raw_upload_cache[0]), (unsigned long long)snapshot_bytes);
         fprintf(stderr, "[PERF-RAW-PERSISTENT] %llu prior-submission hits | enabled %d\n",
                 (unsigned long long)s_perf_raw_prior_hits, s_raw_upload_persistent);
         s_perf_raw_prior_hits = 0;
@@ -12936,8 +12945,10 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     /* The diagnostic triangle writes outside the ordinary upload cursor. */
     s_raw_upload_persistent = persistent && !strcmp(persistent, "1") && !getenv("VP_TESTTRI");
     rsx_raw_upload_configure(&s_raw_upload_cache[0], raw_slots);
-    if (s_raw_upload_persistent) rsx_raw_upload_configure(&s_raw_upload_cache[1], raw_slots);
-    else rsx_raw_upload_destroy(&s_raw_upload_cache[1]);
+    for (u32 i = 1; i < FRAME_COUNT; ++i) {
+        if (s_raw_upload_persistent) rsx_raw_upload_configure(&s_raw_upload_cache[i], raw_slots);
+        else rsx_raw_upload_destroy(&s_raw_upload_cache[i]);
+    }
     const char* srv_sparse_reset = ps3_opt_env("RSX_D3D12_SRV_SPARSE_RESET");
     const char* srv_table_index = ps3_opt_env("RSX_D3D12_SRV_TABLE_INDEX");
     const char* srv_batch_pinset = ps3_opt_env("RSX_D3D12_SRV_BATCH_PINSET");
@@ -13023,8 +13034,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 void rsx_d3d12_backend_shutdown(void)
 {
     rsx_vertex_workers_stop();
-    rsx_raw_upload_destroy(&s_raw_upload_cache[0]);
-    rsx_raw_upload_destroy(&s_raw_upload_cache[1]);
+    for (u32 i = 0; i < FRAME_COUNT; ++i) rsx_raw_upload_destroy(&s_raw_upload_cache[i]);
     rsx_raw_plan_cache_destroy(&s_raw_plan_cache);
     free(s_raw_vertex_ids);
     s_raw_vertex_ids = NULL; s_raw_vertex_id_capacity = 0;
