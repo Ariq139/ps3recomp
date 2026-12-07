@@ -192,6 +192,11 @@ typedef struct {
     int branch_bits;
     u64 epoch, revision, hash;
 } eng_vp_metadata;
+typedef struct {
+    rsx_fp_shadow_desc shadow;
+    u32 dim[3];
+    u8 cube,volume,unnorm,gamma,expand;
+} eng_texture_features;
 
 typedef struct {
     u32 location, offset, pitch, width, height;
@@ -207,6 +212,9 @@ static struct {
     rsx_dispatch rsx;
     rsx_dsp_texture decoded_textures[RSX_DSP_NUM_TEXTURES];
     u32 decoded_textures_valid;
+    eng_texture_features texture_features[RSX_DSP_NUM_TEXTURES];
+    u32 texture_features_valid, vtex_mask;
+    int vtex_mask_valid;
 
     eng_surface surfaces[ENG_MAX_SURFACES];
     u32 n_surfaces;
@@ -2006,6 +2014,8 @@ u64 rsx_draw_engine_test_texture_decodes(void) { return s_texture_decodes; }
  * All writes to these registers enter through rsx_draw_engine_method. */
 static void eng_texture_decode_invalidate(u32 method, u32 arg)
 {
+    if (method>=0x0900u && method<0x0980u &&
+        rsx_dsp_reg(&g.rsx,method)!=arg) g.vtex_mask_valid=0;
     u32 unit;
     if (method >= 0x1A00u && method < 0x1C00u)
         unit = (method - 0x1A00u) >> 5;
@@ -2013,8 +2023,10 @@ static void eng_texture_decode_invalidate(u32 method, u32 arg)
         unit = (method - 0x1840u) >> 2;
     else
         return;
-    if (rsx_dsp_reg(&g.rsx, method) != arg)
+    if (rsx_dsp_reg(&g.rsx, method) != arg) {
         g.decoded_textures_valid &= ~(1u << unit);
+        g.texture_features_valid &= ~(1u << unit);
+    }
 }
 
 static void eng_get_texture(u32 unit, rsx_dsp_texture* out)
@@ -2041,16 +2053,50 @@ void rsx_draw_engine_test_get_texture(u32 unit, rsx_dsp_texture* out)
 { eng_get_texture(unit, out); }
 #endif
 
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+/* Cache derived features on the same write invalidation as the existing
+ * descriptor cache. This never bypasses guest texture-content validation. */
+static const eng_texture_features* eng_get_texture_features(u32 u)
+{
+    eng_texture_features* f=&g.texture_features[u];
+    int valid=(g.texture_features_valid & (1u<<u))!=0;
+#ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+    if(s_texture_decode_bypass==1) valid=0;
+#endif
+    if(!valid) {
+        rsx_dsp_texture t;
+        eng_get_texture(u,&t);
+        memset(f,0,sizeof *f);
+        f->cube=t.enabled && t.cubemap && t.width && t.width==t.height;
+        f->volume=t.enabled && !t.cubemap && t.dimension==3 && t.depth>1 && t.width && t.height;
+        f->unnorm=t.enabled && (t.format & RSX_TEX_FMT_UNNORM) && t.width && t.height;
+        if(f->unnorm) { f->dim[0]=t.width; f->dim[1]=t.height; f->dim[2]=t.depth; }
+        if(t.enabled) {
+            f->gamma=rsx_texture_gamma_mask(t.format,t.remap,t.filter,t.wrap);
+            f->expand=rsx_texture_expand_mask(t.format,t.remap,t.filter,t.wrap);
+        }
+        rsx_fp_shadow_desc_from_texture(&f->shadow,t.format,t.dimension,t.cubemap,
+            t.mipmaps,t.filter,t.wrap,t.control0);
+        g.texture_features_valid|=1u<<u;
+    }
+    return f;
+}
+#endif
+
 /* ---- pipelines ----------------------------------------------------------- */
 
 static u32 eng_vtex_mask(void)
 {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    if(g.vtex_mask_valid) return g.vtex_mask;
+#endif
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
         rsx_dsp_vertex_texture vt;
         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
         if (vt.enabled && vt.width && vt.height) mask |= 1u << u;
     }
+    g.vtex_mask=mask; g.vtex_mask_valid=1;
     return mask;
 }
 
@@ -2062,6 +2108,11 @@ static u32 eng_unnorm_units(u32 dim[RSX_DSP_NUM_TEXTURES][3])
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        const eng_texture_features* f=eng_get_texture_features(u);
+        memcpy(dim[u],f->dim,sizeof f->dim);
+        if(f->unnorm) mask|=1u<<u;
+#else
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
         dim[u][0] = dim[u][1] = dim[u][2] = 0;
@@ -2071,6 +2122,7 @@ static u32 eng_unnorm_units(u32 dim[RSX_DSP_NUM_TEXTURES][3])
         dim[u][0] = t.width;
         dim[u][1] = t.height;
         dim[u][2] = t.depth;
+#endif
     }
     return mask;
 }
@@ -2084,10 +2136,14 @@ static u32 eng_volume_mask(void)
     if (!g.be->texture_create_3d || !g.be->texture_upload_3d) return 0;
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        if(eng_get_texture_features(u)->volume) mask|=1u<<u;
+#else
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
         if (t.enabled && !t.cubemap && t.dimension == 3 && t.depth > 1 && t.width && t.height)
             mask |= 1u << u;
+#endif
     }
     return mask;
 }
@@ -2096,14 +2152,20 @@ static u32 eng_cube_mask(void)
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+#if !defined(PS3RECOMP_OPTIMIZE) || !PS3RECOMP_OPTIMIZE
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
+#endif
         /* A cube face is square by construction, so a non-square image
          * cannot be one; the fragment program is compiled against this mask
          * and a texturecube slot filled with a 2D texture is a validation
          * failure, not a wrong pixel. */
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        if(eng_get_texture_features(u)->cube) mask|=1u<<u;
+#else
         if (t.enabled && t.cubemap && t.width && t.width == t.height)
             mask |= 1u << u;
+#endif
     }
     return mask;
 }
@@ -2604,16 +2666,24 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         ? fp_texture_usage.sampled_units : rsx_fp_texture_units(fp_uc, fp_size));
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
         if (!(sampled_units & (1u << u))) continue;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        shadow[u]=eng_get_texture_features(u)->shadow;
+#else
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
         rsx_fp_shadow_desc_from_texture(&shadow[u], t.format, t.dimension,
             t.cubemap, t.mipmaps, t.filter, t.wrap, t.control0);
+#endif
         if (shadow[u].enabled) shadow_mask |= 1u << u;
     }
     u8 gamma_masks[RSX_DSP_NUM_TEXTURES] = {0};
     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        gamma_masks[u]=eng_get_texture_features(u)->gamma;
+#else
         rsx_dsp_texture t; eng_get_texture(u, &t);
         if (t.enabled) gamma_masks[u] = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
+#endif
     }
     u32 gamma_units = 0;
     if (!fixed) {
@@ -2633,8 +2703,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
      * gamma: only units the program samples count. */
     u8 expand_masks[RSX_DSP_NUM_TEXTURES] = {0};
     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        expand_masks[u]=eng_get_texture_features(u)->expand;
+#else
         rsx_dsp_texture t; eng_get_texture(u, &t);
         if (t.enabled) expand_masks[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
+#endif
     }
     u32 expand_units = 0;
     if (!fixed) {
