@@ -51,7 +51,8 @@ import sys
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from register_regions import SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine, promote_register_regions
+from register_regions import (SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine,
+                              promote_register_regions, promote_spu_cfg_loops)
 from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
 from spu_const_shuffle import ShuffleFacts
 from spu_opt_flags import add_spu_optimization_arguments, apply_spu_optimization_arguments
@@ -584,7 +585,8 @@ class SPULifter:
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
         last_insn = None
         shuffle_facts = ShuffleFacts()
-        promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace
+        promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1"
+                        or os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1") and not self.trace
         pure = SPU_PURE_GPR | (SPU_FLOAT_GPR if self.float_regions else frozenset())
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
@@ -1209,6 +1211,8 @@ class SPULifter:
             if not self.trace and (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma):
                 body = optimize_spu_regions(body,dma=self.fuse_mfc_setup,
                                             ls=self.forward_private_ls,pair=self.pair_fma)
+            if not self.trace and os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1":
+                body = promote_spu_cfg_loops(body)
             if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:
                 body = promote_register_regions(body, "spu", float_regions=self.float_regions,
                                                 max_run=self.gpr_region_length)

@@ -140,3 +140,103 @@ def promote_register_regions(lines, arch, *, float_regions=False, max_run=8):
                 flush()
     flush()
     return out
+
+
+# Opt-in bounded closed CFG loop promotion. The entry label stays outside
+# the local scope so any original incoming edge initializes the locals.
+# All inner edges must stay in the region; no helper may observe ctx.
+_CFG_LABEL = re.compile(r"\s*(loc_[0-9A-Fa-f]+):\s*")
+_CFG_BRANCH = re.compile(
+    r"\s*(?:if \((ctx->gpr\[(\d+)\]\._u(?:16|32)\[0\] (?:==|!=) 0)\) )?"
+    r"goto (loc_[0-9A-Fa-f]+);\s*")
+
+
+def promote_spu_cfg_loops(lines, *, max_lines=64, max_regs=16):
+    """Keep integer GPRs local across closed internal branches and a backedge.
+
+    Exact decoded pure-assignment provenance is required. Every written GPR
+    is committed on fallthrough, so the compiler can eliminate dead local
+    definitions without losing any externally observable architectural state.
+    Unknown operations, gaps, external entries, calls, LS/channel access and
+    interrupt-check statements are barriers. No floating-point reassociation.
+    """
+    if not 2 <= max_lines <= 128 or not 1 <= max_regs <= 32:
+        raise ValueError("invalid CFG region bounds")
+    # Generated direct goto labels are function-scoped. Reject exotic edges.
+    joined = "\n".join(lines)
+    if re.search(r"\bgoto\s*\*|&&\s*loc_|rr_cfg_loc_", joined):
+        return lines
+    incoming = {}
+    for k, line in enumerate(lines):
+        for target in re.findall(r"\bgoto\s+(loc_[0-9A-Fa-f]+)\s*;", line):
+            incoming.setdefault(target, []).append(k)
+
+    out, i = [], 0
+    while i < len(lines):
+        first = _CFG_LABEL.fullmatch(lines[i])
+        if not first:
+            out.append(lines[i])
+            i += 1
+            continue
+        start = first[1]
+        labels = {start}
+        edges = set()
+        reads, writes = set(), set()
+        chosen = None
+        for j in range(i + 1, min(len(lines), i + max_lines)):
+            line = lines[j]
+            label = _CFG_LABEL.fullmatch(line)
+            branch = _CFG_BRANCH.fullmatch(line)
+            if label:
+                if label[1] in labels:
+                    break
+                labels.add(label[1])
+            elif branch:
+                if branch[2] is not None:
+                    r = int(branch[2])
+                    if r >= 128:
+                        break
+                    reads.add(r)
+                edges.add(branch[3])
+                if (branch[1] is not None and branch[3] == start
+                        and writes and edges <= labels
+                        and all(i <= k <= j for l in labels - {start}
+                                for k in incoming.get(l, ()))):
+                    if len(reads | writes) <= max_regs:
+                        chosen = (j, set(labels), set(reads), set(writes))
+                    break
+            elif (isinstance(line, PureGprLine) and line.arch == "spu"
+                    and line.mnemonic in SPU_PURE_GPR):
+                candidate = _candidate(line, "spu")
+                if candidate is None:
+                    break
+                dest, rhs = candidate
+                writes.add(dest)
+                reads.update(int(r) for r in _REG.findall(rhs))
+            else:
+                break
+            if len(reads | writes) > max_regs:
+                break
+        if chosen is None:
+            out.append(lines[i])
+            i += 1
+            continue
+        end, labels, reads, writes = chosen
+        out.extend([lines[i], "    ; { /* closed SPU integer CFG loop */"])
+        for r in sorted(reads | writes):
+            out.append(f"        u128 _cfg{r} = ctx->gpr[{r}];")
+        out.append(f"rr_cfg_{start}: ;")
+        for line in lines[i + 1:end + 1]:
+            label = _CFG_LABEL.fullmatch(line)
+            if label:
+                out.append(f"rr_cfg_{label[1]}: ;")
+            else:
+                code = _REG.sub(lambda m: "_cfg" + m[1], line)
+                code = re.sub(r"\bgoto (loc_[0-9A-Fa-f]+);",
+                              lambda m: "goto rr_cfg_" + m[1] + ";", code)
+                out.append(code)
+        for r in sorted(writes):
+            out.append(f"        ctx->gpr[{r}] = _cfg{r};")
+        out.append("    }")
+        i = end + 1
+    return out
