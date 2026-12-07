@@ -4890,6 +4890,22 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             return cached->pso;
         }
     }
+    static int recent_mode=-1;
+    static u32 recent_slots[8],recent_next;
+    if(recent_mode<0) {
+        const char* e=getenv("RSX_D3D12_PSO_RECENT_KEYS");
+        recent_mode=e && !strcmp(e,"1");
+    }
+    if(recent_mode) for(unsigned i=0;i<8;++i) {
+        const u32 link=recent_slots[i];
+        if(!link || link>(u32)s_d3d.vp_fp_n)continue;
+        VPFPEntry* cached=&s_d3d.vp_fp[link-1u];
+        if(cached->pso && !memcmp((const u8*)cached+key_begin,(const u8*)&key+key_begin,key_size)) {
+            if(last_key_cache)s_d3d.vp_fp_last=link;
+            if(sampler_layout_out)*sampler_layout_out=cached->sampler_layout;
+            return cached->pso;
+        }
+    }
     const u64 key_hash = d3d12_pso_hash_bytes(14695981039346656037ull,
                                             (const u8*)&key + key_begin, key_size);
     const u32 bucket = (u32)key_hash & (VP_FP_HASH_BUCKETS - 1u);
@@ -4899,6 +4915,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             memcmp((const u8*)cached + key_begin,
                    (const u8*)&key + key_begin, key_size) == 0) {
             if (last_key_cache) s_d3d.vp_fp_last = link;
+            if(recent_mode)recent_slots[recent_next++&7u]=link;
             if (sampler_layout_out) *sampler_layout_out = cached->sampler_layout;
             return cached->pso;
         }
@@ -9026,6 +9043,9 @@ static void render_frame_impl(void)
             D3D12_VERTEX_BUFFER_VIEW last_vbv={0};
             D3D12_INDEX_BUFFER_VIEW last_ibv={0};
             UINT64 last_raw=0;
+            const UINT64 pass_vb_base=vertex_cache?s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb):0;
+            const UINT64 pass_cb_base=vertex_cache?s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb):0;
+            const UINT64 pass_fpcb_base=vertex_cache && s_d3d.vp_fpcb?s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb):0;
             for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
                 const D3D12DrawRecord* dr = &s_d3d.draws[d];
                 if (!dr->is_vp) continue;
@@ -9364,14 +9384,14 @@ static void render_frame_impl(void)
                     if (state_cache) last_sampler = draw_sampler_table.ptr;
                 }
                 /* Compare the actual GPU address, never guest slot identity. */
-                const UINT64 vpcb = s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
+                const UINT64 vpcb = (vertex_cache?pass_cb_base:s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb))
                     + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->vp_cb_slot) * VP_CB_STRIDE;
                 if (!state_cache || !root_valid || last_vpcb != vpcb) {
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0, vpcb);
                     if (state_cache) last_vpcb = vpcb;
                 }
                 if (s_d3d.vp_fpcb) {
-                    const UINT64 fpcb = s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
+                    const UINT64 fpcb = (vertex_cache?pass_fpcb_base:s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb))
                         + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->fp_cb_slot) * VP_FPCB_STRIDE;
                     if (!state_cache || !fpcb_valid || last_fpcb != fpcb) {
                         s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 2, fpcb);
@@ -9428,7 +9448,7 @@ static void render_frame_impl(void)
                 d3d12_apply_flat_vertex_order(dr);
                 const u32 draw_stride = dr->vp_stride ? dr->vp_stride : VP_VERT_STRIDE;
                 D3D12_VERTEX_BUFFER_VIEW draw_vbv;
-                draw_vbv.BufferLocation = s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb)
+                draw_vbv.BufferLocation = (vertex_cache?pass_vb_base:s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb))
                     + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE
                     + dr->vb_byte_offset;
                 draw_vbv.SizeInBytes = dr->vertex_count * draw_stride;

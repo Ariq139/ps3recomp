@@ -308,6 +308,46 @@ static inline void vm_write64_mm(const ppu_mm* m, uint64_t a, uint64_t v)
         return; }
     vm_write64(a, v);
 }
+/* A PPC lmw/stmw is a sequence of aligned 32-bit accesses, not one
+ * transaction. Share the ordinary-span check, keep each load/store
+ * single-copy atomic, and re-test dynamic reservation and watch state
+ * for each store. Never cross the special GCM word or address wrap. */
+static inline void ppu_lmw_mm(ppu_context* ctx,const ppu_mm* m,uint64_t a,unsigned first)
+{
+    const uint32_t ea=(uint32_t)a,n=(32u-first)*4u;
+#if !defined(PPU_NO_INLINE_LOADS)
+    if (!(ea&3u) && vm_mm_ok(m,ea,n) && !(m->poll>=ea && m->poll-ea<n)) {
+        for(unsigned r=first;r<32u;++r)
+            ctx->gpr[r]=__builtin_bswap32(__atomic_load_n((const uint32_t*)(m->vb+ea+(r-first)*4u),__ATOMIC_RELAXED));
+        return;
+    }
+    for(unsigned r=first;r<32u;++r) ctx->gpr[r]=vm_read32_mm(m,a+(r-first)*4u);
+#else
+    for(unsigned r=first;r<32u;++r) ctx->gpr[r]=vm_read32(a+(r-first)*4u);
+#endif
+}
+static inline void ppu_stmw_mm(ppu_context* ctx,const ppu_mm* m,uint64_t a,unsigned first)
+{
+    const uint32_t ea=(uint32_t)a,n=(32u-first)*4u;
+#if !defined(PPU_NO_INLINE_LOADS) && !defined(PPU_NO_INLINE_STORES)
+    if (!(ea&3u) && vm_mm_in(m->st_span,ea,n) && !(m->put>=ea && m->put-ea<n)) {
+        for(unsigned r=first;r<32u;++r) {
+            const uint32_t at=ea+(r-first)*4u,v=(uint32_t)ctx->gpr[r];
+            const unsigned char* bits=__atomic_load_n(&g_spu_coh_bits,__ATOMIC_ACQUIRE);
+            const uint32_t line=at>>7;
+            if ((g_barrier_sync_watch|g_null_sweep_hi) ||
+                (bits && (__atomic_load_n(&bits[line>>3],__ATOMIC_ACQUIRE)&(1u<<(line&7u)))))
+                vm_write32(at,v);
+            else __atomic_store_n((uint32_t*)(m->vb+at),__builtin_bswap32(v),__ATOMIC_RELAXED);
+        }
+        return;
+    }
+    for(unsigned r=first;r<32u;++r) vm_write32_mm(m,a+(r-first)*4u,(uint32_t)ctx->gpr[r]);
+#else
+    for(unsigned r=first;r<32u;++r) vm_write32(a+(r-first)*4u,(uint32_t)ctx->gpr[r]);
+#endif
+}
+
 /* Outside a lifted function: a fresh copy per access. */
 static inline uint8_t  vm_read8_inl (uint64_t a) { const ppu_mm m = ppu_mm_take(); return vm_read8_mm(&m, a); }
 static inline uint16_t vm_read16_inl(uint64_t a) { const ppu_mm m = ppu_mm_take(); return vm_read16_mm(&m, a); }
@@ -1989,6 +2029,8 @@ class PPULifter:
             disp, base = _disp_base(ops[1])
             if disp is not None and str(r0_i).isdigit():
                 first = int(r0_i)
+                if os.environ.get("PS3RECOMP_PPU_MULTIWORD") == "1":
+                    return f"ppu_{mn}_mm(ctx, &_mm, {_mem_base(base)} + {disp}, {first}u);"
                 if mn == "lmw":
                     body = " ".join(
                         f"ctx->gpr[{r}] = vm_read32(_ea + {4*(r-first)});"

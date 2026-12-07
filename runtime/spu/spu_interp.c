@@ -106,12 +106,7 @@ static inline spu_decode_cache_entry* spu_interp_decode_cache_for_thread(void)
 #define I   (d.imm)
 #define PREF(r) ((r)._u32[0])
 
-static int spu_step(spu_context* ctx, spu_decode_cache_entry* cache) {
-    uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
-    const uint8_t* p = ctx->ls;
-    uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
-                  | ((uint32_t)p[m+2] << 8) | p[m+3];
-    spu_ins d; spu_decode_cached(cache, insn, pc, &d);
+static int spu_execute_decoded(spu_context* ctx,uint32_t pc,uint32_t insn,spu_ins d) {
     uint32_t next = (pc + 4) & 0x3FFFC;
 
     switch (d.op) {
@@ -419,6 +414,79 @@ static int spu_step(spu_context* ctx, spu_decode_cache_entry* cache) {
     return 0;
 }
 
+static inline uint32_t spu_fetch_word(const spu_context* ctx,uint32_t pc)
+{
+    const uint8_t* p=ctx->ls+(pc&SPU_LS_MASK);
+    return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
+}
+static int spu_step(spu_context* ctx,spu_decode_cache_entry* cache)
+{
+    const uint32_t pc=ctx->pc,word=spu_fetch_word(ctx,pc);
+    spu_ins d;
+    spu_decode_cached(cache,word,pc,&d);
+    return spu_execute_decoded(ctx,pc,word,d);
+}
+
+/* Bounded decoded straight-line blocks for private, unlifted job images.
+ * Only register-only, non-trapping integer operations are eligible. No
+ * memory/channel operations, interrupt windows, branch, halt or scheduler
+ * checks are crossed. Recompare the exact live words before executing.
+ * Shared/raw SPU local stores and lifted handoff paths remain scalar. */
+#define SPU_INTERP_BLOCK_MAX 8u
+#define SPU_INTERP_BLOCK_SLOTS 128u
+typedef struct {
+    uint32_t pc,words[SPU_INTERP_BLOCK_MAX];
+    spu_ins ins[SPU_INTERP_BLOCK_MAX];
+    unsigned count;
+    int valid;
+} spu_interp_block;
+#if defined(_MSC_VER)
+static __declspec(thread) spu_interp_block s_blocks[SPU_INTERP_BLOCK_SLOTS];
+#else
+static __thread spu_interp_block s_blocks[SPU_INTERP_BLOCK_SLOTS];
+#endif
+static int spu_block_pure(spu_op op)
+{
+    switch(op) {
+    case SPU_il:case SPU_ilh:case SPU_ilhu:case SPU_ila:case SPU_iohl:
+    case SPU_a:case SPU_ai:case SPU_sf:case SPU_sfi:case SPU_ah:
+    case SPU_ahi:case SPU_sfh:case SPU_sfhi:
+    case SPU_and:case SPU_or:case SPU_xor:case SPU_nand:case SPU_nor:
+    case SPU_andc:case SPU_orc:case SPU_eqv:
+    case SPU_andi:case SPU_ori:case SPU_xori:
+    case SPU_ceq:case SPU_ceqh:case SPU_ceqb:
+    case SPU_nop:case SPU_lnop: return 1;
+    default:return 0;
+    }
+}
+static unsigned spu_interp_block_run(spu_context* ctx,unsigned budget)
+{
+    const uint32_t pc=ctx->pc;
+    if (budget<2 || ctx->ls!=ctx->ls_store || ctx->image_id>=0 ||
+        !ctx->spurs_job_services || ctx->policy_mode || ctx->spu_group_id) return 0;
+    spu_interp_block* b=&s_blocks[(pc>>2)&(SPU_INTERP_BLOCK_SLOTS-1u)];
+    int match=b->valid && b->pc==pc;
+    if (match) for(unsigned i=0;i<b->count;++i)
+        if (b->words[i]!=spu_fetch_word(ctx,pc+i*4u)) {match=0;break;}
+    if (!match) {
+        b->pc=pc;b->count=0;b->valid=1;
+        for(unsigned i=0;i<SPU_INTERP_BLOCK_MAX;++i) {
+            const uint32_t at=pc+i*4u;
+            if(at>=0x40000u || at==0xA70u) break;
+            const uint32_t word=spu_fetch_word(ctx,at);
+            spu_ins d;spu_decode1(word,at,&d);
+            if(!spu_block_pure(d.op)) break;
+            b->words[i]=word;b->ins[i]=d;++b->count;
+        }
+    }
+    const unsigned n=b->count<budget?b->count:budget;
+    if(n<2) return 0;
+    /* Each whitelisted instruction necessarily falls through without halt. */
+    for(unsigned i=0;i<n;++i)
+        spu_execute_decoded(ctx,pc+i*4u,b->words[i],b->ins[i]);
+    return n;
+}
+
 uint32_t g_spu_interp_last_pc = 0;
 uint64_t g_spu_interp_steps   = 0;
 
@@ -537,6 +605,8 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
     static int _g1in=0;
     uint32_t ring[64]; int rc=0, rn=0;
     spu_decode_cache_entry* decode_cache = spu_interp_decode_cache_for_thread();
+    const char* block_env=getenv("SPU_INTERP_BLOCK_CACHE");
+    const int blocks=block_env && !strcmp(block_env,"1") && _tr<=0 && !_cap && _g1<=0 && !interp_stats_on();
     for (;;) {
         /* Cooperate at instruction boundaries, with at most 63 instructions
          * between checks. Scanning the LV2 group table for every arithmetic
@@ -582,6 +652,13 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
                     ctx->gpr[16]._u32[0], ctx->gpr[22]._u32[0], ctx->gpr[8]._u32[0], ctx->gpr[6]._u32[0]);
                 #undef GLB
                 fflush(stderr); _g1--;
+            }
+        }
+        if (blocks) {
+            const unsigned n=spu_interp_block_run(ctx,64u-(unsigned)(steps&63u));
+            if(n) {
+                steps+=n;g_spu_interp_last_pc=(ctx->pc-4u)&0x3FFFCu;
+                continue;
             }
         }
         if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
