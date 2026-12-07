@@ -631,6 +631,22 @@ static inline u128 spu_shufb_predecoded(u128 a, u128 b, u128 ma, u128 mb, u128 f
 #define SPU_SHUFB_WORD(a,b,c,src,imm,ma,mb,fill) spu_shufb(a,b,c)
 #endif
 
+/* A mask predicted from the lifted image is only a hint. Compare the
+ * actual architectural register after its normal LS load, not live LS.
+ * This is safe across overlay relocation, DMA and SPU writes. */
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE && (SPU_X86 || (defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)))
+static inline int spu_shufb_mask_equal(u128 x,u128 expected) {
+    return memcmp(&x,&expected,16)==0;
+}
+#define SPU_SHUFB_GUARDED_CONST(a,b,c,expected,ma,mb,fill) \
+    (spu_shufb_mask_equal(c,expected) ? SPU_SHUFB_CONST(a,b,c,ma,mb,fill) : spu_shufb(a,b,c))
+#define SPU_SHUFB_GUARDED_WORD(a,b,c,src,imm,expected,ma,mb,fill) \
+    (spu_shufb_mask_equal(c,expected) ? SPU_SHUFB_WORD(a,b,c,src,imm,ma,mb,fill) : spu_shufb(a,b,c))
+#else
+#define SPU_SHUFB_GUARDED_CONST(a,b,c,expected,ma,mb,fill) spu_shufb(a,b,c)
+#define SPU_SHUFB_GUARDED_WORD(a,b,c,src,imm,expected,ma,mb,fill) spu_shufb(a,b,c)
+#endif
+
 /* ---- shift / rotate immediate (word lanes) ---- */
 #if defined(__SSSE3__) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 #include <tmmintrin.h>

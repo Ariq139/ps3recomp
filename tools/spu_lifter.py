@@ -529,6 +529,8 @@ class SPULifter:
         self.fuse_mfc_setup = False
         self.forward_private_ls = False
         self.pair_fma = False
+        self.shuffle_image = b""
+        self.shuffle_image_base = 0
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
@@ -600,6 +602,21 @@ class SPULifter:
             c = self._translate(insn, func)
             if not self.trace:
                 c = shuffle_facts.rewrite(insn.mnemonic, c, SPU_PURE_GPR | SPU_FLOAT_GPR)
+                if insn.mnemonic in ("lqa", "lqr") and self.shuffle_image:
+                    # These bytes are a prediction, not an immutability proof.
+                    # The real LS read is still emitted and the consumed GPR
+                    # is checked at shufb, so overlays and writes cannot
+                    # invalidate the optimized result.
+                    ops = _ops(insn.operands)
+                    if len(ops) == 2:
+                        try:
+                            dest = _reg(ops[0])
+                            lsa = int(_imm(ops[1]),0) & 0x3fff0
+                            off = lsa - self.shuffle_image_base
+                            if 0 <= off <= len(self.shuffle_image)-16:
+                                shuffle_facts.remember_load(dest,self.shuffle_image[off:off+16])
+                        except (ValueError,IndexError,TypeError):
+                            pass
             if c:
                 if self.trace:
                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")
@@ -1433,6 +1450,8 @@ def main() -> None:
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
     apply_spu_optimization_arguments(lifter, args)
     lifter.reloc = args.reloc
+    lifter.shuffle_image = data
+    lifter.shuffle_image_base = base
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "

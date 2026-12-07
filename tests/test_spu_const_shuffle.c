@@ -22,6 +22,13 @@ int main(void) {
         fill=spu_shufb_mask_words(0,0,0,0);
         got=SPU_SHUFB_WORD(a,b,c,a,255,ma,mb,fill); want=spu_shufb_ref(a,b,c);
         assert(!memcmp(&got,&want,16));
+        u128 expected=c;
+        got=SPU_SHUFB_GUARDED_WORD(a,b,c,a,255,expected,ma,mb,fill);
+        assert(!memcmp(&got,&want,16));
+        c._u8[trial&15]^=0x10; /* simulated overwritten LS mask */
+        want=spu_shufb_ref(a,b,c);
+        got=SPU_SHUFB_GUARDED_WORD(a,b,c,a,255,expected,ma,mb,fill);
+        assert(!memcmp(&got,&want,16));
     }
     puts("constant SPU shuffles match reference");
     return 0;

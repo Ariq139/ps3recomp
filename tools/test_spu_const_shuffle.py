@@ -23,6 +23,19 @@ class ShuffleProof(unittest.TestCase):
         self.assertEqual(f.values[8],bytes([16,17,18,19,0,1,2,3,*range(24,32)]))
         f.clear()
         self.assertFalse(f.values)
+    def test_loaded_guess(self):
+        f=ShuffleFacts()
+        mask=bytes(range(4))*4
+        f.remember_load(7,mask)
+        self.assertNotIn(7,f.values)
+        s=f.rewrite("shufb","ctx->gpr[8] = spu_shufb(ctx->gpr[1], ctx->gpr[2], ctx->gpr[7]);",set())
+        self.assertIn("SPU_SHUFB_GUARDED_WORD",s)
+        f.rewrite("iohl","ctx->gpr[7] = spu_iohl(ctx->gpr[7], 0x0100);",set())
+        s=f.rewrite("shufb","ctx->gpr[8] = spu_shufb(ctx->gpr[1], ctx->gpr[2], ctx->gpr[7]);",set())
+        self.assertNotIn("SPU_SHUFB_",s)
+        f.remember_load(7,mask)
+        f.clear()
+        self.assertFalse(f.loaded)
     def test_all_selectors(self):
         for sel in range(256):
             a,b,k=decode_control(bytes([sel])*16)

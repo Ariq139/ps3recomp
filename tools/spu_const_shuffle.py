@@ -47,8 +47,17 @@ def word_permutation(mask):
 class ShuffleFacts:
     def __init__(self):
         self.values = {}
+        self.loaded = {}
     def clear(self):
         self.values.clear()
+        self.loaded.clear()
+    def remember_load(self, dest, mask):
+        # Guesses never become unconditional constants, including through
+        # arithmetic derived from their registers. Validate the actual
+        # loaded control at the eventual shufb.
+        self.clear()
+        if len(mask) == 16:
+            self.loaded[dest] = bytes(mask)
     def rewrite(self, mnemonic, statement, pure):
         m = _ASSIGN.fullmatch(statement or "")
         if not m or m[2] != mnemonic:
@@ -84,19 +93,31 @@ class ShuffleFacts:
         elif op in ("ori","andi","xori") and len(args)==2 and v[0] is not None and imm[1] is not None:
             f = {"ori":lambda a,b:a|b,"andi":lambda a,b:a&b,"xori":lambda a,b:a^b}[op]
             out = bytes(f(a,b) for a,b in zip(v[0],_word(imm[1])*4))
-        elif op == "shufb" and len(args)==3 and all(regs) and v[2] is not None:
-            decoded = ", ".join(_mask_words(x) for x in decode_control(v[2]))
-            word = word_permutation(v[2])
-            prefix = f"ctx->gpr[{dest}] = "
-            if word:
-                src, control = word
-                statement = prefix + f"SPU_SHUFB_WORD({', '.join(args)}, {args[src]}, {control}, {decoded});"
-            else:
-                statement = prefix + f"SPU_SHUFB_CONST({', '.join(args)}, {decoded});"
+        elif op == "shufb" and len(args)==3 and all(regs):
+            mask = v[2]
+            guarded = mask is None and int(regs[2][1]) in self.loaded
+            if guarded:
+                mask = self.loaded[int(regs[2][1])]
+            if mask is not None:
+                decoded = ", ".join(_mask_words(x) for x in decode_control(mask))
+                word = word_permutation(mask)
+                prefix = f"ctx->gpr[{dest}] = "
+                expected = _mask_words(bytes(mask[i^3] for i in range(16)))
+                if guarded and word:
+                    src, control = word
+                    statement = prefix + f"SPU_SHUFB_GUARDED_WORD({', '.join(args)}, {args[src]}, {control}, {expected}, {decoded});"
+                elif guarded:
+                    statement = prefix + f"SPU_SHUFB_GUARDED_CONST({', '.join(args)}, {expected}, {decoded});"
+                elif word:
+                    src, control = word
+                    statement = prefix + f"SPU_SHUFB_WORD({', '.join(args)}, {args[src]}, {control}, {decoded});"
+                else:
+                    statement = prefix + f"SPU_SHUFB_CONST({', '.join(args)}, {decoded});"
         if op not in _CONST_OPS and op != "shufb" and op not in pure:
             self.clear()
         else:
             self.values.pop(dest, None)
+            self.loaded.pop(dest, None)
             if out is not None:
                 self.values[dest] = out
         return statement
