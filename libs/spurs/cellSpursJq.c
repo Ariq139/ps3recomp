@@ -1037,8 +1037,12 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
             rejected=(s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
         else if(pre->in_use && pre->accepting && pre->copy_sync_active)
             rejected=(s32)CELL_SPURS_JQ_ERROR_BUSY;
+        /* With outstanding jobs, descriptor-allocation failure could force
+         * a synchronous copy and yield BUSY before shutdown's ABORT.
+         * Defer that ambiguous case to the original admission path. */
         else if(!pre->in_use || !pre->accepting ||
-                atomic_load_explicit(&s_queue_shutdown_requested,memory_order_acquire))
+                (!pre->jobCount &&
+                 atomic_load_explicit(&s_queue_shutdown_requested,memory_order_acquire)))
             rejected=(s32)CELL_SPURS_JQ_ERROR_ABORT;
         if(rejected!=CELL_OK) jq_note_rejected_locked(t,flags,rejected);
         jq_unlock();

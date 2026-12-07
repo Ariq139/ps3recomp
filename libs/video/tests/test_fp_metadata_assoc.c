@@ -133,6 +133,35 @@ int main(void)
     put_word(maximum,(2u<<24)|(15u<<9));
     m=rsx_fp_metadata_get(&cache,maximum);
     assert(m && m->hash!=code_hash && m->constants.values[0][0]==0x3e800000u);
+    /* Derived shader metadata must survive payload-only writes, but
+     * instruction changes retire it; the structural key includes its seed. */
+    static _Alignas(16) u8 derived[32];
+    program(derived,0x3f000000u);
+    rsx_fp_metadata* d=rsx_fp_metadata_get_impl(&cache,derived,1);
+    assert(d && d->bytes==32);
+    rsx_fp_texture_usage usage, oracle;
+    assert(rsx_fp_metadata_usage(d,&usage)==rsx_fp_analyze_texture_usage(derived,32,&oracle));
+    assert(usage.sampled_units==oracle.sampled_units &&
+           usage.gamma_candidates==oracle.gamma_candidates &&
+           usage.expand_candidates==oracle.expand_candidates);
+    const u64 seed=1469598103934665603ull;
+    const u64 structural=rsx_fp_metadata_structural(d,seed);
+    assert(structural==rsx_fp_structural_hash(derived,32,seed));
+    assert(rsx_fp_metadata_structural(d,seed+1)==rsx_fp_structural_hash(derived,32,seed+1));
+    assert(rsx_fp_metadata_structural(d,seed)==structural);
+    put_word(derived+16,0x3f800000u);
+    d=rsx_fp_metadata_get_impl(&cache,derived,1);
+    assert(d && d->usage_state && d->structural_valid);
+    assert(d->constants.values[0][0]==0x3f800000u);
+    assert(rsx_fp_metadata_structural(d,seed)==structural);
+    put_word(derived,(2u<<24)|(15u<<9)|1u);
+    d=rsx_fp_metadata_get_impl(&cache,derived,1);
+    assert(d && !d->usage_state && !d->structural_valid);
+    assert(rsx_fp_metadata_structural(d,seed)==rsx_fp_structural_hash(derived,32,seed));
+    assert(rsx_fp_metadata_usage(d,&usage)==rsx_fp_analyze_texture_usage(derived,32,&oracle));
+    assert(usage.sampled_units==oracle.sampled_units &&
+           usage.gamma_candidates==oracle.gamma_candidates &&
+           usage.expand_candidates==oracle.expand_candidates);
     printf("FP metadata: collisions, deferred refresh, max layout passed (%zu-byte entries)\n",
            sizeof(rsx_fp_metadata));
     return 0;
