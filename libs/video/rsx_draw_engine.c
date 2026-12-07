@@ -13,6 +13,7 @@
 #include "rsx_draw_engine.h"
 
 #include "rsx_fp_decompiler.h"
+#include "rsx_fp_metadata_cache.h"
 #include "rsx_primitives.h"
 #include "rsx_restart_cuts.h"
 #include "rsx_tiling.h"
@@ -186,6 +187,11 @@ typedef struct {
     u64 seed, hash;
     u8 copy[RSX_DSP_VP_INSTR * 16u];
 } eng_vp_memo;
+typedef struct {
+    u32 start, instrs, input_mask;
+    int branch_bits;
+    u64 epoch, revision, hash;
+} eng_vp_metadata;
 
 typedef struct {
     u32 location, offset, pitch, width, height;
@@ -213,6 +219,8 @@ static struct {
     u16 pipeline_index[ENG_PIPELINE_INDEX];   /* pipelines[] slot + 1, 0 = empty */
     eng_vp_memo vp_memo[ENG_VP_MEMO];
     u32 vp_memo_next;
+    eng_vp_metadata vp_metadata[64];
+    rsx_fp_metadata_cache fp_metadata;
     eng_display_buffer display_buffers[8];
 
     u32 frames;
@@ -2105,15 +2113,40 @@ static u32 eng_cube_mask(void)
  * program declares all sixteen inputs, so narrowing the layout for it would
  * leave the pipeline's vertex descriptor short of what the shader reads. */
 static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
-                              const u8** out_fp, u32* out_fp_size)
+                              const u8** out_fp, u32* out_fp_size,
+                              eng_vp_metadata** out_vmeta, rsx_fp_metadata** out_fmeta,
+                              int need_constants)
 {
     const u8* vp_uc = NULL;
     u32 vp_instrs = 0;
+    eng_vp_metadata* vmeta=NULL;
+    rsx_fp_metadata* fmeta=NULL;
     const u32 start = rsx_dsp_vp_start(&g.rsx);
     if (start < RSX_DSP_VP_INSTR) {
         vp_uc = (const u8*)(g.rsx.vp + start * 4);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        eng_vp_metadata* m=&g.vp_metadata[start & 63u];
+        const rsx_vp_generation* gen=&g.rsx.vp_generation;
+        if(m->instrs && m->start==start &&
+            rsx_vp_generation_unchanged(gen,m->epoch,m->revision,start*16u,m->instrs*16u)) {
+            vp_instrs=m->instrs; m->revision=gen->revision; vmeta=m;
+        } else {
+            vp_instrs=rsx_vp_program_size_instrs(vp_uc,(RSX_DSP_VP_INSTR-start)*16u);
+            if(gen->epoch && vp_instrs) {
+                rsx_vp_input_analysis a={0xFFFFu,0};
+                m->input_mask=0xFFFFu;
+                if(rsx_vp_analyze_inputs(vp_uc,vp_instrs*16u,&a)==(int)vp_instrs &&
+                    a.exact && a.input_mask) m->input_mask=a.input_mask;
+                m->branch_bits=rsx_vp_uses_branch_bits(vp_uc,vp_instrs*16u);
+                m->hash=eng_fnv1a(vp_uc,vp_instrs*16u,1469598103934665603ull);
+                m->start=start; m->instrs=vp_instrs;
+                m->epoch=gen->epoch; m->revision=gen->revision; vmeta=m;
+            }
+        }
+#else
         vp_instrs = rsx_vp_program_size_instrs(
             vp_uc, (RSX_DSP_VP_INSTR - start) * 16u);
+#endif
     }
 
     /* A zero SET_SHADER_PROGRAM is "none", not "the program at offset 0": the
@@ -2128,8 +2161,18 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
         /* in tiled main memory: as far as the size scan may look, detiled */
         const int fp_tiled = fp_uc && eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
         if (fp_tiled) fp_uc = eng_fetch_detiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
-        fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
-        if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        /* Only a fully readable linear window enters the bounded cache.
+         * Larger, tiled and partial mappings retain the original path. */
+        if(fp_uc && !fp_tiled &&
+            eng_guest_ptr(NULL,fp_loc,fp_off,RSX_FP_METADATA_BYTES)==fp_uc)
+            fmeta=rsx_fp_metadata_get_impl(&g.fp_metadata,fp_uc,need_constants);
+#endif
+        if(fmeta) { fp_size=fmeta->bytes; fp_uc=fmeta->snapshot; }
+        else {
+            fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
+            if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
+        }
         if (!fp_uc) fp_size = 0;
     }
 
@@ -2137,6 +2180,9 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
     if (out_vp_instrs) *out_vp_instrs = vp_instrs;
     if (out_fp) *out_fp = fp_uc;
     if (out_fp_size) *out_fp_size = fp_size;
+    if(out_vmeta) *out_vmeta=vmeta;
+    if(out_fmeta) *out_fmeta=fmeta;
+    (void)need_constants;
     return vp_instrs && fp_size;
 }
 
@@ -2147,7 +2193,9 @@ static void eng_vertex_layout(rsx_vertex_layout_plan* layout)
     u32 mask = 0xFFFFu;
     const u8* uc = NULL;
     u32 instrs = 0;
-    if (eng_guest_programs(&uc, &instrs, NULL, NULL)) {
+    eng_vp_metadata* m=NULL;
+    if (eng_guest_programs(&uc, &instrs, NULL, NULL,&m,NULL,0)) {
+        if(m) { rsx_vertex_layout_plan_init(layout,m->input_mask); return; }
         rsx_vp_input_analysis analysis = { 0xFFFFu, 0 };
         if (rsx_vp_analyze_inputs(uc, instrs * 16u, &analysis) == (int)instrs &&
             analysis.exact && analysis.input_mask)
@@ -2479,7 +2527,7 @@ static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
     if (mn <= 0.0f && mx >= 1.0f) { if (s_dbz_stats.on > 0) s_dbz_stats.trivial++; return; }
     if (s_dbz_stats.on > 0) eng_dbz_stats_pair(mn, mx);
     const u8* vp_uc = NULL; const u8* fp_uc = NULL; u32 vp_instrs = 0, fp_size = 0;
-    if (!eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size)) return;
+    if (!eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size,NULL,NULL,0)) return;
     /* A unit the program neither samples nor has declared as a cube or a
      * volume (rsx_fp_apply_depth_bounds reads it as a Texture2D). */
     const u32 busy = rsx_fp_texture_units(fp_uc, fp_size) | eng_cube_mask() | eng_volume_mask();
@@ -2528,7 +2576,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const u8* fp_uc = NULL;
     u32 vp_instrs = 0, fp_size = 0;
     /* No resident program pair means the built-in one; see kEngFixedVS. */
-    const int fixed = !eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size);
+    eng_vp_metadata* vmeta=NULL;
+    rsx_fp_metadata* fmeta=NULL;
+    const int fixed = !eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size,&vmeta,&fmeta,1);
 
     const u32 fp_ctrl  = rsx_dsp_shader_control(&g.rsx);
     const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
@@ -2539,10 +2589,11 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const u32 vtex_mask = eng_vtex_mask();
     rsx_fp_texture_usage fp_texture_usage = {0};
     const int fp_texture_usage_valid = fixed ||
-        rsx_fp_analyze_texture_usage(fp_uc, fp_size, &fp_texture_usage);
+        (fmeta ? rsx_fp_metadata_usage(fmeta,&fp_texture_usage) :
+         rsx_fp_analyze_texture_usage(fp_uc, fp_size, &fp_texture_usage));
     /* BRB/CLB outcomes are baked into the program: the branch bits are
      * identity only for a program that tests them. */
-    const int vp_branch_bits_used = !fixed && rsx_vp_uses_branch_bits(vp_uc, vp_instrs * 16u);
+    const int vp_branch_bits_used = !fixed && (vmeta ? vmeta->branch_bits : rsx_vp_uses_branch_bits(vp_uc, vp_instrs * 16u));
     const u32 vp_branch_bits = vp_branch_bits_used ? rsx_dsp_reg(&g.rsx, 0x1FF8u) : 0;
     const u32 ucp = fixed ? 0 : eng_user_clip_key();
     const u32 dbz = fixed ? 0 : s_dbz.unit;   /* eng_depth_bounds_prepare: unit + 1 */
@@ -2609,8 +2660,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             unnorm_dim[u][0] = unnorm_dim[u][1] = unnorm_dim[u][2] = 0;
 
     g.fp_constants.count = 0;
-    if (!fixed && rsx_fp_collect_constants(fp_uc, fp_size, &g.fp_constants) < 0)
-        return 0;
+    if (!fixed) {
+        if(fmeta) {
+            g.fp_constants.count=fmeta->constants.count;
+            memcpy(g.fp_constants.values,fmeta->constants.values,g.fp_constants.count*16u);
+        } else if(rsx_fp_collect_constants(fp_uc,fp_size,&g.fp_constants)<0) return 0;
+    }
 
     /* An antialiased target is held at its sample grid; WPOS must still count
      * pixels (rsx_fp_apply_wpos_grid). */
@@ -2629,9 +2684,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         static const u32 fixed_tag = 0x4E464958u;   /* "XIFN" */
         key = eng_fnv1a(&fixed_tag, sizeof fixed_tag, key);
     } else {
-        key = eng_vp_hash(vp_uc, vp_instrs * 16u, key);
+        key = vmeta ? vmeta->hash : eng_vp_hash(vp_uc, vp_instrs * 16u, key);
         if (vp_branch_bits_used) key = eng_fnv1a(&vp_branch_bits, sizeof vp_branch_bits, key);
-        key = rsx_fp_structural_hash(fp_uc, fp_size, key);
+        key = fmeta ? rsx_fp_metadata_structural(fmeta,key) : rsx_fp_structural_hash(fp_uc, fp_size, key);
         if (!key) return 0;
         const u32 fp_ctrl_key = fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
         key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
@@ -4334,6 +4389,9 @@ int rsx_draw_engine_init(u32 width, u32 height)
     sink.inline_index_array = sink_inline_indices;
     sink.flip             = sink_flip;
     rsx_dispatch_init(&g.rsx, &sink);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    rsx_vp_generation_init(&g.rsx.vp_generation,1);
+#endif
     g.decoded_textures_valid = 0;
     g.ready = 1;
     /* Display buffers the title registered before the backend came up. */
