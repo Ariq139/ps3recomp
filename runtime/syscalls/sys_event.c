@@ -48,6 +48,8 @@ void (*g_spurs_kernel_hook)(uint32_t) = 0;
 sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
 sys_event_port_info  g_sys_event_ports[SYS_EVENT_PORT_MAX];
 sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
+static uint32_t s_evt_flag_pins[SYS_EVENT_FLAG_MAX];
+static int s_evt_flag_retiring[SYS_EVENT_FLAG_MAX];
 
 /* Table lock for allocation */
 #ifdef _WIN32
@@ -1453,7 +1455,7 @@ int64_t sys_event_flag_create(ppu_context* ctx)
 
     int slot = -1;
     for (int i = 0; i < SYS_EVENT_FLAG_MAX; i++) {
-        if (!g_sys_event_flags[i].active) { slot = i; break; }
+        if (!g_sys_event_flags[i].active && !s_evt_flag_retiring[i]) { slot = i; break; }
     }
     if (slot < 0) {
         evt_table_unlock();
@@ -1502,10 +1504,11 @@ int64_t sys_event_flag_create(ppu_context* ctx)
     return CELL_OK;
 }
 
-/* Acquire the slot lock while admission is protected by the table lock.
- * Destroy takes locks in the same order, and cannot retire a queued waiter.
- * No code takes the table lock while already holding a flag lock. */
-static void flag_unlock(sys_event_flag_info* f)
+/* Pin admission before entering a native flag lock, without keeping the
+ * global table lock across a contended flag. Retiring flags reject new
+ * operations and cannot be reused until every admitted operation leaves.
+ * The flag lock protects active/waiters during execution. */
+static void flag_native_unlock(sys_event_flag_info* f)
 {
 #ifdef _WIN32
     LeaveCriticalSection(&f->lock);
@@ -1513,56 +1516,61 @@ static void flag_unlock(sys_event_flag_info* f)
     pthread_mutex_unlock(&f->lock);
 #endif
 }
+static void flag_unlock(sys_event_flag_info* f)
+{
+    const size_t i=(size_t)(f-g_sys_event_flags);
+    flag_native_unlock(f);
+    __atomic_fetch_sub(&s_evt_flag_pins[i],1u,__ATOMIC_RELEASE);
+}
 static sys_event_flag_info* flag_lock_live(uint32_t id)
 {
     if (!id || id > SYS_EVENT_FLAG_MAX) return NULL;
     evt_table_lock();
-    sys_event_flag_info* f = &g_sys_event_flags[id-1];
+    sys_event_flag_info* f=&g_sys_event_flags[id-1];
     if (!f->active) { evt_table_unlock(); return NULL; }
+    __atomic_fetch_add(&s_evt_flag_pins[id-1],1u,__ATOMIC_RELAXED);
+    evt_table_unlock();
+    EVT_TEST_HOOK("event_flag.operation.pinned",id);
 #ifdef _WIN32
     EnterCriticalSection(&f->lock);
 #else
     pthread_mutex_lock(&f->lock);
 #endif
-    evt_table_unlock();
+    if (!f->active) { flag_unlock(f); return NULL; }
     return f;
 }
 
 int64_t sys_event_flag_destroy(ppu_context* ctx)
 {
-    uint32_t flag_id = LV2_ARG_U32(ctx, 0);
-
-    if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
-        return (int64_t)(int32_t)CELL_ESRCH;
-
-    evt_table_lock();
-
-    sys_event_flag_info* f = &g_sys_event_flags[flag_id - 1];
-    if (!f->active) {
-        evt_table_unlock();
-        return (int64_t)(int32_t)CELL_ESRCH;
-    }
-
-    /* A sleeping/polling waiter still owns a live reference. */
-#ifdef _WIN32
-    EnterCriticalSection(&f->lock);
-#else
-    pthread_mutex_lock(&f->lock);
-#endif
+    const uint32_t id=LV2_ARG_U32(ctx,0);
+    sys_event_flag_info* f=flag_lock_live(id);
+    if (!f) return (int64_t)(int32_t)CELL_ESRCH;
     if (f->waiters) {
         flag_unlock(f);
-        evt_table_unlock();
         return (int64_t)(int32_t)CELL_EBUSY;
     }
-    f->active = 0;
+    /* No admitted caller waits for the flag lock while owning the table lock. */
+    evt_table_lock();
+    f->active=0;
+    s_evt_flag_retiring[id-1]=1;
+    evt_table_unlock();
     flag_unlock(f);
+    EVT_TEST_HOOK("event_flag.destroy.inactive",id);
+    while (__atomic_load_n(&s_evt_flag_pins[id-1],__ATOMIC_ACQUIRE)) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+    evt_table_lock();
 #ifdef _WIN32
     DeleteCriticalSection(&f->lock);
 #else
     pthread_cond_destroy(&f->cv);
     pthread_mutex_destroy(&f->lock);
 #endif
-
+    s_evt_flag_retiring[id-1]=0;
     evt_table_unlock();
     return CELL_OK;
 }
@@ -1772,10 +1780,10 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                     *out = bswap64(f->pattern);
                 }
                 flag_waiter_leave(f,&waiter,queued);
-                LeaveCriticalSection(&f->lock);
+                flag_unlock(f);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
-            LeaveCriticalSection(&f->lock);
+            flag_native_unlock(f);
             SwitchToThread();
             EnterCriticalSection(&f->lock);
         }
@@ -1791,7 +1799,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                         *out = bswap64(f->pattern);
                     }
                     flag_waiter_leave(f,&waiter,queued);
-                    LeaveCriticalSection(&f->lock);
+                    flag_unlock(f);
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
                 }
             }
@@ -1808,7 +1816,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
             uint64_t* out = (uint64_t*)vm_to_host(result_addr);
             *out = bswap64(result);
         }
-        LeaveCriticalSection(&f->lock);
+        flag_unlock(f);
         return (int64_t)(int32_t)CELL_ECANCELED;
     }
 
@@ -1824,7 +1832,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
         *out = bswap64(result);
     }
 
-    LeaveCriticalSection(&f->lock);
+    flag_unlock(f);
 #else
     uint64_t cancel_generation = f->cancel_generation;
     int queued = !flag_check(f->pattern, bitpat, mode);
@@ -1854,7 +1862,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                     *out = bswap64(f->pattern);
                 }
                 flag_waiter_leave(f,&waiter,queued);
-                pthread_mutex_unlock(&f->lock);
+                flag_unlock(f);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
         }
@@ -1870,7 +1878,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
             uint64_t* out = (uint64_t*)vm_to_host(result_addr);
             *out = bswap64(result);
         }
-        pthread_mutex_unlock(&f->lock);
+        flag_unlock(f);
         return (int64_t)(int32_t)CELL_ECANCELED;
     }
 
@@ -1885,7 +1893,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
         *out = bswap64(result);
     }
 
-    pthread_mutex_unlock(&f->lock);
+    flag_unlock(f);
 #endif
 
     return CELL_OK;
@@ -1910,11 +1918,7 @@ int64_t sys_event_flag_trywait(ppu_context* ctx)
             uint64_t* out = (uint64_t*)vm_to_host(result_addr);
             *out = bswap64(f->pattern);
         }
-#ifdef _WIN32
-        LeaveCriticalSection(&f->lock);
-#else
-        pthread_mutex_unlock(&f->lock);
-#endif
+        flag_unlock(f);
         return (int64_t)(int32_t)CELL_EBUSY;
     }
 
@@ -1931,11 +1935,7 @@ int64_t sys_event_flag_trywait(ppu_context* ctx)
         *out = bswap64(result);
     }
 
-#ifdef _WIN32
-    LeaveCriticalSection(&f->lock);
-#else
-    pthread_mutex_unlock(&f->lock);
-#endif
+    flag_unlock(f);
 
     return CELL_OK;
 }
@@ -2015,11 +2015,7 @@ int64_t sys_event_flag_cancel(ppu_context* ctx)
         flag_notify(f,1);
     }
 
-#ifdef _WIN32
-    LeaveCriticalSection(&f->lock);
-#else
-    pthread_mutex_unlock(&f->lock);
-#endif
+    flag_unlock(f);
 
     if (count_out) write_be32(count_out, canceled);
     return CELL_OK;
@@ -2055,6 +2051,8 @@ void sys_event_init(lv2_syscall_table* tbl)
     memset(g_sys_event_queues, 0, sizeof(g_sys_event_queues));
     memset(g_sys_event_ports,  0, sizeof(g_sys_event_ports));
     memset(g_sys_event_flags,  0, sizeof(g_sys_event_flags));
+    memset(s_evt_flag_pins,0,sizeof s_evt_flag_pins);
+    memset(s_evt_flag_retiring,0,sizeof s_evt_flag_retiring);
 
 #ifdef _WIN32
     InitOnceExecuteOnce(&s_evt_table_lock_once, evt_table_lock_init, NULL, NULL);

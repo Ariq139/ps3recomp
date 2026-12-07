@@ -271,6 +271,12 @@ typedef struct spu_context {
     /* MFC tag completion mask and status */
     uint32_t mfc_tag_mask;
     uint32_t mfc_tag_status;
+
+    /* Private host-job owner memo; reset with the context. Range cleanup
+     * cannot touch abandoned stack memory, so generation still qualifies it. */
+    const void* mfc_owner_identity;
+    void* mfc_owner_engine;
+    uint64_t mfc_owner_generation;
     int spurs_job_services; /* Host job manager service table is installed. */
 
     /* Atomic reservation state (GETLLAR/PUTLLC lock-line semantics). Multiple

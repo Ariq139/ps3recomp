@@ -2489,6 +2489,11 @@ static ppu_fn   g_fn[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 static uint32_t g_fn_gen = 0;   /* bumped by every registration; see ppu_lookup_icall */
 static std::mutex g_registry_prof_lock; /* registration and inverse snapshot rebuild */
+static PPU_THREAD_LOCAL bool g_registry_prof_entering;
+struct ProfLockScope {
+    ProfLockScope() { g_registry_prof_entering=true; }
+    ~ProfLockScope() { g_registry_prof_entering=false; }
+};
 static std::atomic<uint64_t> g_prof_gen{1};
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
 static PpuPagedRegistry<ppu_fn> g_paged_registry;
@@ -2504,6 +2509,7 @@ static inline void ppu_publish_registration(uint32_t a, ppu_fn fn)
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
+    const ProfLockScope entering;
     const std::lock_guard<std::mutex> lock(g_registry_prof_lock);
     uint32_t a = (uint32_t)addr;
     uint32_t i = ppu_hash_home(a);
@@ -2552,6 +2558,8 @@ static uint32_t ppu_prof_resolve_host_exception(void* ra)
 {
     /* The diagnostic must never wait on a lock that the faulting thread
      * may own. Do not touch the TLS cache from this re-entrant path. */
+    if (g_registry_prof_entering) return 0;
+    const ProfLockScope entering;
     if (!g_registry_prof_lock.try_lock()) return 0;
     const std::lock_guard<std::mutex> lock(g_registry_prof_lock,std::adopt_lock);
     return ppu_prof_resolve_host_locked(ra,g_prof_gen.load(std::memory_order_relaxed));
@@ -2577,6 +2585,7 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
     RaSlot& slot=cache[((uintptr_t)ra>>2)&255u];
     if(slot.valid && slot.ra==ra) return slot.guest;
 #endif
+    const ProfLockScope entering;
     const std::lock_guard<std::mutex> lock(g_registry_prof_lock);
     generation=g_prof_gen.load(std::memory_order_relaxed);
     if(cache_generation!=generation) { memset(&cache,0,sizeof cache); cache_generation=generation; }

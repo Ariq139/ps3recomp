@@ -579,6 +579,30 @@ static mfc_engine* mfc_for(spu_context* ctx)
     return &slot->mfc;
 }
 
+/* Only a live, initialized execution owner calls this wrapper. The low-level
+ * registry remains usable for address-only cleanup and synthetic fixtures.
+ * A reset, copied context, or release/range-cleanup generation retires a hit. */
+static inline mfc_engine* mfc_for_owner(spu_context* ctx)
+{
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    if (spu_private_job_ls(ctx)) {
+        const uint64_t gen=atomic_load_explicit(&s_mfc_cache_generation,memory_order_acquire);
+        if (gen!=UINT64_MAX && ctx->mfc_owner_identity==ctx &&
+            ctx->mfc_owner_generation==gen && ctx->mfc_owner_engine)
+            return (mfc_engine*)ctx->mfc_owner_engine;
+        mfc_engine* engine=mfc_for(ctx);
+        if (gen!=UINT64_MAX &&
+            gen==atomic_load_explicit(&s_mfc_cache_generation,memory_order_acquire)) {
+            ctx->mfc_owner_identity=ctx;
+            ctx->mfc_owner_engine=engine;
+            ctx->mfc_owner_generation=gen;
+        }
+        return engine;
+    }
+#endif
+    return mfc_for(ctx);
+}
+
 void spu_mfc_release(spu_context* ctx)
 {
     if (!ctx) return;
@@ -1095,7 +1119,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
          * not the plain GET/PUT the DMA engine would do. */
         if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
             return;
-        mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+        mfc_channel_write(mfc_for_owner(ctx), ctx, channel, v);
         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
          * DMA completes synchronously, so the instant the program arms tag
          * notification (MFC_WrTagUpdate with a non-zero mode = any/all), the
@@ -1396,7 +1420,17 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             (unsigned long long)s_c[8],(unsigned long long)s_c[9]); } }
 
     if (channel_is_mfc(channel)) {
-        v = mfc_channel_read(mfc_for(ctx), ctx, channel);
+        /* These values are context latches, not engine fields. Preserve
+         * first-use registry creation/PC sampling on the normal path. */
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        if (spu_private_job_ls(ctx) && ctx->mfc_owner_identity==ctx &&
+            ctx->mfc_owner_engine &&
+            ctx->mfc_owner_generation!=UINT64_MAX &&
+            ctx->mfc_owner_generation==atomic_load_explicit(&s_mfc_cache_generation,memory_order_acquire)) {
+            return spu_make_preferred_u32(mfc_channel_read(NULL,ctx,channel));
+        }
+#endif
+        v = mfc_channel_read(mfc_for_owner(ctx), ctx, channel);
         return spu_make_preferred_u32(v);
     }
 
@@ -1622,7 +1656,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
              ? 0u : (uint32_t)(SPU_INTR_MBOX_DEPTH - ctx->ch_out_intr_mbox.count);
     case SPU_RdSigNotify1:   return ctx->ch_sig_notify[0].count;
     case SPU_RdSigNotify2:   return ctx->ch_sig_notify[1].count;
-    case MFC_Cmd:            return MFC_QUEUE_DEPTH - mfc_for(ctx)->queue_count;
+    case MFC_Cmd:            return MFC_QUEUE_DEPTH - mfc_for_owner(ctx)->queue_count;
     /* An enabled event pending, or 0 -- NOT the `default: 1` this used to fall
      * through to. The SPU idiom is `rchcnt SPU_RdEventStat; brnz -> rdch`: it
      * asks whether an event is pending and only commits to the BLOCKING read if

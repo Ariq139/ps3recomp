@@ -101,6 +101,11 @@ int main(void) {
     assert((uint32_t)timeout.rc==CELL_ETIMEDOUT);
     wait_count(id,0);
     assert(call(sys_event_flag_destroy,id,0)==CELL_OK);
+    /* A retired slot must be reusable only after admitted operations leave. */
+    assert(!__atomic_load_n(&s_evt_flag_pins[id-1],__ATOMIC_ACQUIRE));
+    assert(!s_evt_flag_retiring[id-1]);
+    assert(sys_event_flag_create_host(0x100,0)==CELL_OK);
+    assert(call(sys_event_flag_destroy,id,0)==CELL_OK);
     puts("event flag targeted predicates, clear, cancel, timeout and destroy passed");
     return 0;
 }
