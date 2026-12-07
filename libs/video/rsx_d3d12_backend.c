@@ -295,6 +295,12 @@ typedef struct {
     u8    clear_s;
 } D3D12DrawRecord;
 
+/* Command signature: vertex-buffer slot zero followed by one draw. */
+typedef struct {
+    D3D12_VERTEX_BUFFER_VIEW vb;
+    D3D12_DRAW_ARGUMENTS draw;
+} D3D12IndirectDraw;
+
 /* Non-swapchain surface (guest display or render-to-texture). Persistent across
  * frames so a selected display buffer retains its contents until the next flip. */
 typedef struct {
@@ -588,6 +594,9 @@ typedef struct {
     void*                 vp_cb_mapped;
     ID3D12Resource*       vp_fpcb;              /* per-draw FP texscale (b1)     */
     void*                 vp_fpcb_mapped;
+    ID3D12CommandSignature* indirect_draw_signature;
+    ID3D12Resource*       indirect_draw_args;
+    void*                 indirect_draw_mapped;
     int                   vp_ready;             /* VS+PSO compiled ok            */
     u32                   vp_compiled_bytes;    /* ucode size when last compiled */
     ID3DBlob*             vp_vs_blob;           /* kept for guest-FP PSO builds  */
@@ -2097,6 +2106,30 @@ static int init_d3d12(u32 width, u32 height)
         if (!d3d12_create_mapped_vp_upload(&bd, &gpu_upload_allowance, gpu_constants,
                 &s_d3d.vp_fpcb, &s_d3d.vp_fpcb_mapped, "fragment constants"))
             fprintf(stderr, "[FP-CB] ALLOCATION FAILED -- FP constants unavailable\n");
+
+        const char* indirect_env=ps3_opt_env("RSX_D3D12_INDIRECT_DRAWS");
+        if(indirect_env && !strcmp(indirect_env,"1")) {
+            D3D12_INDIRECT_ARGUMENT_DESC args[2]={0};
+            args[0].Type=D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+            args[0].VertexBuffer.Slot=0;
+            args[1].Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+            D3D12_COMMAND_SIGNATURE_DESC sig={0};
+            sig.ByteStride=sizeof(D3D12IndirectDraw);
+            sig.NumArgumentDescs=2;
+            sig.pArgumentDescs=args;
+            /* No root arguments: a root signature is not needed. */
+            if(sizeof(D3D12IndirectDraw)==32u &&
+               offsetof(D3D12IndirectDraw,draw)==16u &&
+               SUCCEEDED(s_d3d.device->lpVtbl->CreateCommandSignature(s_d3d.device,
+                    &sig,NULL,&IID_ID3D12CommandSignature,(void**)&s_d3d.indirect_draw_signature))) {
+                bd.Width=(u64)FRAME_COUNT*MAX_DRAWS*sizeof(D3D12IndirectDraw);
+                if(!d3d12_create_mapped_vp_upload(&bd,&gpu_upload_allowance,0,
+                        &s_d3d.indirect_draw_args,&s_d3d.indirect_draw_mapped,"indirect draws")) {
+                    s_d3d.indirect_draw_signature->lpVtbl->Release(s_d3d.indirect_draw_signature);
+                    s_d3d.indirect_draw_signature=NULL;
+                }
+            }
+        }
 
         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
                (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb);
@@ -7971,6 +8004,85 @@ static void d3d12_fp_warm_prepass(void)
     d3d12_fp_warm_compile();
 }
 
+/* Compare every recorded state byte except geometry and the diagnostic
+ * record slot. Padding differences only reduce eligibility. The actual
+ * VP/FP constant slots and immutable descriptor-table owner must match.
+ * Reject all surface reads to avoid moving copies or transitions. */
+static int d3d12_indirect_compatible(const D3D12DrawRecord* a,const D3D12DrawRecord* b,u32 stride)
+{
+    const size_t lo=offsetof(D3D12DrawRecord,topology);
+    const size_t mid=offsetof(D3D12DrawRecord,cb_slot);
+    const size_t hi=offsetof(D3D12DrawRecord,vp_cb_slot);
+    if(!b->is_vp || b->is_clear || !b->vertex_count || b->vertex_count%3u ||
+       b->topology!=RSX_TOPOLOGY_TRIANGLES || b->vp_raw_bytes ||
+       b->vp_raw_index_offset || b->flat_shading ||
+       (u64)b->vb_byte_offset+(u64)b->vertex_count*stride>(u64)MAX_VERTICES*VP_VERT_STRIDE)
+        return 0;
+    return !memcmp((const u8*)a+lo,(const u8*)b+lo,mid-lo) &&
+           !memcmp((const u8*)a+hi,(const u8*)b+hi,sizeof(*a)-hi);
+}
+static unsigned d3d12_indirect_run(u32 first,const D3D12DrawRecord* dr,UINT64 vb_base,u32 stride)
+{
+    if(!s_d3d.indirect_draw_signature || !s_d3d.indirect_draw_mapped ||
+       !s_d3d.indirect_draw_args || !dr->fp_addr || !stride ||
+       !fp_buffered_constants() || s_fp_metadata.watch_failed ||
+       !d3d12_indirect_compatible(dr,dr,stride))return 0;
+    static int diagnostics=-1;
+    if(diagnostics<0)diagnostics=getenv("DRAWARGS") || getenv("VP_SUBMIT") ||
+        getenv("RT_REBIND") || getenv("VP_TESTTRI") || getenv("RT_CLEARDBG") ||
+        getenv("CMASK_FORCE") || getenv("FP_DUMP") || getenv("FP_PICK") ||
+        getenv("FP_ONE") || getenv("FP_KILL") || getenv("FP_SHOW") ||
+        getenv("FP_FORCE") || getenv("FP_IDCOLOR") || getenv("FP_TEX") ||
+        getenv("FP_LIST") || getenv("HASHDBG") || getenv("PSOMISSDBG") || getenv("CUBEKEYDBG");
+    if(diagnostics)return 0;
+    for(unsigned i=0;i<RSX_TEXTURE_UNITS;++i)
+        if(dr->tex_rt[i]>=0 || dr->tex_feedback[i]>=0 || dr->tex_depth[i]>=0)return 0;
+    for(unsigned i=0;i<RSX_MAX_VERTEX_TEXTURES;++i)
+        if(dr->vtex_rt[i]>=0 || dr->vtex_depth[i]>=0)return 0;
+
+    unsigned n=1;
+    while(n<32u && first+n<s_d3d.draw_count && first+n<MAX_DRAWS &&
+          d3d12_indirect_compatible(dr,&s_d3d.draws[first+n],stride))++n;
+    if(n<2u)return 0;
+
+    /* The normal PSO lookup for the first draw validated this program.
+     * Require an exact, still-clean guest watch before bypassing subsequent
+     * lookups; dirty/unwatched programs retain the ordinary replay path. */
+    extern uint8_t* vm_base;
+    extern u32 cellGcmResolveLocated(int,u32);
+    const u32 off=cellGcmResolveLocated((dr->fp_addr&3u)==1,dr->fp_addr&~3u);
+    if(!vm_base || off==0xFFFFFFFFu)return 0;
+    const u8* code=vm_base+off;
+    int clean=0;
+    for(unsigned i=0;i<64u;++i) {
+        const rsx_fp_metadata* e=&s_fp_metadata.entries[i];
+        if(e->source==code && e->bytes && e->watch_epoch &&
+           !memcmp(e->snapshot,code,e->bytes) &&
+           d3d12_fp_watch_clean(code,e->bytes,e->watch_epoch)) {
+            clean=1;break;
+        }
+    }
+    if(!clean)return 0;
+
+    /* The existing fence-protected upload parity owns these arguments.
+     * Each original record index is written once per submission slot. */
+    const u64 off_args=((u64)s_d3d.vp_parity*MAX_DRAWS+first)*sizeof(D3D12IndirectDraw);
+    D3D12IndirectDraw* args=(D3D12IndirectDraw*)((u8*)s_d3d.indirect_draw_mapped+off_args);
+    for(unsigned i=0;i<n;++i) {
+        const D3D12DrawRecord* d=&s_d3d.draws[first+i];
+        args[i].vb.BufferLocation=vb_base+d->vb_byte_offset;
+        args[i].vb.SizeInBytes=d->vertex_count*stride;
+        args[i].vb.StrideInBytes=stride;
+        args[i].draw.VertexCountPerInstance=d->vertex_count;
+        args[i].draw.InstanceCount=1;
+        args[i].draw.StartVertexLocation=0;
+        args[i].draw.StartInstanceLocation=0;
+    }
+    s_d3d.cmd_list->lpVtbl->ExecuteIndirect(s_d3d.cmd_list,s_d3d.indirect_draw_signature,
+        n,s_d3d.indirect_draw_args,off_args,NULL,0);
+    return n;
+}
+
 static D3D12_CPU_DESCRIPTOR_HANDLE off_depth_dsv(int slot)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE h;
@@ -10036,7 +10148,14 @@ static void render_frame_impl(void)
                         s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &draw_vbv);
                     last_vbv=draw_vbv;raw_mode=0;vb_valid=vertex_cache;raw_valid=0;
                 }
-                if (dr->vp_raw_index_offset) {
+                const unsigned indirect_run=dpso && state_cache && !seen_small_vp &&
+                    (!dr->vp_w || dr->vp_w>=s_d3d.width)
+                    ? d3d12_indirect_run(d,dr,draw_vbv.BufferLocation-dr->vb_byte_offset,draw_stride):0;
+                if(indirect_run) {
+                    /* ExecuteIndirect resets the changed IA binding. */
+                    vb_valid=ib_valid=raw_valid=0;
+                    d+=indirect_run-1u;
+                } else if (dr->vp_raw_index_offset) {
                     D3D12_INDEX_BUFFER_VIEW ibv;
                     ibv.BufferLocation = draw_vbv.BufferLocation + dr->vp_raw_index_offset;
                     ibv.SizeInBytes = dr->vertex_count * 4u;
@@ -13656,6 +13775,11 @@ void rsx_d3d12_backend_shutdown(void)
     d3d12_release_mapped_vp_upload(&s_d3d.vp_vb, &s_d3d.vp_vb_mapped);
     d3d12_release_mapped_vp_upload(&s_d3d.vp_cb, &s_d3d.vp_cb_mapped);
     d3d12_release_mapped_vp_upload(&s_d3d.vp_fpcb, &s_d3d.vp_fpcb_mapped);
+    d3d12_release_mapped_vp_upload(&s_d3d.indirect_draw_args,&s_d3d.indirect_draw_mapped);
+    if(s_d3d.indirect_draw_signature) {
+        s_d3d.indirect_draw_signature->lpVtbl->Release(s_d3d.indirect_draw_signature);
+        s_d3d.indirect_draw_signature=NULL;
+    }
     for (int i = 0; i < MAX_OFF_RTS; ++i) {
         OffRT* r = &s_d3d.off_rt[i];
         if (r->feedback) r->feedback->lpVtbl->Release(r->feedback);
