@@ -13,11 +13,13 @@
 #include "rsx_draw_engine.h"
 
 #include "rsx_fp_decompiler.h"
+#include "rsx_fp_metadata_cache.h"
 #include "rsx_primitives.h"
 #include "rsx_restart_cuts.h"
 #include "rsx_tiling.h"
 #include "rsx_vertex_formats.h"
 #include "rsx_vp_decompiler.h"
+#include "rsx_tex_layout_cache.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +45,8 @@ extern u32 ppu_vm_size;
 #define ENG_MAX_SURFACES   64
 #define ENG_MAX_ZDEPTHS    64
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
+#define RSX_TEXTURE_REGISTRY_CAP ENG_MAX_TEXTURES
+#include "rsx_texture_registry.h"
 #define ENG_MAX_VTEXTURES  64
 #define ENG_MAX_PIPELINES  8192
 #define ENG_PIPELINE_INDEX 16384u        /* open-addressed key index, 2x the table */
@@ -163,6 +167,7 @@ typedef struct {
     u64 last_use_serial;
     u32 depth;                  /* slices of a 3D texture, else 1 */
     u32 levels;                 /* SET_TEXTURE_FORMAT mipmap count it was built with */
+    u32 span;                   /* exact guest span for this full texture key */
     int rewritten;              /* guest bytes rewritten by the engine itself */
 
 } eng_texture;
@@ -186,6 +191,16 @@ typedef struct {
     u64 seed, hash;
     u8 copy[RSX_DSP_VP_INSTR * 16u];
 } eng_vp_memo;
+typedef struct {
+    u32 start, instrs, input_mask;
+    int branch_bits;
+    u64 epoch, revision, hash;
+} eng_vp_metadata;
+typedef struct {
+    rsx_fp_shadow_desc shadow;
+    u32 dim[3];
+    u8 cube,volume,unnorm,gamma,expand;
+} eng_texture_features;
 
 typedef struct {
     u32 location, offset, pitch, width, height;
@@ -201,6 +216,9 @@ static struct {
     rsx_dispatch rsx;
     rsx_dsp_texture decoded_textures[RSX_DSP_NUM_TEXTURES];
     u32 decoded_textures_valid;
+    eng_texture_features texture_features[RSX_DSP_NUM_TEXTURES];
+    u32 texture_features_valid, vtex_mask;
+    int vtex_mask_valid;
 
     eng_surface surfaces[ENG_MAX_SURFACES];
     u32 n_surfaces;
@@ -208,11 +226,17 @@ static struct {
     u32 n_zdepths;
     eng_texture textures[ENG_MAX_TEXTURES];
     u32 n_textures;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    rsx_texture_registry texture_registry;
+    rsx_tex_layout_cache texture_layouts;
+#endif
     eng_pipeline pipelines[ENG_MAX_PIPELINES];
     u32 n_pipelines;
     u16 pipeline_index[ENG_PIPELINE_INDEX];   /* pipelines[] slot + 1, 0 = empty */
     eng_vp_memo vp_memo[ENG_VP_MEMO];
     u32 vp_memo_next;
+    eng_vp_metadata vp_metadata[64];
+    rsx_fp_metadata_cache fp_metadata;
     eng_display_buffer display_buffers[8];
 
     u32 frames;
@@ -1432,26 +1456,34 @@ static rsx_be_format eng_texfmt(rsx_texfmt f)
 /* How many guest bytes a texture occupies: the whole mip chain, times six for
  * a cube map. That is what the content hash has to cover, or a title
  * animating one face or one lower level keeps its stale upload. */
-static u32 eng_texture_span(u32 fmt, u32 w, u32 h, u32 levels, u32 pitch, int cube)
+static const rsx_tex_level* eng_texture_layout(u32 fmt,u32 w,u32 h,u32 levels,u32 pitch,
+                                               rsx_tex_level* scratch,u32* n)
 {
-    if (cube) return rsx_texture_cube_face_stride(fmt, w, h, levels, pitch) * 6u;
-    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
-    const u32 n = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
-    if (!n) return 0;
-    return lv[n - 1].offset + lv[n - 1].tl.face_bytes;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    const rsx_tex_layout_key key={fmt,w,h,pitch,levels,1};
+    return rsx_tex_layout_get(&g.texture_layouts,key,scratch,n,1);
+#else
+    *n=rsx_texture_mip_chain(fmt,w,h,levels,pitch,scratch);
+    return scratch;
+#endif
 }
 
-/* A 3D texture: each level is `depth` slices (halving with the level), one
- * face_bytes each -- consecutive for a linear image, one Morton block for a
- * swizzled one. */
-static u32 eng_texture_span_3d(u32 fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch)
+/* Layout is immutable geometry, independent of guest contents. A 3D
+ * texture has depth slices per level; cube faces start at 128-byte
+ * boundaries, exactly as in rsx_texture_cube_face_stride. */
+static u32 eng_texture_layout_span(const rsx_tex_level* lv,u32 n,u32 depth,int cube)
 {
-    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
-    const u32 n = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
-    if (!n) return 0;
-    u32 total = 0, d = depth ? depth : 1u;
-    for (u32 m = 0; m < n; m++) { total += lv[m].tl.face_bytes * d; if (d > 1) d >>= 1; }
-    return total;
+    if(!n) return 0;
+    if(depth>1) {
+        u32 total=0;
+        for(u32 m=0;m<n;++m) {
+            total+=lv[m].tl.face_bytes*depth;
+            if(depth>1) depth>>=1;
+        }
+        return total;
+    }
+    const u32 total=lv[n-1].offset+lv[n-1].tl.face_bytes;
+    return cube ? ((total+127u)&~127u)*6u : total;
 }
 
 /* Slice z of a swizzled 3D level, de-interleaved into row-major rows of
@@ -1570,8 +1602,9 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                               u32 levels, u32 pitch, int cube, u32 remap, u32 depth,
                               u32 into)
 {
-    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
-    const u32 nlv = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
+    rsx_tex_level scratch[RSX_MAX_TEXTURE_LEVELS];
+    u32 nlv;
+    const rsx_tex_level* lv=eng_texture_layout(fmt,w,h,levels,pitch,scratch,&nlv);
     if (!nlv || !lv[0].tl.face_bytes) return 0;
     /* A volume: every slice of every level decoded and uploaded on its own.
      * inFAMOUS 2's occlusion volumes read an 8x8x8 cone LUT; uploaded as its
@@ -1581,7 +1614,7 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
      * blocks interleaved) drew dark squares where the smoke was. */
     if (!into && depth > 1 && !cube && g.be->texture_create_3d && g.be->texture_upload_3d &&
         (lv[0].tl.compressed || lv[0].tl.bytes_per_texel)) {
-        const u32 span = eng_texture_span_3d(fmt, w, h, depth, levels, pitch);
+        const u32 span = eng_texture_layout_span(lv,nlv,depth,0);
         const u8* src = eng_guest_linear(location, offset, span);
         if (!src) return 0;
         const u32 handle = g.be->texture_create_3d(g.be->user, eng_texfmt(lv[0].tl.fmt),
@@ -1623,9 +1656,8 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         return handle;
     }
     const u32 faces = cube ? 6u : 1u;
-    const u32 face_stride = cube
-        ? rsx_texture_cube_face_stride(fmt, w, h, levels, pitch) : 0u;
-    const u32 span = eng_texture_span(fmt, w, h, levels, pitch, cube);
+    const u32 span=eng_texture_layout_span(lv,nlv,1,cube);
+    const u32 face_stride=cube ? ((lv[nlv-1].offset+lv[nlv-1].tl.face_bytes+127u)&~127u) : 0u;
     const u8* src = eng_guest_linear(location, offset, span);
     if (!src) return 0;
 
@@ -1663,34 +1695,37 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
 {
     if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
     if (!depth) depth = 1;
-    const u32 span = depth > 1 ? eng_texture_span_3d(fmt, w, h, depth, levels, pitch)
-                               : eng_texture_span(fmt, w, h, levels, pitch, cube);
-    if (!span) return 0;
-
-    /* A scene binds the same few hundred textures every frame, and a linear
-     * scan of the whole cache per bind averaged several hundred entries.
-     * Remember where each key was last found; a remembered slot is used only
-     * if its entry still matches, otherwise the scan runs as before. Keys are
-     * unique in the cache, so the result is the same either way. */
-    static u16 s_slot_memo[4096];
-    const u32 memo = (offset >> 4 ^ offset >> 16 ^ fmt * 0x9E37u ^ w * 31u ^ h ^
-                      location << 11) & 4095u;
-#define ENG_TEXTURE_KEY_MATCHES(e) ((e)->location == location && (e)->offset == offset && \
-        (e)->format == fmt && (e)->width == w && (e)->height == h && \
-        (e)->pitch == pitch && (e)->remap == remap && \
-        (e)->cubemap == (u32)(cube != 0) && (e)->depth == depth)
-    eng_texture* hit = NULL;
-    if (s_slot_memo[memo] < g.n_textures && ENG_TEXTURE_KEY_MATCHES(&g.textures[s_slot_memo[memo]])) {
-        hit = &g.textures[s_slot_memo[memo]];
-    } else {
-        for (u32 i = 0; i < g.n_textures; i++)
-            if (ENG_TEXTURE_KEY_MATCHES(&g.textures[i])) {
-                hit = &g.textures[i];
-                s_slot_memo[memo] = (u16)i;
-                break;
-            }
+    const rsx_texture_key key={location,offset,fmt,w,h,pitch,remap,(u32)(cube!=0),depth,levels};
+    eng_texture* hit=NULL;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    const int found=rsx_texture_registry_find(&g.texture_registry,&key);
+    if(found>=0) hit=&g.textures[found];
+#else
+    /* Baseline keeps the existing direct-mapped hint and linear fallback.
+     * Both paths now include mip count in the exact resource identity. */
+    static u32 s_slot_memo[4096];
+    const u32 memo=(offset>>4 ^ offset>>16 ^ fmt*0x9E37u ^ w*31u ^ h ^
+                    location<<11 ^ levels*0x85EBu)&4095u;
+#define ENG_TEXTURE_KEY_MATCHES(e) ((e)->location==location && (e)->offset==offset && \
+    (e)->format==fmt && (e)->width==w && (e)->height==h && (e)->pitch==pitch && \
+    (e)->remap==remap && (e)->cubemap==(u32)(cube!=0) && (e)->depth==depth && (e)->levels==levels)
+    if(s_slot_memo[memo]<g.n_textures && ENG_TEXTURE_KEY_MATCHES(&g.textures[s_slot_memo[memo]]))
+        hit=&g.textures[s_slot_memo[memo]];
+    else for(u32 i=0;i<g.n_textures;++i) if(ENG_TEXTURE_KEY_MATCHES(&g.textures[i])) {
+        hit=&g.textures[i]; s_slot_memo[memo]=i; break;
     }
 #undef ENG_TEXTURE_KEY_MATCHES
+    (void)key;
+#endif
+    u32 span;
+    if(hit) span=hit->span;
+    else {
+        rsx_tex_level scratch[RSX_MAX_TEXTURE_LEVELS];
+        u32 n;
+        const rsx_tex_level* lv=eng_texture_layout(fmt,w,h,levels,pitch,scratch,&n);
+        span=eng_texture_layout_span(lv,n,depth,cube);
+    }
+    if(!span) return 0;
     if (hit) {
         eng_texture* e = hit;
         if (e->handle && e->last_hash_frame != g.frames) {
@@ -1742,18 +1777,27 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
             }
         }
         e->last_use_serial = ++g.texture_use_serial;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        rsx_texture_registry_touch(&g.texture_registry,(u32)(e-g.textures));
+#endif
         return e->handle;
     }
 
     u32 index;
     u32 evicted = 0;
     if (g.n_textures < ENG_MAX_TEXTURES) {
-        index = g.n_textures++;
+        index = g.n_textures; /* do not publish an unsuccessful allocation */
     } else {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        const int oldest=rsx_texture_registry_oldest(&g.texture_registry);
+        if(oldest<0) return 0;
+        index=(u32)oldest;
+#else
         index = 0;
         for (u32 i = 1; i < g.n_textures; i++)
             if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
                 index = i;
+#endif
         evicted = g.textures[index].handle;
     }
 
@@ -1761,7 +1805,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     memset(&e, 0, sizeof(e));
     e.location = location; e.offset = offset; e.format = fmt;
     e.width = w; e.height = h; e.pitch = pitch;
-    e.remap = remap; e.cubemap = (u32)(cube != 0); e.depth = depth; e.levels = levels;
+    e.remap = remap; e.cubemap = (u32)(cube != 0); e.depth = depth; e.levels = levels; e.span=span;
     e.last_hash_frame = g.frames;
     e.last_full_frame = g.frames - (index & (ENG_TEXHASH_FULL_EVERY - 1u));
     e.last_use_serial = ++g.texture_use_serial;
@@ -1770,8 +1814,15 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
       e.sparse_hash = eng_texture_sparse_hash(location, offset, span, &readable); }
     e.handle = eng_texture_upload(location, offset, fmt, w, h, levels, pitch,
                                   cube, remap, depth, 0u);
-    if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
-    if (e.handle || !evicted) g.textures[index] = e;
+    if(!e.handle) return 0; /* failed creation leaves the old index/LRU intact */
+    if(evicted) g.be->texture_release(g.be->user,evicted);
+    g.textures[index]=e;
+    if(index==g.n_textures) ++g.n_textures;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    rsx_texture_registry_replace(&g.texture_registry,index,&key);
+#else
+    s_slot_memo[memo]=index;
+#endif
     return e.handle;
 }
 
@@ -1988,25 +2039,40 @@ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
 static int s_texture_decode_bypass;
 static u64 s_texture_decodes;
 void rsx_draw_engine_test_texture_decode_bypass(int bypass)
-{ s_texture_decode_bypass = bypass; s_texture_decodes = 0; }
+{
+    /* Switching from the uncached oracle must not expose any derived state
+     * it computed without updating the reusable descriptor cache. */
+    if (s_texture_decode_bypass != bypass) {
+        g.decoded_textures_valid = 0;
+        g.texture_features_valid = 0;
+        g.vtex_mask_valid = 0;
+    }
+    s_texture_decode_bypass = bypass; s_texture_decodes = 0;
+}
 u64 rsx_draw_engine_test_texture_decodes(void) { return s_texture_decodes; }
 #endif
 
-/* A texture descriptor depends only on its eight-word register block and
- * SIZE1 word. Keep this pure decode across draws; guest content, aliases,
+/* A texture descriptor depends on its eight-word register block, SIZE1
+ * and CONTROL2. Keep this pure decode across draws; guest content, aliases,
  * uploads and bindings are still checked at every normal consumption point.
  * All writes to these registers enter through rsx_draw_engine_method. */
 static void eng_texture_decode_invalidate(u32 method, u32 arg)
 {
+    if (method>=0x0900u && method<0x0980u &&
+        rsx_dsp_reg(&g.rsx,method)!=arg) g.vtex_mask_valid=0;
     u32 unit;
     if (method >= 0x1A00u && method < 0x1C00u)
         unit = (method - 0x1A00u) >> 5;
     else if (method >= 0x1840u && method < 0x1880u)
         unit = (method - 0x1840u) >> 2;
+    else if (method >= 0x0B00u && method < 0x0B40u)
+        unit = (method - 0x0B00u) >> 2; /* SET_TEXTURE_CONTROL2 */
     else
         return;
-    if (rsx_dsp_reg(&g.rsx, method) != arg)
+    if (rsx_dsp_reg(&g.rsx, method) != arg) {
         g.decoded_textures_valid &= ~(1u << unit);
+        g.texture_features_valid &= ~(1u << unit);
+    }
 }
 
 static void eng_get_texture(u32 unit, rsx_dsp_texture* out)
@@ -2033,16 +2099,54 @@ void rsx_draw_engine_test_get_texture(u32 unit, rsx_dsp_texture* out)
 { eng_get_texture(unit, out); }
 #endif
 
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+/* Cache derived features on the same write invalidation as the existing
+ * descriptor cache. This never bypasses guest texture-content validation. */
+static const eng_texture_features* eng_get_texture_features(u32 u)
+{
+    eng_texture_features* f=&g.texture_features[u];
+    int valid=(g.texture_features_valid & (1u<<u))!=0;
+#ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+    if(s_texture_decode_bypass==1) valid=0;
+#endif
+    if(!valid) {
+        rsx_dsp_texture t;
+        eng_get_texture(u,&t);
+        memset(f,0,sizeof *f);
+        f->cube=t.enabled && t.cubemap && t.width && t.width==t.height;
+        f->volume=t.enabled && !t.cubemap && t.dimension==3 && t.depth>1 && t.width && t.height;
+        f->unnorm=t.enabled && (t.format & RSX_TEX_FMT_UNNORM) && t.width && t.height;
+        if(f->unnorm) { f->dim[0]=t.width; f->dim[1]=t.height; f->dim[2]=t.depth; }
+        if(t.enabled) {
+            f->gamma=rsx_texture_gamma_mask(t.format,t.remap,t.filter,t.wrap);
+            f->expand=rsx_texture_expand_mask(t.format,t.remap,t.filter,t.wrap);
+        }
+        rsx_fp_shadow_desc_from_texture(&f->shadow,t.format,t.dimension,t.cubemap,
+            t.mipmaps,t.filter,t.wrap,t.control0);
+        g.texture_features_valid|=1u<<u;
+    }
+    return f;
+}
+#endif
+
 /* ---- pipelines ----------------------------------------------------------- */
 
 static u32 eng_vtex_mask(void)
 {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+#ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+    if(s_texture_decode_bypass!=1 && g.vtex_mask_valid) return g.vtex_mask;
+#else
+    if(g.vtex_mask_valid) return g.vtex_mask;
+#endif
+#endif
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
         rsx_dsp_vertex_texture vt;
         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
         if (vt.enabled && vt.width && vt.height) mask |= 1u << u;
     }
+    g.vtex_mask=mask; g.vtex_mask_valid=1;
     return mask;
 }
 
@@ -2054,6 +2158,11 @@ static u32 eng_unnorm_units(u32 dim[RSX_DSP_NUM_TEXTURES][3])
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        const eng_texture_features* f=eng_get_texture_features(u);
+        memcpy(dim[u],f->dim,sizeof f->dim);
+        if(f->unnorm) mask|=1u<<u;
+#else
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
         dim[u][0] = dim[u][1] = dim[u][2] = 0;
@@ -2063,6 +2172,7 @@ static u32 eng_unnorm_units(u32 dim[RSX_DSP_NUM_TEXTURES][3])
         dim[u][0] = t.width;
         dim[u][1] = t.height;
         dim[u][2] = t.depth;
+#endif
     }
     return mask;
 }
@@ -2076,10 +2186,14 @@ static u32 eng_volume_mask(void)
     if (!g.be->texture_create_3d || !g.be->texture_upload_3d) return 0;
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        if(eng_get_texture_features(u)->volume) mask|=1u<<u;
+#else
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
         if (t.enabled && !t.cubemap && t.dimension == 3 && t.depth > 1 && t.width && t.height)
             mask |= 1u << u;
+#endif
     }
     return mask;
 }
@@ -2088,14 +2202,20 @@ static u32 eng_cube_mask(void)
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+#if !defined(PS3RECOMP_OPTIMIZE) || !PS3RECOMP_OPTIMIZE
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
+#endif
         /* A cube face is square by construction, so a non-square image
          * cannot be one; the fragment program is compiled against this mask
          * and a texturecube slot filled with a 2D texture is a validation
          * failure, not a wrong pixel. */
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        if(eng_get_texture_features(u)->cube) mask|=1u<<u;
+#else
         if (t.enabled && t.cubemap && t.width && t.width == t.height)
             mask |= 1u << u;
+#endif
     }
     return mask;
 }
@@ -2105,15 +2225,40 @@ static u32 eng_cube_mask(void)
  * program declares all sixteen inputs, so narrowing the layout for it would
  * leave the pipeline's vertex descriptor short of what the shader reads. */
 static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
-                              const u8** out_fp, u32* out_fp_size)
+                              const u8** out_fp, u32* out_fp_size,
+                              eng_vp_metadata** out_vmeta, rsx_fp_metadata** out_fmeta,
+                              int need_constants)
 {
     const u8* vp_uc = NULL;
     u32 vp_instrs = 0;
+    eng_vp_metadata* vmeta=NULL;
+    rsx_fp_metadata* fmeta=NULL;
     const u32 start = rsx_dsp_vp_start(&g.rsx);
     if (start < RSX_DSP_VP_INSTR) {
         vp_uc = (const u8*)(g.rsx.vp + start * 4);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        eng_vp_metadata* m=&g.vp_metadata[start & 63u];
+        const rsx_vp_generation* gen=&g.rsx.vp_generation;
+        if(m->instrs && m->start==start &&
+            rsx_vp_generation_unchanged(gen,m->epoch,m->revision,start*16u,m->instrs*16u)) {
+            vp_instrs=m->instrs; m->revision=gen->revision; vmeta=m;
+        } else {
+            vp_instrs=rsx_vp_program_size_instrs(vp_uc,(RSX_DSP_VP_INSTR-start)*16u);
+            if(gen->epoch && vp_instrs) {
+                rsx_vp_input_analysis a={0xFFFFu,0};
+                m->input_mask=0xFFFFu;
+                if(rsx_vp_analyze_inputs(vp_uc,vp_instrs*16u,&a)==(int)vp_instrs &&
+                    a.exact && a.input_mask) m->input_mask=a.input_mask;
+                m->branch_bits=rsx_vp_uses_branch_bits(vp_uc,vp_instrs*16u);
+                m->hash=eng_fnv1a(vp_uc,vp_instrs*16u,1469598103934665603ull);
+                m->start=start; m->instrs=vp_instrs;
+                m->epoch=gen->epoch; m->revision=gen->revision; vmeta=m;
+            }
+        }
+#else
         vp_instrs = rsx_vp_program_size_instrs(
             vp_uc, (RSX_DSP_VP_INSTR - start) * 16u);
+#endif
     }
 
     /* A zero SET_SHADER_PROGRAM is "none", not "the program at offset 0": the
@@ -2128,8 +2273,18 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
         /* in tiled main memory: as far as the size scan may look, detiled */
         const int fp_tiled = fp_uc && eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
         if (fp_tiled) fp_uc = eng_fetch_detiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
-        fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
-        if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        /* Only a fully readable linear window enters the bounded cache.
+         * Larger, tiled and partial mappings retain the original path. */
+        if(fp_uc && !fp_tiled &&
+            eng_guest_ptr(NULL,fp_loc,fp_off,RSX_FP_METADATA_BYTES)==fp_uc)
+            fmeta=rsx_fp_metadata_get_impl(&g.fp_metadata,fp_uc,need_constants);
+#endif
+        if(fmeta) { fp_size=fmeta->bytes; fp_uc=fmeta->snapshot; }
+        else {
+            fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
+            if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
+        }
         if (!fp_uc) fp_size = 0;
     }
 
@@ -2137,6 +2292,9 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
     if (out_vp_instrs) *out_vp_instrs = vp_instrs;
     if (out_fp) *out_fp = fp_uc;
     if (out_fp_size) *out_fp_size = fp_size;
+    if(out_vmeta) *out_vmeta=vmeta;
+    if(out_fmeta) *out_fmeta=fmeta;
+    (void)need_constants;
     return vp_instrs && fp_size;
 }
 
@@ -2147,7 +2305,9 @@ static void eng_vertex_layout(rsx_vertex_layout_plan* layout)
     u32 mask = 0xFFFFu;
     const u8* uc = NULL;
     u32 instrs = 0;
-    if (eng_guest_programs(&uc, &instrs, NULL, NULL)) {
+    eng_vp_metadata* m=NULL;
+    if (eng_guest_programs(&uc, &instrs, NULL, NULL,&m,NULL,0)) {
+        if(m) { rsx_vertex_layout_plan_init(layout,m->input_mask); return; }
         rsx_vp_input_analysis analysis = { 0xFFFFu, 0 };
         if (rsx_vp_analyze_inputs(uc, instrs * 16u, &analysis) == (int)instrs &&
             analysis.exact && analysis.input_mask)
@@ -2479,7 +2639,7 @@ static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
     if (mn <= 0.0f && mx >= 1.0f) { if (s_dbz_stats.on > 0) s_dbz_stats.trivial++; return; }
     if (s_dbz_stats.on > 0) eng_dbz_stats_pair(mn, mx);
     const u8* vp_uc = NULL; const u8* fp_uc = NULL; u32 vp_instrs = 0, fp_size = 0;
-    if (!eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size)) return;
+    if (!eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size,NULL,NULL,0)) return;
     /* A unit the program neither samples nor has declared as a cube or a
      * volume (rsx_fp_apply_depth_bounds reads it as a Texture2D). */
     const u32 busy = rsx_fp_texture_units(fp_uc, fp_size) | eng_cube_mask() | eng_volume_mask();
@@ -2528,7 +2688,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const u8* fp_uc = NULL;
     u32 vp_instrs = 0, fp_size = 0;
     /* No resident program pair means the built-in one; see kEngFixedVS. */
-    const int fixed = !eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size);
+    eng_vp_metadata* vmeta=NULL;
+    rsx_fp_metadata* fmeta=NULL;
+    const int fixed = !eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size,&vmeta,&fmeta,1);
 
     const u32 fp_ctrl  = rsx_dsp_shader_control(&g.rsx);
     const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
@@ -2539,10 +2701,11 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const u32 vtex_mask = eng_vtex_mask();
     rsx_fp_texture_usage fp_texture_usage = {0};
     const int fp_texture_usage_valid = fixed ||
-        rsx_fp_analyze_texture_usage(fp_uc, fp_size, &fp_texture_usage);
+        (fmeta ? rsx_fp_metadata_usage(fmeta,&fp_texture_usage) :
+         rsx_fp_analyze_texture_usage(fp_uc, fp_size, &fp_texture_usage));
     /* BRB/CLB outcomes are baked into the program: the branch bits are
      * identity only for a program that tests them. */
-    const int vp_branch_bits_used = !fixed && rsx_vp_uses_branch_bits(vp_uc, vp_instrs * 16u);
+    const int vp_branch_bits_used = !fixed && (vmeta ? vmeta->branch_bits : rsx_vp_uses_branch_bits(vp_uc, vp_instrs * 16u));
     const u32 vp_branch_bits = vp_branch_bits_used ? rsx_dsp_reg(&g.rsx, 0x1FF8u) : 0;
     const u32 ucp = fixed ? 0 : eng_user_clip_key();
     const u32 dbz = fixed ? 0 : s_dbz.unit;   /* eng_depth_bounds_prepare: unit + 1 */
@@ -2553,16 +2716,24 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         ? fp_texture_usage.sampled_units : rsx_fp_texture_units(fp_uc, fp_size));
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
         if (!(sampled_units & (1u << u))) continue;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        shadow[u]=eng_get_texture_features(u)->shadow;
+#else
         rsx_dsp_texture t;
         eng_get_texture(u, &t);
         rsx_fp_shadow_desc_from_texture(&shadow[u], t.format, t.dimension,
             t.cubemap, t.mipmaps, t.filter, t.wrap, t.control0);
+#endif
         if (shadow[u].enabled) shadow_mask |= 1u << u;
     }
     u8 gamma_masks[RSX_DSP_NUM_TEXTURES] = {0};
     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        gamma_masks[u]=eng_get_texture_features(u)->gamma;
+#else
         rsx_dsp_texture t; eng_get_texture(u, &t);
         if (t.enabled) gamma_masks[u] = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
+#endif
     }
     u32 gamma_units = 0;
     if (!fixed) {
@@ -2582,8 +2753,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
      * gamma: only units the program samples count. */
     u8 expand_masks[RSX_DSP_NUM_TEXTURES] = {0};
     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        expand_masks[u]=eng_get_texture_features(u)->expand;
+#else
         rsx_dsp_texture t; eng_get_texture(u, &t);
         if (t.enabled) expand_masks[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
+#endif
     }
     u32 expand_units = 0;
     if (!fixed) {
@@ -2609,8 +2784,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             unnorm_dim[u][0] = unnorm_dim[u][1] = unnorm_dim[u][2] = 0;
 
     g.fp_constants.count = 0;
-    if (!fixed && rsx_fp_collect_constants(fp_uc, fp_size, &g.fp_constants) < 0)
-        return 0;
+    if (!fixed) {
+        if(fmeta) {
+            g.fp_constants.count=fmeta->constants.count;
+            memcpy(g.fp_constants.values,fmeta->constants.values,g.fp_constants.count*16u);
+        } else if(rsx_fp_collect_constants(fp_uc,fp_size,&g.fp_constants)<0) return 0;
+    }
 
     /* An antialiased target is held at its sample grid; WPOS must still count
      * pixels (rsx_fp_apply_wpos_grid). */
@@ -2629,9 +2808,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         static const u32 fixed_tag = 0x4E464958u;   /* "XIFN" */
         key = eng_fnv1a(&fixed_tag, sizeof fixed_tag, key);
     } else {
-        key = eng_vp_hash(vp_uc, vp_instrs * 16u, key);
+        key = vmeta ? vmeta->hash : eng_vp_hash(vp_uc, vp_instrs * 16u, key);
         if (vp_branch_bits_used) key = eng_fnv1a(&vp_branch_bits, sizeof vp_branch_bits, key);
-        key = rsx_fp_structural_hash(fp_uc, fp_size, key);
+        key = fmeta ? rsx_fp_metadata_structural(fmeta,key) : rsx_fp_structural_hash(fp_uc, fp_size, key);
         if (!key) return 0;
         const u32 fp_ctrl_key = fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
         key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
@@ -3781,7 +3960,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
     /* Reproduce the measured fork's existing within-draw-only memo as a
      * second baseline, without changing normal builds. */
-    if (s_texture_decode_bypass == 2) g.decoded_textures_valid = 0;
+    if (s_texture_decode_bypass == 2) {
+        g.decoded_textures_valid = 0;
+        g.texture_features_valid = 0;
+        g.vtex_mask_valid = 0;
+    }
 #endif
     (void)user; (void)r;
     if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
@@ -4334,6 +4517,9 @@ int rsx_draw_engine_init(u32 width, u32 height)
     sink.inline_index_array = sink_inline_indices;
     sink.flip             = sink_flip;
     rsx_dispatch_init(&g.rsx, &sink);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    rsx_vp_generation_init(&g.rsx.vp_generation,1);
+#endif
     g.decoded_textures_valid = 0;
     g.ready = 1;
     /* Display buffers the title registered before the backend came up. */

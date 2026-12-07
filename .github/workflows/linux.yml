@@ -151,6 +151,17 @@ jobs:
           done
           /tmp/test_spu_float_vector_scalar_sse41 4
           /tmp/test_spu_float_exact_sse41
+          for extra in "" "-DSPU_FAST_TRUNC_BITS=1"; do
+            ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -O2 -msse4.1 -frounding-math -ffp-contract=off $extra -I runtime/spu -I include runtime/spu/tests/test_spu_float_rounding_modes.c -lm -o /tmp/test_spu_rounding
+            /tmp/test_spu_rounding
+            SPU_PAIR_FMA=0 /tmp/test_spu_rounding
+          done
+          python3 tools/test_xrd664_float_regions.py
+          python3 tools/test_spu_region_opts.py
+          python3 tools/test_spu_opt_flags.py
+          python3 tools/test_cmake_loop_options.py
+          CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} CXX=${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} python3 tools/test_spu_hot_build.py
+          CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} python3 tools/test_spu_multiversion.py
 
       # runtime/spu/tests/test_spu_int_x86.c checks #512's SSE4.1 and AVX2 integer
       # and quadword-shift forms against their scalar spu_X_ref references. #512
@@ -433,11 +444,24 @@ jobs:
           /tmp/test_rsx_draw_engine
           PS3RECOMP_ENG_FEEDBACK_PER_PASS=1 /tmp/test_rsx_draw_engine
           /tmp/test_rsx_draw_engine single
+          for mode in FAST DIRECT FLAT; do
+            env RSX_VERTEX_COMPACT_BLOCKS=1 PS3RECOMP_REMAP_$mode=1 /tmp/test_rsx_draw_engine
+          done
           CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} python3 tools/test_rsx_texture_decode.py
           # The vertex fetch plan's stable ranges against the per-attribute
           # walk they are now computed without.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
           /tmp/test_vertex_fetch_plan
+          RSX_VERTEX_COMPACT_BLOCKS=1 /tmp/test_vertex_fetch_plan
+          RSX_VERTEX_SIMD=1 RSX_REMAP=AUTO /tmp/test_vertex_fetch_plan
+          RSX_REMAP=AUTO PS3RECOMP_REMAP_FLAT=0 /tmp/test_vertex_fetch_plan
+          for mode in FAST DIRECT FLAT; do
+            env PS3RECOMP_REMAP_$mode=1 /tmp/test_vertex_fetch_plan
+          done
+          if grep -qw sse4_1 /proc/cpuinfo; then
+            ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -msse4.1 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan_sse41 libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
+            RSX_VERTEX_COMPACT_BLOCKS=1 /tmp/test_vertex_fetch_plan_sse41
+          fi
           # Preserve explicitly written current colors, including black,
           # while keeping the unwritten ATTR3 compatibility default.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_current_color libs/video/tests/test_vertex_current_color.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
@@ -574,6 +598,8 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spu_taskset_wake
+          PS3RECOMP_SPU_SIGNAL_POLL_MS=2 /tmp/test_spu_taskset_wake
+          LBP_WS_DRAIN=1 PS3RECOMP_SPU_SIGNAL_POLL_MS=1000 /tmp/test_spu_taskset_wake --drain-unrelated
 
       # The host setting or consuming a task's signal bit against an SPU commit
       # to the same word. The read was outside the lock-line lock, so a commit
@@ -696,14 +722,36 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spu_thread_ls_dma
+          SPU_DMA_FAST_IMAGE=0x5009 /tmp/test_spu_thread_ls_dma
+          SPU_DMA_FAST_IMAGE=0x5009 SPU_DMA_LIST_RUNS=1 /tmp/test_spu_thread_ls_dma
+          SPU_DMA_FAST_IMAGE=0x5009 SPU_DMA_LIST_RUNS=0 /tmp/test_spu_thread_ls_dma
+          SPU_DMA_LIST_RUNS=1 /tmp/test_spu_thread_ls_dma
 
       - name: Run isolated speed regressions and actual memory/interpreter checks
         run: |
           export CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
-          for test in test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
+          for test in test_opt_env_groups test_rsx_legacy_vertex_simd test_spu_registry_image_index test_rsx_gpu_upload_policy test_rsx_raw_plan_cache test_ppu_vmx_permute test_spu_overlay_sig_index test_spu_dma_list_runs test_jq_completion_wait test_jq_speed_helpers test_speed_staging_indices test_spu_speed_indexes test_speed_followup test_speed_final test_jq_retire test_gcm_packet_map test_jq_sync_snapshot test_rsx_vp_upload test_xrd664_constant_snapshot; do
             "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread "tests/$test.c" -o "/tmp/$test"
             "/tmp/$test"
           done
+          if grep -qw ssse3 /proc/cpuinfo; then
+            "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -mssse3 -DPPU_VMX_ENABLE_NATIVE_PERMUTE=1 tests/test_ppu_vmx_permute.c -o /tmp/test_ppu_vmx_permute_native
+            /tmp/test_ppu_vmx_permute_native
+            PS3RECOMP_TEST_VMX_NATIVE_PERMUTE=ssse3 python3 tools/test_ppu_vmx_lanes.py
+          elif [ "$(uname -m)" = aarch64 ]; then
+            "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -DPPU_VMX_ENABLE_NATIVE_PERMUTE=1 tests/test_ppu_vmx_permute.c -o /tmp/test_ppu_vmx_permute_native
+            /tmp/test_ppu_vmx_permute_native
+            PS3RECOMP_TEST_VMX_NATIVE_PERMUTE=neon python3 tools/test_ppu_vmx_lanes.py
+          else
+            python3 tools/test_ppu_vmx_lanes.py
+          fi
+          if grep -qw sse4_1 /proc/cpuinfo; then
+            "$CC" -std=c11 -O2 -msse4.1 -frounding-math -ffp-contract=off -Wall -Wextra -Werror tests/test_rsx_vertex_normalize.c -lm -o /tmp/test_rsx_vertex_normalize
+            /tmp/test_rsx_vertex_normalize
+          elif [ "$(uname -m)" = aarch64 ]; then
+            "$CC" -std=c11 -O2 -frounding-math -ffp-contract=off -Wall -Wextra -Werror tests/test_rsx_vertex_normalize.c -lm -o /tmp/test_rsx_vertex_normalize
+            /tmp/test_rsx_vertex_normalize
+          fi
           for mode in 0 1; do
             defs=()
             if [ "$mode" = 1 ]; then defs=(-DPS3RECOMP_P5_HOST_OPTIMIZATION_DEFAULTS=1); fi
@@ -713,7 +761,18 @@ jobs:
           python3 tools/test_jq_trace_report.py
           python3 tools/test_frame_latency_report.py
           python3 tools/test_sys_memory_container.py
+          PS3RECOMP_SYS_MEMORY_INDEX=1 PS3RECOMP_DESCRIPTOR_ARENA=1 python3 tools/test_sys_memory_container.py
+          SPURS_JQ_DESCRIPTOR_MODE=ARENA python3 tools/test_sys_memory_container.py
+          "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror tests/test_sys_memory_active_index.c -o /tmp/test_sys_memory_active_index
+          /tmp/test_sys_memory_active_index
+          "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread -frounding-math tests/test_spu_native_parallel.c -lm -o /tmp/test_spu_native_parallel
+          /tmp/test_spu_native_parallel
+          "$CC" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror tests/test_rsx_raw_layout_guard.c -o /tmp/test_rsx_raw_layout_guard
+          /tmp/test_rsx_raw_layout_guard
           python3 tools/test_spu_interpreter_handoff.py
+          SPU_REGISTRY_IMAGE_INDEX=1 python3 tools/test_spu_interpreter_handoff.py
+          python3 tools/test_spu_drain_launch.py --fast-return
+          python3 tools/test_spu_drain_launch.py --fast-return --no-ls-probes
 
       - name: Run host speed helper regressions
         run: |
@@ -722,6 +781,8 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -UNDEBUG -I include libs/video/tests/test_fp_metadata_assoc.c libs/video/rsx_fp_decompiler.c -o /tmp/test_fp_metadata_assoc
           RSX_FP_METADATA_ASSOC=0 /tmp/test_fp_metadata_assoc
           RSX_FP_METADATA_ASSOC=1 /tmp/test_fp_metadata_assoc
+          RSX_FP_CACHE=1 /tmp/test_fp_metadata_assoc
+          RSX_FP_CACHE=1 RSX_FP_METADATA_ASSOC=0 /tmp/test_fp_metadata_assoc
 
       - name: Extra texture, mixed DMA PUT and event ring parity
         run: |

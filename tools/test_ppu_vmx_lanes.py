@@ -47,7 +47,7 @@ L = _load("ppu_lifter", "tools/ppu_lifter.py")
 # it the same word the disassembler would.
 XO = {"vmulouh": 72, "vadduws": 640, "vsubuws": 1664, "vadduhs": 576,
       "vpkuwum": 78, "vpkswss": 462, "vsrb": 516, "vsrab": 772,
-      "vmsumuhm": (3 << 6) | 38, "vmsumshm": (3 << 6) | 40}
+      "vmsumuhm": (3 << 6) | 38, "vmsumshm": (3 << 6) | 40, "vperm": (3 << 6) | 43}
 
 
 def _lift_one(mnemonic, operands):
@@ -86,6 +86,8 @@ def sat(x, lo, hi):
 
 
 def ref(mn, a, b, c):
+    if mn == "vperm":
+        return bytes((a + b)[x & 31] for x in c)
     if mn == "vmulouh":
         return pw([h(a)[2 * i + 1] * h(b)[2 * i + 1] for i in range(4)])
     if mn in ("vmsumshm", "vmsumuhm"):
@@ -110,8 +112,8 @@ def ref(mn, a, b, c):
 
 
 OPS = ["vmulouh", "vmsumshm", "vmsumuhm", "vadduws", "vsubuws", "vadduhs",
-       "vpkuwum", "vpkswss", "vsrb", "vsrab"]
-FOUR = {"vmsumshm", "vmsumuhm"}
+       "vpkuwum", "vpkswss", "vsrb", "vsrab", "vperm"]
+FOUR = {"vmsumshm", "vmsumuhm", "vperm"}
 EDGE = [bytes(16), b"\xff" * 16, b"\x7f\xff\xff\xff" * 4, b"\x80\x00\x00\x00" * 4,
         b"\x00\x01\x80\x00\xff\xfe\x7f\xff" * 2, bytes(range(16))]
 
@@ -127,16 +129,42 @@ def _carr(bs):
     return "{" + ",".join(str(x) for x in bs) + "}"
 
 
-def check_op(cc, mn, rng):
+def _checked_output(result, expected_count):
+    """Reject crashes, truncation and unexpected extra output before comparing."""
+    if result.returncode:
+        raise ValueError(f"generated executable exited {result.returncode}: "
+                         f"{result.stderr.strip()[:200]}")
+    out = result.stdout.split()
+    if len(out) != expected_count:
+        raise ValueError(f"expected {expected_count} results, got {len(out)}")
+    return out
+
+
+def check_op(cc, mn, rng, native_mode=None):
     operands = "v4,v1,v2,v3" if mn in FOUR else "v4,v1,v2"
     body = _lift_one(mn, operands)
     if "TODO" in body:
         return f"{mn}: no lowering (emitted {body.strip()[:60]})"
+    flags = []
+    native_assert = ""
+    if native_mode:
+        assert mn == "vperm", mn
+        assert "vmx_vperm(" in body, body
+        flags = ["-DPPU_VMX_ENABLE_NATIVE_PERMUTE=1"]
+        if native_mode == "ssse3":
+            flags.append("-mssse3")
+            macro = "PPU_VMX_PERMUTE_SSSE3"
+        elif native_mode == "neon":
+            macro = "PPU_VMX_PERMUTE_NEON"
+        else:
+            raise ValueError(f"unknown native vperm mode: {native_mode}")
+        native_assert = f"#ifndef {macro}\n#error native vperm path not enabled\n#endif"
     vecs = _vectors(rng)
     src = "\n".join([
         "#include <stdint.h>", "#include <string.h>", "#include <stdio.h>",
         _accessors(),
         "#include \"ppu_vmx.h\"",   # the helpers #286 lowers VMX to
+        native_assert,
         "typedef struct { uint8_t vr[32][16]; uint32_t vscr; } ctx_t;",
         f"static const unsigned char IN[{len(vecs)}][3][16] = {{" +
         ",".join("{" + ",".join(_carr(v) for v in t) + "}" for t in vecs) + "};",
@@ -152,11 +180,15 @@ def check_op(cc, mn, rng):
         cpath = Path(td) / "t.c"
         exe = Path(td) / ("t.exe" if os.name == "nt" else "t")
         cpath.write_text(src)
-        r = subprocess.run([cc, "-std=c11", "-O1", "-I" + str(ROOT / "runtime" / "ppu"), "-o", str(exe), str(cpath)],
-                           capture_output=True, text=True)
+        r = subprocess.run([cc, "-std=c11", "-O1", *flags, "-I" + str(ROOT / "runtime" / "ppu"), "-o", str(exe), str(cpath)],
+                           capture_output=True, text=True, timeout=60)
         if r.returncode:
             return f"{mn}: emitted C does not compile: {r.stderr.strip()[:200]}"
-        out = subprocess.run([str(exe)], capture_output=True, text=True).stdout.split()
+        result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        try:
+            out = _checked_output(result, len(vecs))
+        except ValueError as exc:
+            return f"{mn}: {exc}"
     bad = 0
     first = None
     for (a, b, cc_), got in zip(vecs, out):
@@ -187,6 +219,34 @@ def test_vmx_big_endian_lanes():
     assert not errors, f"{len(errors)}/{len(OPS)} ops wrong"
     print(f"  {len(OPS)} ops x {CASES_PER_OP} cases agree with the reference model")
 
+
+
+def test_generated_output_validation():
+    assert _checked_output(subprocess.CompletedProcess([], 0, "a b", ""), 2) == ["a", "b"]
+    for result in (
+        subprocess.CompletedProcess([], -11, "a b", "crash"),
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 0, "a", ""),
+        subprocess.CompletedProcess([], 0, "a b c", ""),
+    ):
+        try:
+            _checked_output(result, 2)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted invalid output: {result}")
+
+
+def test_native_vperm():
+    # CI sets this only after checking the execution host ISA. Require the
+    # actual native helper macro at compile time, not a silent scalar fallback.
+    mode = os.environ.get("PS3RECOMP_TEST_VMX_NATIVE_PERMUTE")
+    if not mode:
+        return
+    cc = shutil.which(os.environ.get("CC", "cc")) or shutil.which("clang") or shutil.which("gcc")
+    assert cc, "native vperm test needs a C compiler"
+    error = check_op(cc, "vperm", random.Random(214), native_mode=mode)
+    assert not error, error
+    print(f"  native {mode} generated vperm: {CASES_PER_OP} cases agree")
 
 
 def test_packed_integer_helpers():

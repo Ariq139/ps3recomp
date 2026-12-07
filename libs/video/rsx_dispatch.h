@@ -24,6 +24,7 @@
 #define PS3RECOMP_RSX_DISPATCH_H
 
 #include "ps3emu/ps3types.h"
+#include "rsx_vp_generation.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -132,6 +133,7 @@ typedef struct rsx_dispatch_sink {
 struct rsx_dispatch {
     u32 regs[RSX_DSP_NUM_REGS];       /* register file: regs[method >> 2]   */
     u32 vp[RSX_DSP_VP_WORDS];         /* transform (vertex) program words   */
+    rsx_vp_generation vp_generation; /* opt-in on the sole-writer draw engine */
     u32 constants[RSX_DSP_NUM_CONSTANTS][4]; /* vec4 f32 bit patterns       */
 
     rsx_dispatch_sink sink;

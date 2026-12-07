@@ -558,6 +558,22 @@ extern spu_drain_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
 
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
+#if defined(PS3RECOMP_SPU_DRAIN_FAST_RETURN) && PS3RECOMP_SPU_DRAIN_FAST_RETURN
+    /* Adapt upstream #888: the two normal-return exits below do not
+     * mutate the outer return PC or IRQ frame. Never skip the depth guard
+     * once its history-recording threshold is reached. */
+    const uint32_t limit = g_spu_depth_guard_limit;
+    if (__builtin_expect(g_spu_direct >= 0 && limit &&
+        ctx->host_depth < limit / 2u &&
+        (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK), 1)) {
+        void (*pending)(spu_context*) = g_spu_trampoline_fn;
+        if (!pending) return;
+        if (pending == spu_indirect_branch) {
+            g_spu_trampoline_fn = 0;
+            return;
+        }
+    }
+#endif
     if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
     spu_depth_guard_check(ctx);
     /* On the way out, the enclosing drain's return pc is the innermost one

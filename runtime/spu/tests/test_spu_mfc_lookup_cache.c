@@ -115,6 +115,45 @@ int main(void)
     spu_mfc_release(abandoned);
     CHECK(munmap(inaccessible, sizeof(spu_context)) == 0);
     CHECK(s_mfc_slots == NULL);
+    /* The new owner-local path, not just the old TLS registry cache.
+     * Do not reset/release a context until its execution owner stops. */
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    spu_context* owner=calloc(1,sizeof *owner); CHECK(owner != NULL);
+    spu_context_init(owner,0);
+    owner->spurs_job_services=1;
+    CHECK(spu_private_job_ls(owner));
+    mfc_engine* owned=mfc_for_owner(owner);
+    CHECK(owner->mfc_owner_identity==owner && owner->mfc_owner_engine==owned);
+    owned->tag_completed=0x87654321;
+    atomic_store(&cache_fixture_reads,0);
+    for(unsigned i=0;i<10000;i++) CHECK(mfc_for_owner(owner)==owned);
+    CHECK(atomic_load(&cache_fixture_reads)==0);
+    CHECK(owned->tag_completed==0x87654321);
+
+    struct cache_request owner_release={.ctx=owner,.action=1}; cache_join(&owner_release);
+    owned=mfc_for_owner(owner);
+    CHECK(owned->queue_count==0 && owned->tag_completed==0xFFFFFFFFu);
+    owned->tag_completed=0;
+    struct cache_request owner_forget={.ctx=owner,.action=2}; cache_join(&owner_forget);
+    owned=mfc_for_owner(owner);
+    CHECK(owned->tag_completed==0xFFFFFFFFu);
+
+    /* A copied context must not borrow an engine from its source. */
+    spu_context* copied=malloc(sizeof *copied); CHECK(copied != NULL);
+    memcpy(copied,owner,sizeof *copied);
+    copied->ls=copied->ls_store;
+    CHECK(spu_private_job_ls(copied));
+    mfc_engine* copy_engine=mfc_for_owner(copied);
+    CHECK(copy_engine!=owned && copied->mfc_owner_identity==copied);
+    spu_mfc_release(copied); free(copied);
+    spu_mfc_release(owner);
+    spu_context_init(owner,0);
+    CHECK(!owner->mfc_owner_identity && !owner->mfc_owner_engine);
+    owner->spurs_job_services=1;
+    CHECK(mfc_for_owner(owner)->tag_completed==0xFFFFFFFFu);
+    spu_mfc_release(owner); free(owner);
+    CHECK(s_mfc_slots==NULL);
+#endif
     /* Saturation must never wrap into a generation that can bless stale TLS.
      * Once saturated, even repeated live-owner hits take the locked path. */
     atomic_store(&s_mfc_cache_generation, UINT64_MAX - 1);

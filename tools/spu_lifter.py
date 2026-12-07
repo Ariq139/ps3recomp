@@ -51,7 +51,10 @@ import sys
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from register_regions import SPU_PURE_GPR, PureGprLine, promote_register_regions
+from register_regions import SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine, promote_register_regions
+from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
+from spu_const_shuffle import ShuffleFacts
+from spu_opt_flags import add_spu_optimization_arguments, apply_spu_optimization_arguments
 
 try:
     from spu_disasm import SPUInstruction, disassemble_spu, spu_decode, CHANNEL_NAMES
@@ -521,6 +524,13 @@ class SPULifter:
         self.branch_targets: set[int] = set()
         self.unsupported: dict[str, int] = {}
         self.trace = trace
+        self.float_regions = False
+        self.gpr_region_length = 8
+        self.fuse_mfc_setup = False
+        self.forward_private_ls = False
+        self.pair_fma = False
+        self.shuffle_image = b""
+        self.shuffle_image_base = 0
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
@@ -573,10 +583,15 @@ class SPULifter:
         # each merged chunk entry hands back to the drain when one is pending.
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
         last_insn = None
-        promote_gprs = os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1" and not self.trace
+        shuffle_facts = ShuffleFacts()
+        promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace
+        pure = SPU_PURE_GPR | (SPU_FLOAT_GPR if self.float_regions else frozenset())
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
                 continue
+            if (last_insn is None or last_insn.addr + 4 != insn.addr
+                    or insn.addr in internal or insn.addr in merged_starts):
+                shuffle_facts.clear()
             if insn.addr in internal or insn.addr in merged_starts:
                 func.body_lines.append(f"loc_{insn.addr:08X}:")
             if insn.addr in merged_starts:
@@ -585,11 +600,29 @@ class SPULifter:
                     f"{{ ctx->pc = {self._pc(insn.addr)}; g_spu_trampoline_fn = "
                     f"{self.prefix}spu_func_{insn.addr:08X}; return; }}")
             c = self._translate(insn, func)
+            if not self.trace:
+                c = shuffle_facts.rewrite(insn.mnemonic, c, SPU_PURE_GPR | SPU_FLOAT_GPR)
+                if insn.mnemonic in ("lqa", "lqr") and self.shuffle_image:
+                    # These bytes are a prediction, not an immutability proof.
+                    # The real LS read is still emitted and the consumed GPR
+                    # is checked at shufb, so overlays and writes cannot
+                    # invalidate the optimized result.
+                    ops = _ops(insn.operands)
+                    if len(ops) == 2:
+                        try:
+                            dest = _reg(ops[0])
+                            lsa = int(_imm(ops[1]),0) & 0x3fff0
+                            off = lsa - self.shuffle_image_base
+                            if 0 <= off <= len(self.shuffle_image)-16:
+                                shuffle_facts.remember_load(dest,self.shuffle_image[off:off+16])
+                        except (ValueError,IndexError,TypeError):
+                            pass
             if c:
                 if self.trace:
                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")
                 emitted = f"    {c}"
-                if promote_gprs and insn.mnemonic in SPU_PURE_GPR:
+                region = (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma) and not self.trace
+                if (promote_gprs and insn.mnemonic in pure) or (region and insn.mnemonic in REGION_MNEMONICS):
                     emitted = PureGprLine(emitted, "spu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
@@ -1173,8 +1206,12 @@ class SPULifter:
         for f in self.functions:
             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
             body = f.body_lines
-            if os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1" and not self.trace:
-                body = promote_register_regions(body, "spu")
+            if not self.trace and (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma):
+                body = optimize_spu_regions(body,dma=self.fuse_mfc_setup,
+                                            ls=self.forward_private_ls,pair=self.pair_fma)
+            if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:
+                body = promote_register_regions(body, "spu", float_regions=self.float_regions,
+                                                max_run=self.gpr_region_length)
             for b in body:
                 lines.append(b if b.endswith(":") else f"    {b}")
             lines.append("}")
@@ -1240,6 +1277,7 @@ def main() -> None:
                         "read from this ELF and the positional <input> arg "
                         "is ignored.")
     p.add_argument("--report", help="Write machine-readable generation diagnostics JSON")
+    add_spu_optimization_arguments(p)
     p.add_argument("--trace", action="store_true",
                    help="Emit spu_trace_pc/spu_trace_rt around each instruction "
                         "for §3 diff-vs-RPCS3 validation. Output goes to stderr "
@@ -1410,7 +1448,10 @@ def main() -> None:
     insns = disassemble_spu(data, base)
 
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
+    apply_spu_optimization_arguments(lifter, args)
     lifter.reloc = args.reloc
+    lifter.shuffle_image = data
+    lifter.shuffle_image_base = base
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "

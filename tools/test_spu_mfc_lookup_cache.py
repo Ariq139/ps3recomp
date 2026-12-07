@@ -8,7 +8,7 @@ root=Path(__file__).resolve().parents[1];spu=root/'runtime/spu'
 common=['spu_drain.c','spu_lockstep.c','spu_coherency.c','spu_workload.c','spurs_policy.c','spurs_job.c','spu_tsp_weak.c','spu_vm_pagemap.c','spurs_policy_blob_weak.c','spu_interp.c']
 with tempfile.TemporaryDirectory(prefix='spu-mfc-cache-') as tmp:
  exe=Path(tmp)/'cache'
- flags=['-std=gnu17','-O2','-UNDEBUG']
+ flags=['-std=gnu17','-O2','-UNDEBUG','-DPS3RECOMP_OPTIMIZE=1']
  if os.environ.get('GUARD_ALLOCATOR')=='1':flags+=['-DMFC_CACHE_GUARDED_ALLOCATOR']
  if os.environ.get('SANITIZERS'):flags+=['-fsanitize='+os.environ['SANITIZERS'],'-fno-sanitize-recover=all','-g']
  cmd=[os.environ.get('CC','cc'),*flags,'-I'+str(root/'include'),'-I'+str(spu),'-I'+str(root/'runtime/platform'),str(spu/'tests/test_spu_mfc_lookup_cache.c'),*[str(spu/c) for c in common],str(root/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(exe)]

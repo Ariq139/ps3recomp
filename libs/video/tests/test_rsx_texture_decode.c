@@ -13,9 +13,9 @@ extern void rsx_draw_engine_test_get_texture(u32, rsx_dsp_texture*);
 
 static void texture_decode_equivalence(void)
 {
-    static const u32 words[9] = {
+    static const u32 words[10] = {
         0x20000u, 0x0001A522u, 0x00030303u, 0x80000000u,
-        0xAAE4u, 0x02020000u, 0x00040004u, 0xFFFFFFFFu, 0x00100010u
+        0xAAE4u, 0x02020000u, 0x00040004u, 0xFFFFFFFFu, 0x00100010u, 0x2DC8u
     };
     rsx_dispatch oracle;
     rsx_dispatch_init(&oracle, NULL);
@@ -27,16 +27,18 @@ static void texture_decode_equivalence(void)
     CHECK(first == 16 && rsx_draw_engine_test_texture_decodes() == first,
           "unchanged draws do not repeat texture register decoding");
     for (u32 unit = 0; unit < 16; unit++) {
-        for (u32 w = 0; w < 9; w++) {
-            const u32 method = w < 8 ? 0x1A00u + unit * 32u + w * 4u : 0x1840u + unit * 4u;
+        for (u32 w = 0; w < 10; w++) {
+            const u32 method = w < 8 ? 0x1A00u + unit * 32u + w * 4u :
+                               w == 8 ? 0x1840u + unit * 4u : 0x0B00u + unit * 4u;
             /* First write a complete valid descriptor, then change every bit
              * independently at the same register addresses. Getter comparison
              * intentionally avoids interpreting malformed resources as images. */
             m(method, words[w]);
             rsx_dispatch_method(&oracle, method, words[w]);
         }
-        for (u32 w = 0; w < 9; w++) for (u32 bit = 0; bit < 32; bit++) {
-            const u32 method = w < 8 ? 0x1A00u + unit * 32u + w * 4u : 0x1840u + unit * 4u;
+        for (u32 w = 0; w < 10; w++) for (u32 bit = 0; bit < 32; bit++) {
+            const u32 method = w < 8 ? 0x1A00u + unit * 32u + w * 4u :
+                               w == 8 ? 0x1840u + unit * 4u : 0x0B00u + unit * 4u;
             const u32 value = words[w] ^ (1u << bit);
             /* Exercise normalization of the seven ordinary subchannel aliases. */
             m(method | ((bit % 7u) << 13), value);
@@ -58,7 +60,7 @@ static void texture_decode_equivalence(void)
             }
         }
     }
-    CHECK(1, "all nine words, every bit, all units and subchannel aliases match scalar decode");
+    CHECK(1, "all ten words, every bit, all units and subchannel aliases match scalar decode");
     const u64 before = rsx_draw_engine_test_texture_decodes();
     /* The descriptors are all populated. An identical write must preserve
      * reuse; changing unit 0 must leave unit 15 alone. */
@@ -74,9 +76,16 @@ static void texture_decode_equivalence(void)
     rsx_draw_engine_test_get_texture(0, &t);
     CHECK(t.wrap == 4u && rsx_draw_engine_test_texture_decodes() == before + 1,
           "changed unit is decoded exactly once");
+    m(0x0B3Cu, 0x12345678u);
+    rsx_draw_engine_test_get_texture(0, &t);
+    CHECK(rsx_draw_engine_test_texture_decodes() == before + 1,
+          "CONTROL2 write leaves other units reusable");
+    rsx_draw_engine_test_get_texture(15, &t);
+    CHECK(t.control2 == 0x12345678u && rsx_draw_engine_test_texture_decodes() == before + 2,
+          "CONTROL2 write invalidates precisely its unit");
     m(0xFA08, 9u); /* wider driver address, not unit 0's ordinary alias */
     rsx_draw_engine_test_get_texture(0, &t);
-    CHECK(t.wrap == 4u && rsx_draw_engine_test_texture_decodes() == before + 1,
+    CHECK(t.wrap == 4u && rsx_draw_engine_test_texture_decodes() == before + 2,
           "driver methods retain their wider address identity");
     engine_down();
     engine_up();

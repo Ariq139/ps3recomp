@@ -1147,6 +1147,22 @@ s32 cellAudioSetPortLevel(u32 portNum, float level)
     return CELL_OK;
 }
 
+#if AUDIO_MIX_SSE2
+/* Called under the audio mutex. Share the original opt-in and fallbacks
+ * across all three producer entry points. All writes still use vm_write_f32. */
+static int audio_add_simd_eligible(u32 src,u32 src_bytes,u32 dst,u32 dst_bytes)
+{
+    static int add_simd=-1;
+    if(add_simd<0) {
+        const char* e=getenv("AUDIO_ADD_DATA_SIMD");
+        add_simd=e && !strcmp(e,"1");
+    }
+    return add_simd && vm_base && audio_pcm_disjoint_ranges(src,src_bytes,dst,dst_bytes) &&
+        !(g_ww_lo<g_ww_hi && (u64)g_ww_lo<(u64)dst+dst_bytes && dst<g_ww_hi) &&
+        g_resv_store_active<=0 && !vm_block_reserved(dst,dst_bytes);
+}
+#endif
+
 /* Add one 256-frame chunk to a port's guest-visible ring. The audio thread
  * consumes `read_index`; this producer owns `write_index`. Input and output
  * float32 samples are big-endian guest data, so access them through the VM
@@ -1191,18 +1207,10 @@ s32 cellAudioAddData(u32 portNum, const float* data, u32 samples, float volume)
                              (u64)block * CELL_AUDIO_BLOCK_SAMPLES * channels * sizeof(float));
     u32 i = 0;
 #if AUDIO_MIX_SSE2
-    static int add_simd = -1;
-    if (add_simd < 0) {
-        const char* e = getenv("AUDIO_ADD_DATA_SIMD");
-        add_simd = e && !strcmp(e, "1");
-    }
     const u32 bytes = samples * channels * sizeof(float);
     /* Only disjoint, synchronized PCM buffers. The scalar write accessor
-     * still performs every reservation check and diagnostic hook, including
-     * a reservation newly established after this admission check. */
-    if (add_simd && vm_base && audio_pcm_disjoint(src_ea, dst_ea, bytes) &&
-        !(g_ww_lo < g_ww_hi && (u64)g_ww_lo < (u64)dst_ea + bytes && dst_ea < g_ww_hi) &&
-        g_resv_store_active <= 0 && !vm_block_reserved(dst_ea, bytes)) {
+     * still performs every reservation check and diagnostic hook. */
+    if (audio_add_simd_eligible(src_ea,bytes,dst_ea,bytes)) {
         for (; i + 4u <= samples * channels; i += 4u) {
             float mixed[4];
             audio_pcm_add4(mixed, vm_ptr8(src_ea + i*4u), vm_ptr8(dst_ea + i*4u), volume);
@@ -1264,7 +1272,30 @@ static s32 cell_audio_add_channel_layout(u32 portNum, const float* data,
     const u32 block = (u32)(port->write_index % block_count);
     const u32 dst_ea = (u32)(port->port_addr +
         (u64)block * CELL_AUDIO_BLOCK_SAMPLES * channels * sizeof(float));
-    for (u32 frame = 0; frame < samples; ++frame) {
+    u32 frame=0;
+#if AUDIO_MIX_SSE2
+    if(audio_add_simd_eligible(src_ea,samples*input_channels*4u,
+                               dst_ea,samples*channels*4u)) {
+        if(input_channels==2) {
+            for(;frame+1u<samples;frame+=2) {
+                const u32 s=src_ea+frame*8u, d=dst_ea+frame*channels*4u;
+                float mixed[4];
+                if(channels==2) audio_pcm_add4(mixed,vm_ptr8(s),vm_ptr8(d),volume);
+                else audio_pcm_add2x8(mixed,vm_ptr8(s),vm_ptr8(d),volume);
+                for(u32 j=0;j<4u;++j)
+                    vm_write_f32(d+(j/2u*channels+j%2u)*4u,mixed[j]);
+            }
+        } else {
+            for(;frame<samples;++frame) {
+                const u32 s=src_ea+frame*24u, d=dst_ea+frame*32u;
+                float mixed[6];
+                audio_pcm_add6x8(mixed,vm_ptr8(s),vm_ptr8(d),volume);
+                for(u32 j=0;j<6u;++j) vm_write_f32(d+j*4u,mixed[j]);
+            }
+        }
+    }
+#endif
+    for (; frame < samples; ++frame) {
         const u32 src_frame = src_ea + frame * input_channels * sizeof(float);
         const u32 dst_frame = dst_ea + frame * channels * sizeof(float);
         if (input_channels == 2) {

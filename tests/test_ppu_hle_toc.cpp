@@ -15,12 +15,14 @@ void ps3_hle_register(uint32_t,const char*,void*);
 void ps3_hle_register_ctx(uint32_t,const char*,void(*)(ppu_context*));
 extern const char* g_hle_inflight[64];
 void ps3_hle_call(uint32_t,ppu_context*);
+void ps3_hle_call_at(uint32_t,ppu_context*,uint32_t,uint32_t);
+static unsigned stamps, resolves, last_stamp;
 uint32_t prx_resolve_export(uint32_t) { return 0; }
 void ps3_indirect_call(ppu_context*) { std::abort(); }
 uint64_t ppu_guest_call(uint32_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) { std::abort(); }
-void ppu_prof_stamp(void*,unsigned) {}
+void ppu_prof_stamp(void*,unsigned pc) { ++stamps; last_stamp=pc; }
 void ppu_gcm_pump() {}
-uint32_t ppu_prof_resolve_host(void*) { return 0; }
+uint32_t ppu_prof_resolve_host(void*) { ++resolves; return 0xBEEFu; }
 void ps3_msf(const char*,...) {}
 uint32_t vm_read32(uint64_t a) { uint32_t x;std::memcpy(&x,vm_base+a,4);return __builtin_bswap32(x); }
 void vm_write32(uint64_t a,uint32_t x) { x=__builtin_bswap32(x);std::memcpy(vm_base+a,&x,4); }
@@ -83,6 +85,13 @@ int main() {
                 ok?"PASS":"FAIL");
         }
     }
+    // Direct known import caller bypasses resolver; legacy ABI retains it.
+    ppu_context c{}; c.gpr[1]=0x8000; c.gpr[2]=0x12345678; c.thread_id=1;
+    unsigned before=stamps, slow=resolves;
+    ps3_hle_call_at(0xF0010102,&c,0xABC0u,0xABCCu);
+    if (stamps!=before+1 || resolves!=slow || last_stamp!=0xABC0u) ++failures;
+    ps3_hle_call(0xF0010102,&c);
+    if (stamps!=before+2 || resolves!=slow+1 || last_stamp!=0xBEEFu) ++failures;
     std::printf("TOC guard: %u cases, %u failures\n",cases,failures);
     return failures?1:0;
 }

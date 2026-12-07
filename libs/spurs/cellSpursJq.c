@@ -15,6 +15,7 @@
 #include "ps3emu/ps3_ftrace.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <string.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -31,6 +32,7 @@
 #define JQ_WORKER_MAX 6
 #define CELL_SPURS_JQ_MAX_PORTS 64
 
+#include "jq_id_index.h"
 typedef struct JqImage JqImage;
 enum { JQ_FLAG_SYNC_JOB=1u, JQ_FLAG_EXCLUSIVE_JOB=2u, JQ_FLAG_NON_BLOCKING=4u };
 #define JQ_BARRIER_FLAGS (JQ_FLAG_SYNC_JOB | JQ_FLAG_EXCLUSIVE_JOB)
@@ -54,6 +56,9 @@ typedef struct {
     u32 completedIds[CELL_SPURS_JQ_MAX_JOBS];
     s32 completionCodes[CELL_SPURS_JQ_MAX_JOBS];
     u32 completedHead;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    JqIdIndex pending_ids,completed_ids;
+#endif
     /* Dense, unordered set of queued and executing jobs. Sequence and tag
      * serials, not array positions, define guest-visible ordering. */
     JqTask* pending[CELL_SPURS_JQ_MAX_JOBS];
@@ -88,7 +93,7 @@ static int jq_selective_wake(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char* e = getenv("SPURS_JQ_SELECTIVE_WAKE");
+        const char* e = ps3_opt_env("SPURS_JQ_SELECTIVE_WAKE");
         cached = e && !strcmp(e, "1");
     }
     return cached;
@@ -171,6 +176,12 @@ static int jq_requested_workers(void)
 }
 static s32 jq_status_for_id(const JqState* q, u32 id)
 {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    int slot=jq_id_find(&q->completed_ids,id);
+    if(slot==-1) return (s32)CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND;
+    if(slot>=0 && (u32)slot<CELL_SPURS_JQ_MAX_JOBS && q->completedIds[slot]==id)
+        return q->completionCodes[slot];
+#endif
     for (u32 i = 0; i < CELL_SPURS_JQ_MAX_JOBS; ++i)
         if (q->completedIds[i] == id) return q->completionCodes[i];
     return (s32)CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND;
@@ -183,6 +194,9 @@ static void jq_pending_insert(JqState* q, JqTask* t)
     assert(q->pending[q->jobCount] == NULL);
     t->pending_index = q->jobCount;
     q->pending[q->jobCount++] = t;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    jq_id_insert(&q->pending_ids,t->id,t->pending_index);
+#endif
 
     t->pending_prev = q->pending_tail;
     t->pending_next = NULL;
@@ -212,10 +226,17 @@ static void jq_pending_remove(JqState* q, JqTask* t)
     assert(q->pending[t->pending_index] == t);
     const u32 last = --q->jobCount;
     const u32 index = t->pending_index;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    jq_id_remove(&q->pending_ids,t->id,index);
+#endif
     if (index != last) {
         JqTask* moved = q->pending[last];
         q->pending[index] = moved;
         moved->pending_index = index;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        jq_id_remove(&q->pending_ids,moved->id,last);
+        jq_id_insert(&q->pending_ids,moved->id,index);
+#endif
     }
     q->pending[last] = NULL;
 
@@ -243,6 +264,11 @@ static void jq_pending_remove(JqState* q, JqTask* t)
 }
 static int jq_pending_id(const JqState* q, u32 id)
 {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    const int slot=jq_id_find(&q->pending_ids,id);
+    if(slot==-1) return 0;
+    if(slot>=0 && (u32)slot<q->jobCount && q->pending[slot]->id==id) return 1;
+#endif
     for (u32 i = 0; i < q->jobCount; ++i)
         if (q->pending[i]->id == id) return 1;
     return 0;
@@ -261,11 +287,23 @@ static int jq_pending_tag_before(u32 slot, u32 mask, const uint64_t target[32])
 }
 #include "jq_sync_snapshot.h"
 
+static int jq_completion_pending(uint32_t slot, uint32_t mask,
+                                 const uint64_t* target, uint32_t id)
+{
+    return id ? jq_pending_id(&s_queues[slot], id) :
+                jq_pending_tag_before(slot, mask, target);
+}
+#include "jq_completion_wait.h"
+
 /* Both sync and async completions use this path under the lock. */
 static void jq_finish_locked(JqTask* t, s32 status)
 {
     JqState* q = &s_queues[t->queue_slot];
     jq_pending_remove(q, t);
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    jq_id_remove(&q->completed_ids,q->completedIds[q->completedHead],q->completedHead);
+    jq_id_insert(&q->completed_ids,t->id,q->completedHead);
+#endif
     q->completedIds[q->completedHead] = t->id;
     q->completionCodes[q->completedHead] = status;
     q->completedHead = (q->completedHead + 1u) % CELL_SPURS_JQ_MAX_JOBS;
@@ -274,6 +312,7 @@ static void jq_finish_locked(JqTask* t, s32 status)
                               memory_order_release);
     atomic_fetch_sub_explicit(&s_active_job_dispatches, 1,
                               memory_order_acq_rel);
+    jq_notify_targeted(t->queue_slot, t->id, t->tag, t->tag_serial);
     jq_notify();
     /* Completion is recorded after publishing the state and notifying waiters.
      * Waiters still have to reacquire the pool lock before returning. */
@@ -291,7 +330,7 @@ static int jq_descriptor_recycle_enabled(void)
     static atomic_int cached;
     int mode = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!mode) {
-        const char* e = getenv("SPURS_JQ_DESCRIPTOR_RECYCLE");
+        const char* e = ps3_opt_env("SPURS_JQ_DESCRIPTOR_RECYCLE");
         mode = e && !strcmp(e, "1") ? 2 : 1;
         atomic_store_explicit(&cached, mode, memory_order_relaxed);
     }
@@ -315,7 +354,7 @@ static int jq_persist_images(void)
     static atomic_int cached;
     int on = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!on) {
-        const char* e = getenv("SPURS_JQ_PERSIST_IMAGES");
+        const char* e = ps3_opt_env("SPURS_JQ_PERSIST_IMAGES");
         on = e && !strcmp(e, "1") ? 2 : 1;
         atomic_store_explicit(&cached, on, memory_order_relaxed);
     }
@@ -327,7 +366,7 @@ static int jq_share_images(void)
     static atomic_int cached;
     int on = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!on) {
-        const char* e = getenv("SPURS_JQ_SHARE_IMAGES");
+        const char* e = ps3_opt_env("SPURS_JQ_SHARE_IMAGES");
         on = e && !strcmp(e, "1") ? 2 : 1;
         atomic_store_explicit(&cached, on, memory_order_relaxed);
     }
@@ -454,7 +493,7 @@ static int jq_shared_fingerprint_enabled(void)
     static atomic_int cached = ATOMIC_VAR_INIT(-1);
     int value = atomic_load_explicit(&cached, memory_order_acquire);
     if (value < 0) {
-        const char* e = getenv("SPURS_JQ_SHARED_FINGERPRINT");
+        const char* e = ps3_opt_env("SPURS_JQ_SHARED_FINGERPRINT");
         value = e && !strcmp(e, "1");
         atomic_store_explicit(&cached, value, memory_order_release);
     }
@@ -630,7 +669,7 @@ static void jq_wait_for_tag_mask(u32 slot, u32 mask)
                 }
             }
     }
-    while (jq_pending_tag_before(slot, mask, target)) jq_await();
+    jq_wait_completion_locked(slot, mask, target, 0);
     if (ft0) ps3_ft_span(PS3_FT_JQ_SYNC, host_tid, slot, mask, ft0, ps3_ft_now());
     jq_unlock();
 }
@@ -663,6 +702,7 @@ static int jq_create_state(u32 handle_ea, u32 max_jobs)
     if (slot < 0) slot = jq_alloc();
     if (slot >= 0 && !s_queues[slot].in_use) {
         JqState* q = &s_queues[slot];
+        jq_completion_generation_advance((u32)slot);
         memset(q, 0, sizeof(*q));
         q->in_use = q->accepting = 1;
         q->handle_ea = handle_ea;
@@ -834,6 +874,7 @@ s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
     jq_notify_producers();
     while (q->jobCount) jq_await();
     q->in_use = 0;
+    jq_completion_generation_advance(slot);
     if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
         ps3_ft_span(PS3_FT_JQ_LIFETIME, slot, jq_ea, 0, now, now); }
     for (int i = 0; i < CELL_SPURS_JQ_MAX_PORTS; ++i)
@@ -843,9 +884,9 @@ s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
     return CELL_OK;
 }
 
-/* A nonblocking rejection before snapshot changes the observation point
- * and error precedence (allocation/faults versus queue-full). Preserve the
- * original order. Measure the exact work already discarded instead. */
+/* Keep immutable descriptor/image preparation before admission to retain
+ * validation, allocation and guest-read error precedence. Nonblocking copy
+ * pushes can preflight before guest descriptor allocation. */
 typedef struct {
     uint64_t full, busy, aborted, binary_bytes, descriptor_bytes, guest_copy_bytes;
 } JqRejectProfile;
@@ -984,6 +1025,30 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
         async_copy = !setting || setting[0]!='0';
         atomic_store_explicit(&async_copy_enabled, async_copy, memory_order_release);
     }
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    if(copy_push && async_copy && (flags & JQ_FLAG_NON_BLOCKING)) {
+        /* Linearize a provably rejected nonblocking attempt under the mutex.
+         * All accepted attempts still use the original admission path. */
+        jq_lock();
+        JqState* pre=&s_queues[slot];
+        s32 rejected=CELL_OK;
+        if(pre->in_use && pre->accepting &&
+           (pre->jobCount>=pre->maxJobs || pre->jobCount>=CELL_SPURS_JQ_MAX_JOBS))
+            rejected=(s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
+        else if(pre->in_use && pre->accepting && pre->copy_sync_active)
+            rejected=(s32)CELL_SPURS_JQ_ERROR_BUSY;
+        /* With outstanding jobs, descriptor-allocation failure could force
+         * a synchronous copy and yield BUSY before shutdown's ABORT.
+         * Defer that ambiguous case to the original admission path. */
+        else if(!pre->in_use || !pre->accepting ||
+                (!pre->jobCount &&
+                 atomic_load_explicit(&s_queue_shutdown_requested,memory_order_acquire)))
+            rejected=(s32)CELL_SPURS_JQ_ERROR_ABORT;
+        if(rejected!=CELL_OK) jq_note_rejected_locked(t,flags,rejected);
+        jq_unlock();
+        if(rejected!=CELL_OK) { jq_free_task(t); return rejected; }
+    }
+#endif
     if (copy_push && async_copy) {
         const uint64_t alloc0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         u32 copied_ea = 0;
@@ -1209,8 +1274,9 @@ s32 cellSpursJobQueueWait(CellSpursJobQueue* jq, CellSpursJobId id)
     jq_lock();
     JqState* q = &s_queues[slot];
     if (!q->in_use) { jq_unlock(); return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT; }
-    while (jq_pending_id(q, id)) jq_await();
-    s32 result = jq_status_for_id(q, id);
+    const int same_queue = jq_wait_completion_locked(slot, 0, NULL, id);
+    s32 result = same_queue ? jq_status_for_id(q, id)
+                            : (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
     jq_unlock();
     return result;
 }

@@ -20,11 +20,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Options
 # ---------------------------------------------------------------------------
 option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
-option(PS3RECOMP_SPU_LOCKLINE_SRW "Use a native parking lock for Windows SPU coherency" OFF)
-option(PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX
-    "Mix full SPU lookup keys before selecting cache buckets (experimental)" OFF)
-option(PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE
-    "Retain colliding SPU registry cache entries in a victim table" OFF)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PS3RecompOptimization.cmake")
+ps3recomp_resolve_runtime_optimizations()
 
 # cellFiber switches host contexts with Windows fibers on Windows and the
 # ucontext routines everywhere else. Apple arm64 has a third, opt-in option: a
@@ -160,6 +157,16 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+# Share the existing opt-in profile with generated PPU/SPU code and runtime.
+if(PS3RECOMP_OPTIMIZE)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_OPTIMIZE=1)
+endif()
+if(PS3RECOMP_SPU_DRAIN_FAST_RETURN)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPU_DRAIN_FAST_RETURN=1)
+endif()
+if(PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK=1)
+endif()
 if(PS3RECOMP_SPU_LOCKLINE_SRW)
     if(NOT WIN32)
         message(FATAL_ERROR "PS3RECOMP_SPU_LOCKLINE_SRW requires Windows")
@@ -182,9 +189,30 @@ target_include_directories(ps3recomp_runtime PUBLIC
 )
 
 # VMX helpers are inline in the generated PPU code and runtime consumers.
-option(PS3RECOMP_PPU_VMX_SSE2 "Enable experimental native integer VMX SSE2" OFF)
 if(PS3RECOMP_PPU_VMX_SSE2)
     target_compile_definitions(ps3recomp_runtime PUBLIC PPU_VMX_ENABLE_SSE2=1)
+endif()
+if(PS3RECOMP_PPU_VMX_NATIVE_PERMUTE)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PPU_VMX_ENABLE_NATIVE_PERMUTE=1)
+endif()
+
+# Compile the optional D3D12 GPU-upload feature when the SDK exposes the
+# official typed interface. No new SDK requirement; activation is runtime
+# opt-in even on recent headers.
+if(WIN32 AND PS3RECOMP_D3D12_GPU_UPLOAD)
+    include(CheckCSourceCompiles)
+    check_c_source_compiles("
+        #include <windows.h>
+        #include <d3d12.h>
+        int main(void) {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS16 o = {0};
+            D3D12_FEATURE f = D3D12_FEATURE_D3D12_OPTIONS16;
+            D3D12_HEAP_TYPE t = D3D12_HEAP_TYPE_GPU_UPLOAD;
+            return (int)o.GPUUploadHeapSupported + (int)f + (int)t;
+        }" PS3RECOMP_HAS_D3D12_GPU_UPLOAD_SDK)
+    if(PS3RECOMP_HAS_D3D12_GPU_UPLOAD_SDK)
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_D3D12_GPU_UPLOAD=1)
+    endif()
 endif()
 
 # HLE modules include their own headers
@@ -204,7 +232,6 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-option(PS3RECOMP_AUDIO_SSE2_MIX "Enable experimental constant-gain stereo SSE2 mixer" OFF)
 if(PS3RECOMP_AUDIO_SSE2_MIX)
     target_compile_definitions(ps3recomp_runtime PRIVATE AUDIO_ENABLE_SSE2_MIX=1)
 endif()
@@ -1020,6 +1047,52 @@ if(PS3RECOMP_BUILD_TESTS)
         target_link_libraries(test_vmx_fmaf PRIVATE m)
     endif()
     add_test(NAME vmx_fmaf COMMAND test_vmx_fmaf)
+    add_executable(test_vmx_msum tests/test_vmx_msum.c)
+    target_compile_options(test_vmx_msum PRIVATE -UNDEBUG)
+    add_test(NAME vmx_msum COMMAND test_vmx_msum)
+    add_executable(test_vmx_msum_scalar tests/test_vmx_msum.c)
+    target_compile_definitions(test_vmx_msum_scalar PRIVATE PPU_VMX_FORCE_SCALAR=1)
+    target_compile_options(test_vmx_msum_scalar PRIVATE -UNDEBUG)
+    add_test(NAME vmx_msum_scalar COMMAND test_vmx_msum_scalar)
+    add_executable(test_vmx_msum_sat tests/test_vmx_msum_sat.c)
+    target_compile_options(test_vmx_msum_sat PRIVATE -UNDEBUG)
+    add_test(NAME vmx_msum_sat COMMAND test_vmx_msum_sat)
+    add_executable(test_vmx_msum_sat_scalar tests/test_vmx_msum_sat.c)
+    target_compile_definitions(test_vmx_msum_sat_scalar PRIVATE PPU_VMX_FORCE_SCALAR=1)
+    target_compile_options(test_vmx_msum_sat_scalar PRIVATE -UNDEBUG)
+    add_test(NAME vmx_msum_sat_scalar COMMAND test_vmx_msum_sat_scalar)
+    add_executable(test_ppu_paged_registry tests/test_ppu_paged_registry.cpp)
+    target_compile_options(test_ppu_paged_registry PRIVATE -UNDEBUG)
+    add_test(NAME ppu_paged_registry COMMAND test_ppu_paged_registry)
+    add_executable(test_jq_id_index tests/test_jq_id_index.c)
+    target_compile_options(test_jq_id_index PRIVATE -UNDEBUG)
+    add_test(NAME jq_id_index COMMAND test_jq_id_index)
+    add_executable(test_rsx_texture_registry tests/test_rsx_texture_registry.c)
+    if(MSVC)
+        target_compile_options(test_rsx_texture_registry PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_texture_registry PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_texture_registry COMMAND test_rsx_texture_registry)
+    add_executable(test_audio_channel_simd tests/test_audio_channel_simd.c)
+    if(MSVC)
+        target_compile_options(test_audio_channel_simd PRIVATE /UNDEBUG /fp:strict)
+    else()
+        target_compile_options(test_audio_channel_simd PRIVATE -UNDEBUG -ffp-contract=off)
+    endif()
+    add_test(NAME audio_channel_simd COMMAND test_audio_channel_simd)
+    add_executable(test_spu_const_shuffle tests/test_spu_const_shuffle.c)
+    target_compile_options(test_spu_const_shuffle PRIVATE -UNDEBUG)
+    if(PS3RECOMP_HAS_MSSE41)
+        target_compile_options(test_spu_const_shuffle PRIVATE -msse4.1)
+    endif()
+    if(NOT WIN32)
+        target_link_libraries(test_spu_const_shuffle PRIVATE m)
+    endif()
+    add_test(NAME spu_const_shuffle COMMAND test_spu_const_shuffle)
+    add_executable(test_rsx_vp_generation tests/test_rsx_vp_generation.c)
+    target_compile_options(test_rsx_vp_generation PRIVATE -UNDEBUG)
+    add_test(NAME rsx_vp_generation COMMAND test_rsx_vp_generation)
     set_tests_properties(vmx_fmaf PROPERTIES TIMEOUT 120)
 
     # Current colors are explicit shader inputs even when they equal the
@@ -1049,6 +1122,21 @@ if(PS3RECOMP_BUILD_TESTS)
 
     find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME spu_const_shuffle_proof
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_const_shuffle.py")
+        add_test(NAME sys_event_flag_targeted
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sys_event_flag_targeted.py")
+        set_tests_properties(sys_event_flag_targeted PROPERTIES TIMEOUT 240)
+        if(NOT WIN32)
+            add_test(NAME rsx_texture_decode_profiles
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_rsx_texture_decode.py")
+            set_tests_properties(rsx_texture_decode_profiles PROPERTIES TIMEOUT 300)
+            add_test(NAME spu_mfc_owner_lookup
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_mfc_lookup_cache.py")
+            set_tests_properties(spu_mfc_owner_lookup PROPERTIES TIMEOUT 300)
+        endif()
+        add_test(NAME ppu_static_callsites
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_static_callsites.py")
         add_test(NAME ppu_hle_toc
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_hle_toc.py")

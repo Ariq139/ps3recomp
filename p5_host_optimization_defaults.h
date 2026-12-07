@@ -3,10 +3,12 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include "include/ps3emu/ps3_opt_env.h"
 
 static inline void p5_set_env_default(const char* name, const char* value)
 {
-    if (getenv(name)) return;
+    /* Explicit group values must take precedence over title defaults. */
+    if (ps3_opt_env(name)) return;
 #ifdef _WIN32
     if (_putenv_s(name, value) != 0)
 #else
@@ -17,7 +19,7 @@ static inline void p5_set_env_default(const char* name, const char* value)
 
 static inline const char* p5_env_value(const char* name)
 {
-    const char* value = getenv(name);
+    const char* value = ps3_opt_env(name);
     return value ? value : "unset";
 }
 

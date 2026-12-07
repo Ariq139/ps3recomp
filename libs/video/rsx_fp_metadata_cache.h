@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/ps3_opt_env.h"
 
 #define RSX_FP_METADATA_BYTES 4096u
 /* Every constant follows a 16-byte instruction, so at most 128 payloads
@@ -16,6 +17,10 @@
 typedef struct {
     const u8* source;
     u32 bytes, hash, units;
+    /* Derived metadata survives a validated constant-payload refresh. */
+    rsx_fp_texture_usage usage;
+    int usage_state, structural_valid;
+    u64 structural_seed, structural_hash;
     u8 snapshot[RSX_FP_METADATA_BYTES];
     u32 offsets[RSX_FP_METADATA_OFFSETS];
     /* A bounded 4 KiB program cannot contain 2048 vec4s. Keeping only
@@ -98,19 +103,19 @@ static inline void rsx_fp_metadata_decode_dirty(rsx_fp_metadata_cache* cache,
     e->dirty_count = 0;
 }
 
-static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* cache,
+static rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* cache,
     const u8* code, int need_constants)
 {
     if (!code) return NULL;
     static int associative = -1, partial_refresh = -1, lazy_constants = -1, indexed_dirty = -1;
     if (associative < 0) {
-        const char* mode = getenv("RSX_FP_METADATA_ASSOC");
+        const char* mode = ps3_opt_env("RSX_FP_METADATA_ASSOC");
         associative = mode && !strcmp(mode, "1");
-        mode = getenv("RSX_FP_METADATA_PARTIAL_REFRESH");
+        mode = ps3_opt_env("RSX_FP_METADATA_PARTIAL_REFRESH");
         partial_refresh = mode && !strcmp(mode, "1");
-        mode = getenv("RSX_FP_METADATA_LAZY_CONSTANTS");
+        mode = ps3_opt_env("RSX_FP_METADATA_LAZY_CONSTANTS");
         lazy_constants = mode && !strcmp(mode, "1");
-        mode = getenv("RSX_FP_METADATA_DIRTY_MASK");
+        mode = ps3_opt_env("RSX_FP_METADATA_DIRTY_MASK");
         indexed_dirty = mode && !strcmp(mode, "1");
     }
     const int decode_now = need_constants || !lazy_constants;
@@ -163,6 +168,7 @@ static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* ca
         &units, offsets, RSX_FP_METADATA_OFFSETS, &count);
     if (captured_bytes != bytes || count > RSX_FP_METADATA_OFFSETS) return NULL;
     e->source = code; e->bytes = bytes; e->hash = hash; e->units = units;
+    e->usage_state=0; e->structural_valid=0;
     e->constants.count = count;
     memcpy(e->offsets, offsets, count * sizeof(offsets[0]));
     memcpy(e->snapshot, captured, bytes);
@@ -170,6 +176,25 @@ static const rsx_fp_metadata* rsx_fp_metadata_get_impl(rsx_fp_metadata_cache* ca
     if (decode_now) rsx_fp_metadata_decode_dirty(cache, e, indexed_dirty);
     else if (count) ++cache->deferred_refreshes;
     return e;
+}
+
+/* Retain the exact seeded 64-bit hash, rather than substituting a
+ * different hash or treating a hash match as proof of code identity. */
+static inline int rsx_fp_metadata_usage(rsx_fp_metadata* e,rsx_fp_texture_usage* out)
+{
+    if(!e->usage_state)
+        e->usage_state=rsx_fp_analyze_texture_usage(e->snapshot,e->bytes,&e->usage)?2:1;
+    *out=e->usage;
+    return e->usage_state==2;
+}
+static inline u64 rsx_fp_metadata_structural(rsx_fp_metadata* e,u64 seed)
+{
+    if(!e->structural_valid || e->structural_seed!=seed) {
+        e->structural_hash=rsx_fp_structural_hash(e->snapshot,e->bytes,seed);
+        e->structural_seed=seed;
+        e->structural_valid=1;
+    }
+    return e->structural_hash;
 }
 
 static inline const rsx_fp_metadata* rsx_fp_metadata_get(rsx_fp_metadata_cache* cache,

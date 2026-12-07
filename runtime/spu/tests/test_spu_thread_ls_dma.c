@@ -91,6 +91,88 @@ void spu_thread_publish_ctx(uint32_t tid, void* ctx) { (void)tid; (void)ctx; }
 int main(void)
 {
     printf("SPU thread local-store DMA window\n");
+    /* Actual coherence watch path: a write before park must not be lost;
+     * disarming removes the callback before stack storage is reused. */
+    CHECK(spu_dma_poll_range(0x10000,0x200,16,MFC_GET_CMD));
+    CHECK(!spu_dma_poll_range(0x1007f,0x20f,2,MFC_GET_CMD));
+    CHECK(!spu_dma_poll_range(0x10000,0x200,16,MFC_GETL_CMD));
+    CHECK(!spu_dma_poll_range(0xf0000000,0x200,16,MFC_GET_CMD));
+    CHECK(!spu_dma_poll_range(0x100000000ull,0x200,16,MFC_GET_CMD));
+    CHECK(!spu_dma_poll_range(0x10000,0x40000,16,MFC_GET_CMD));
+    spu_coh_watch watch;
+    uint32_t fired=0,expected=0;
+    spu_dma_poll_arm(&watch,0x10000,&fired);
+    spu_lockline_lock();
+    spu_coh_notify_write(0x10080);
+    spu_lockline_unlock();
+    CHECK(__atomic_load_n(&fired,__ATOMIC_ACQUIRE)==0);
+    spu_lockline_lock();
+    spu_coh_notify_write(0x10004);
+    spu_lockline_unlock();
+    CHECK(__atomic_load_n(&fired,__ATOMIC_ACQUIRE)==1);
+    CHECK(WaitOnAddress(&fired,&expected,sizeof(fired),1));
+    spu_dma_poll_disarm(&watch);
+    __atomic_store_n(&fired,0,__ATOMIC_RELAXED);
+    spu_lockline_lock();
+    spu_coh_notify_write(0x10004);
+    spu_lockline_unlock();
+    CHECK(__atomic_load_n(&fired,__ATOMIC_ACQUIRE)==0);
+
+    {
+        static spu_context job;
+        extern uint8_t g_vm_page_bitmap[65536/8];
+        spu_context_init(&job,0);
+        job.image_id=0x5009;
+        job.spurs_job_services=1;
+        g_vm_page_bitmap[0x10000u>>19] |= 1u << ((0x10000u>>16)&7u);
+        for (unsigned i=0;i<64;++i) guest_memory[0x10100+i]=(uint8_t)(i*31u+7u);
+        CHECK(mfc_do_transfer(&job,0x300,0x10100,64,MFC_GET_CMD)==0);
+        CHECK(!memcmp(job.ls+0x300,guest_memory+0x10100,64));
+        memset(job.ls+0x300,0x6a,64);
+        CHECK(mfc_do_transfer(&job,0x300,0x10200,64,MFC_PUT_CMD)==0);
+        CHECK(!memcmp(job.ls+0x300,guest_memory+0x10200,64));
+        CHECK(!mfc_try_fast_transfer(&job,0x301,0x10100,64,MFC_GET_CMD));
+        CHECK(!mfc_try_fast_transfer(&job,0x300,0xf0000000u,64,MFC_GET_CMD));
+        CHECK(!mfc_try_fast_transfer(&job,0x300,0x10100,64,MFC_GETL_CMD));
+        const char* fast=getenv("SPU_DMA_FAST_IMAGE");
+        CHECK(mfc_try_fast_transfer(&job,0x300,0x10100,64,MFC_GET_CMD)==(fast && !strcmp(fast,"0x5009")));
+
+        /* Three contiguous elements, preserving each original entry's size.
+         * Compare the actual list dispatcher, not only the pure planner. */
+        spu_ls_write32(&job,0x1000,16); spu_ls_write32(&job,0x1004,0x10100);
+        spu_ls_write32(&job,0x1008,32); spu_ls_write32(&job,0x100c,0x10110);
+        spu_ls_write32(&job,0x1010,16); spu_ls_write32(&job,0x1014,0x10130);
+        uint32_t next=0;
+        const char* list=getenv("SPU_DMA_LIST_RUNS");
+        const int enabled=fast && !strcmp(fast,"0x5009") && (!list || !strcmp(list,"1"));
+        CHECK(mfc_try_list_get_run(&job,0x1000,3,0x400,0,MFC_GET_CMD,&next)==(enabled?3u:0u));
+        if (enabled) {
+            CHECK(next==0x440);
+            CHECK(!memcmp(job.ls+0x400,guest_memory+0x10100,64));
+        }
+        memset(job.ls+0x400,0,64);
+        CHECK(mfc_run_list(&job,0x1000,3,0x400,0,MFC_GET_CMD,2)==0);
+        CHECK(!memcmp(job.ls+0x400,guest_memory+0x10100,64));
+        CHECK(!mfc_try_list_get_run(&job,0x1000,3,0x1000,0,MFC_GET_CMD,&next));
+        CHECK(!mfc_try_list_get_run(&job,0x1000,3,0x400,0,MFC_PUT_CMD,&next));
+        CHECK(!mfc_try_list_get_run(&job,0x1000,3,0x400,1ull<<32,MFC_GET_CMD,&next));
+        /* Stalled list retains the parked cursor and reads edited descriptors
+         * only after acknowledgement, on both scalar and run paths. */
+        spu_ls_write32(&job,0x1010,0x80000010u);
+        spu_ls_write32(&job,0x1018,16); spu_ls_write32(&job,0x101c,0x10100);
+        memset(job.ls+0x500,0,80);
+        CHECK(mfc_run_list(&job,0x1000,4,0x500,0,MFC_GET_CMD,2)==0);
+        CHECK(job.list_stall_mask & (1u<<2));
+        CHECK(job.list_stall_elem_lsa[2]==0x1018 && job.list_stall_remaining[2]==1);
+        CHECK(job.list_stall_dest_lsa[2]==0x540);
+        CHECK(!memcmp(job.ls+0x500,guest_memory+0x10100,64));
+        spu_ls_write32(&job,0x101c,0x10120);
+        mfc_engine list_engine;
+        mfc_engine_init(&list_engine);
+        CHECK(mfc_list_stall_ack(&list_engine,&job,2)==0);
+        CHECK(!(job.list_stall_mask & (1u<<2)) && (list_engine.tag_completed & (1u<<2)));
+        CHECK(!memcmp(job.ls+0x540,guest_memory+0x10120,16));
+    }
 
     spu_run_policy_module(spu0_entry, 1, k_pm, sizeof k_pm, 0, 0, SPURS_EA, 0);
     spu_run_policy_module(spu1_entry, 1, k_pm, sizeof k_pm, 0, 0, SPURS_EA, 1);

@@ -23,6 +23,7 @@
 
 #include "ps3emu/ps3types.h"
 #include "ps3emu/error_codes.h"
+#include "rsx_vp_generation.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -486,6 +487,7 @@ typedef struct rsx_state {
     u32 vp_ucode_write;       /* byte write cursor (from SET_TRANSFORM_PROGRAM_LOAD) */
     u32 vp_ucode_bytes;       /* highest byte written + 1 */
     int vp_dirty;             /* program changed since last translate */
+    rsx_vp_generation vp_generation; /* zero epoch unless sole writer opted in */
 
     /* Dirty flags for incremental state updates */
     int surface_dirty;

@@ -51,6 +51,36 @@ static inline void spu_coh_bitmap_mark_bit(unsigned char* byte, unsigned char bi
  * publishes it on the first reservation and only ever sets bits. */
 SPU_COH_SHARED const unsigned char* g_spu_coh_bits = 0;
 
+/* One summary bit per 64 leaf bytes (64 KiB of guest memory).
+ * The optional summary is permanently paired with its owning bitmap.
+ * Fixtures or other bitmap publishers without a summary use the old scan.
+ * All writes are byte-sized atomics, just as for the leaves. */
+#define SPU_COH_SUMMARY_SHIFT 6u
+#define SPU_COH_SUMMARY_BYTES (1u << (32 - SPU_COH_LINE_SHIFT - 3 - SPU_COH_SUMMARY_SHIFT - 3))
+typedef struct spu_coh_summary {
+    const unsigned char* owner;
+    unsigned char groups[SPU_COH_SUMMARY_BYTES];
+} spu_coh_summary;
+SPU_COH_SHARED const spu_coh_summary* g_spu_coh_summary = 0;
+
+/* Summary BEFORE leaf: a concurrent scan may inspect an empty group, but
+ * may never skip a group whose leaf publication it has synchronized with.
+ * Both levels are monotonic for the lifetime of a published bitmap. */
+static inline void spu_coh_bitmap_mark_indexed(unsigned char* bitmap,
+                                               spu_coh_summary* summary,
+                                               uint32_t line)
+{
+    const uint32_t b = line >> 3;
+    const unsigned char bit = (unsigned char)(1u << (line & 7u));
+    if (__atomic_load_n(&bitmap[b], __ATOMIC_RELAXED) & bit) return;
+    if (summary) {
+        const uint32_t group = b >> SPU_COH_SUMMARY_SHIFT;
+        spu_coh_bitmap_mark_bit(&summary->groups[group >> 3],
+                                 (unsigned char)(1u << (group & 7u)));
+    }
+    spu_coh_bitmap_mark_bit(&bitmap[b], bit);
+}
+
 static inline int spu_coh_line_reserved(uint32_t addr)
 {
     const unsigned char* bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_ACQUIRE);
@@ -73,12 +103,39 @@ static inline uint32_t spu_coh_next_reserved(uint32_t first, uint32_t last)
     const uint32_t lo = first >> SPU_COH_LINE_SHIFT;
     const uint32_t hi = last >> SPU_COH_LINE_SHIFT;
     const uint32_t b0 = lo >> 3, b1 = hi >> 3;
-    for (uint32_t b = b0; b <= b1; ++b) {
-        unsigned marked = __atomic_load_n(&bits[b], __ATOMIC_ACQUIRE);
-        if (b == b0) marked &= 0xFFu << (lo & 7u);
-        if (b == b1) marked &= 0xFFu >> (7u - (hi & 7u));
-        if (marked)
-            return ((b << 3) + (uint32_t)__builtin_ctz(marked)) << SPU_COH_LINE_SHIFT;
+    const spu_coh_summary* summary = __atomic_load_n(&g_spu_coh_summary, __ATOMIC_ACQUIRE);
+    if (!summary || summary->owner != bits) {
+        for (uint32_t b = b0; b <= b1; ++b) {
+            unsigned marked = __atomic_load_n(&bits[b], __ATOMIC_ACQUIRE);
+            if (b == b0) marked &= 0xFFu << (lo & 7u);
+            if (b == b1) marked &= 0xFFu >> (7u - (hi & 7u));
+            if (marked)
+                return ((b << 3) + (uint32_t)__builtin_ctz(marked)) << SPU_COH_LINE_SHIFT;
+        }
+        return UINT32_MAX;
+    }
+    uint32_t b = b0;
+    while (b <= b1) {
+        const uint32_t group = b >> SPU_COH_SUMMARY_SHIFT;
+        const uint32_t summary_byte = group >> 3;
+        const unsigned marked_groups =
+            (unsigned)__atomic_load_n(&summary->groups[summary_byte], __ATOMIC_ACQUIRE) &
+            (0xFFu << (group & 7u));
+        if (!marked_groups) {
+            b = (summary_byte + 1u) << (SPU_COH_SUMMARY_SHIFT + 3u);
+            continue;
+        }
+        const uint32_t next_group = (summary_byte << 3) + (uint32_t)__builtin_ctz(marked_groups);
+        const uint32_t group_start = next_group << SPU_COH_SUMMARY_SHIFT;
+        if (b < group_start) b = group_start;
+        const uint32_t group_end = group_start + (1u << SPU_COH_SUMMARY_SHIFT);
+        for (; b < group_end && b <= b1; ++b) {
+            unsigned marked = __atomic_load_n(&bits[b], __ATOMIC_ACQUIRE);
+            if (b == b0) marked &= 0xFFu << (lo & 7u);
+            if (b == b1) marked &= 0xFFu >> (7u - (hi & 7u));
+            if (marked)
+                return ((b << 3) + (uint32_t)__builtin_ctz(marked)) << SPU_COH_LINE_SHIFT;
+        }
     }
     return UINT32_MAX;
 }

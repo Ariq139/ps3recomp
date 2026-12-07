@@ -276,6 +276,32 @@ static void depth_probe(spu_context* c)
     }
     CHECK(0); /* The real depth guard must halt before the probe returns. */
 }
+/* Run the actual header guard in both build configurations. Keep the
+ * fixture's global gates unchanged after the checks. */
+static void private_ls_forward_guard(void)
+{
+    spu_context* c=make_context(0x5009);
+    const int saved_r=g_spu_ls_rdiag, saved_w=g_spu_ls_wdiag;
+    c->spurs_job_services=1;
+    g_spu_ls_rdiag=g_spu_ls_wdiag=-1;
+    CHECK(spu_ls_forward_allowed(c)==!SPU_LS_PROBES);
+    CHECK(g_spu_ls_rdiag==-1 && g_spu_ls_wdiag==-1);
+    g_spu_ls_rdiag=g_spu_ls_wdiag=0;
+    CHECK(spu_ls_forward_allowed(c));
+    g_spu_ls_rdiag=1;
+    CHECK(spu_ls_forward_allowed(c)==!SPU_LS_PROBES);
+    g_spu_ls_rdiag=0;g_spu_ls_wdiag=1;
+    CHECK(spu_ls_forward_allowed(c)==!SPU_LS_PROBES);
+    g_spu_ls_wdiag=0;
+    c->int_enable=1;CHECK(!spu_ls_forward_allowed(c));c->int_enable=0;
+    c->policy_mode=1;CHECK(!spu_ls_forward_allowed(c));c->policy_mode=0;
+    c->spu_group_id=1;CHECK(!spu_ls_forward_allowed(c));c->spu_group_id=0;
+    c->spurs_job_services=0;CHECK(!spu_ls_forward_allowed(c));c->spurs_job_services=1;
+    c->ls=NULL;CHECK(!spu_ls_forward_allowed(c));c->ls=c->ls_store;
+    g_spu_ls_rdiag=saved_r;g_spu_ls_wdiag=saved_w;
+    release_context(c);
+}
+
 int main(int argc,char** argv)
 {
     if (argc==2 && !strncmp(argv[1],"depth",5)) {
@@ -285,6 +311,7 @@ int main(int argc,char** argv)
         printf("DEPTH passed=%d failed=%d\n",g_pass,g_fail);return g_fail?1:0;
     }
     if (argc==2 && !strcmp(argv[1],"lockstep")) return armed_lockstep();
+    private_ls_forward_guard();
     spu_begin_image(904);spu_register_function(0x8000,irq_handler);
     spu_register_function(0x4104,irq_resume);spu_begin_image(905);
     spu_register_function(0x5004,reset_target);spu_begin_image(0);

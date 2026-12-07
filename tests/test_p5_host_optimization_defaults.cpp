@@ -94,5 +94,21 @@ int main()
     if (set_value("RSX_RAW_UPLOAD_CACHE_SLOTS", "32")) return 7;
     p5_set_host_optimization_defaults();
     if (std::strcmp(p5_env_value("RSX_RAW_UPLOAD_CACHE_SLOTS"), "32")) return 8;
+    /* A group is a default for its members, not a new environment mutation.
+     * The P5 runner must neither override it nor synthesize legacy variables. */
+    if (set_value("RSX_RAW_INDEX_SIMD", nullptr) ||
+        set_value("RSX_RAW_PRIMITIVE_SIMD", nullptr) ||
+        set_value("RSX_VERTEX_SIMD", "0") ||
+        set_value("SPURS_JQ_SHARE_IMAGES", nullptr) ||
+        set_value("SPURS_JQ_IMAGE_CACHE", "1")) return 9;
+    p5_set_host_optimization_defaults();
+    if (getenv("RSX_RAW_INDEX_SIMD") || getenv("RSX_RAW_PRIMITIVE_SIMD") ||
+        getenv("SPURS_JQ_SHARE_IMAGES")) return 10;
+    if (std::strcmp(p5_env_value("RSX_RAW_INDEX_SIMD"), "0") ||
+        std::strcmp(p5_env_value("RSX_RAW_PRIMITIVE_SIMD"), "0") ||
+        std::strcmp(p5_env_value("SPURS_JQ_SHARE_IMAGES"), "1")) return 11;
+    if (set_value("RSX_RAW_INDEX_SIMD", "1")) return 12;
+    p5_set_host_optimization_defaults();
+    if (std::strcmp(p5_env_value("RSX_RAW_INDEX_SIMD"), "1")) return 13;
     return 0;
 }

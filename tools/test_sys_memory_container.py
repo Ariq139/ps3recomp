@@ -11,6 +11,18 @@ def main():
  with tempfile.TemporaryDirectory(prefix='ps3-memory-container-') as tmp:
   exe=Path(tmp)/'fixture'
   subprocess.run([os.environ.get('CC','cc'),'-std=gnu17','-O1','-UNDEBUG',str(root/'tests/test_sys_memory_container.c'),str(root/'runtime/syscalls/sys_memory.c'),'-pthread','-o',str(exe)],check=True,timeout=30)
-  subprocess.run([str(exe)],check=True,timeout=15)
+  # Compare the exact same fragmented allocation sequence with the index
+  # off/on. Arena is a separate experiment with intentionally changed EAs.
+  env={**os.environ,"PS3RECOMP_DESCRIPTOR_ARENA":"0"}
+  results=[]
+  for mode in ("0","1"):
+   result=subprocess.run([str(exe)],env={**env,"PS3RECOMP_SYS_MEMORY_INDEX":mode},check=True,timeout=30,text=True,capture_output=True)
+   print(result.stdout,end="")
+   results.append(next(line for line in result.stdout.splitlines() if line.startswith("placement digest=")))
+  if results[0]!=results[1]:
+   raise AssertionError("indexed allocator changed guest placement")
+  arena = os.environ.get("PS3RECOMP_DESCRIPTOR_ARENA")
+  if arena=="1" or (arena is None and os.environ.get("SPURS_JQ_DESCRIPTOR_MODE")=="ARENA"):
+   subprocess.run([str(exe)],check=True,timeout=30)
  return 0
 if __name__=='__main__':raise SystemExit(main())

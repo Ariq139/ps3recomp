@@ -297,6 +297,9 @@ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u3
 {
     if (count > RSX_DSP_VP_WORDS)
         count = RSX_DSP_VP_WORDS;
+    if (rsx->vp_generation.epoch && count &&
+        memcmp(rsx->vp,words,count*sizeof(u32)))
+        rsx_vp_generation_mark(&rsx->vp_generation,0,count*sizeof(u32));
     memcpy(rsx->vp, words, count * sizeof(u32));
 }
 
@@ -414,8 +417,11 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
         u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
         const u32 pos = *load * 4 + lane;
-        if (pos < RSX_DSP_VP_WORDS)
+        if (pos < RSX_DSP_VP_WORDS) {
+            if (rsx->vp_generation.epoch && rsx->vp[pos]!=arg)
+                rsx_vp_generation_mark(&rsx->vp_generation,pos*4u,4u);
             rsx->vp[pos] = arg;
+        }
         if (lane == 3)
             (*load)++;
         return;

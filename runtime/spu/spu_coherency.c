@@ -118,9 +118,18 @@ static inline void spu_lockline_relax(void)
 }
 static void spu_lockline_lock_impl(void)
 {
-    if (!pthread_mutex_trylock(&g_lockline)) return;
+    if (__builtin_expect(!pthread_mutex_trylock(&g_lockline), 1)) return;
+    unsigned backoff = 16;
+#if defined(PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK) && PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK
+    /* Upstream #889: three short retries before starting the timed spin.
+     * The total spin may be slightly longer than the original 20us budget. */
+    for (; backoff <= 64u; backoff *= 2u) {
+        for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
+        if (!pthread_mutex_trylock(&g_lockline)) return;
+    }
+#endif
     const uint64_t give_up = spu_lockline_now_ns() + 20000u;
-    for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
+    for (;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
         for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
         if (!pthread_mutex_trylock(&g_lockline)) return;
         if (spu_lockline_now_ns() >= give_up) break;
@@ -157,6 +166,9 @@ void spu_lockline_lock(void)
 #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
 
 static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+static spu_coh_summary s_coh_summary = { s_coh_bitmap, {0} };
+#endif
 
 /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
  * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
@@ -324,9 +336,15 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
      * from every other core: each PPU store then missed on the pointer and on
      * the bitmap byte. */
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    spu_coh_bitmap_mark_indexed(s_coh_bitmap, &s_coh_summary, line);
+    if (!__atomic_load_n(&g_spu_coh_summary, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_spu_coh_summary, &s_coh_summary, __ATOMIC_RELEASE);
+#else
     const unsigned char bit = (unsigned char)(1u << (line & 7));
     unsigned char* byte = &s_coh_bitmap[line >> 3];
     spu_coh_bitmap_mark_bit(byte, bit);
+#endif
     if (!__atomic_load_n(&g_spu_coh_bits, __ATOMIC_RELAXED))
         __atomic_store_n(&g_spu_coh_bits, s_coh_bitmap, __ATOMIC_RELEASE);
 

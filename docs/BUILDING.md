@@ -633,6 +633,62 @@ target_include_directories(my_game PRIVATE
 )
 ```
 
+
+### Consolidated CPU optimization profile
+
+For a new XRD664/P5 beta build, one CMake switch enables the grouped
+experimental CPU optimizations:
+
+```sh
+cmake -S p5_feb16 -B build-optimized -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_OPTIMIZE=ON
+```
+
+The profile also works when configuring the runtime alone, the generic
+generated project, or the retail P5 port. It defaults to OFF. It includes:
+
+- SPU drain fast return, mixed lookup hashing and victim-cache retention.
+- Platform-appropriate lockline path: Windows SRW or POSIX short retries
+  before clock sampling.
+- Both native VMX helper families and the experimental SSE2 audio mixer,
+  subject to their existing compiler/ISA guards.
+- On P5 beta, direct SSE result-bit construction and O3 on the available
+  selected hot lifted SPU images. Absent default images skip implicit O3.
+
+Existing P5 victim-cache and reviewed host-default behavior is preserved
+even with the new profile OFF. The profile does not request a new ISA,
+change runtime environment defaults, disable diagnostics, enable PGO/LTO,
+or select capture-verified native loops. GPU-upload SDK capability detection
+remains automatic; actual GPU upload heaps are still runtime opt-in.
+
+**Only choose other options when needed:**
+
+| Setting | Purpose |
+| --- | --- |
+| `P5_SPU_SIMD=LEGACY/SSE/AVX2/AUTO` | Select lifted ISA; AUTO is beta-only. LEGACY honors the old AVX2 boolean. |
+| `PS3RECOMP_SPU_LS_PROBES=OFF` | Remove generated SPU LS diagnostics, separately from the profile. |
+| Advanced compiler overrides | `P5_SPU_OPT_LEVEL`, `P5_SPU_MTUNE`, `P5_SPU_HOT_IMAGES`, `P5_SPU_PGO`, `P5_SPU_PGO_PROFILE`, `P5_SPU_LTO` keep their existing independent meanings and validation. |
+
+All older individual CPU flags remain accepted as explicit A/B overrides:
+`PS3RECOMP_SPU_DRAIN_FAST_RETURN`, `PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX`,
+`PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE`, `PS3RECOMP_SPU_LOCKLINE_SRW`,
+`PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK`, `PS3RECOMP_PPU_VMX_SSE2`,
+`PS3RECOMP_PPU_VMX_NATIVE_PERMUTE`, `PS3RECOMP_AUDIO_SSE2_MIX`,
+`P5_SPU_TRUNC_BITS`. The SDK compile override
+`PS3RECOMP_D3D12_GPU_UPLOAD` remains accepted. These individual settings
+are no longer created in a fresh cache, and supplied cache entries are
+advanced. For example, `-DPS3RECOMP_OPTIMIZE=ON -DPS3RECOMP_AUDIO_SSE2_MIX=OFF`
+enables the group except the mixer.
+
+**Existing build directories:** previous versions populated separate OFF or
+DEFAULT cache entries automatically. CMake cannot distinguish those from
+deliberate overrides, so they are preserved. Use a fresh build directory
+(as above), or explicitly remove only the old overrides you want to follow
+the profile with `cmake -U<exact-option-name>`. Turning the profile OFF
+does not erase an explicit ON override.
+
+This is a configuration consolidation, not evidence that the combined
+experimental paths have passed game/runtime validation.
+
 ### Required Link Dependencies
 
 On Windows, your game project must also link:

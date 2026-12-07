@@ -32,7 +32,7 @@ static unsigned bucket(const u8* p)
 }
 int main(void)
 {
-    const char* e=getenv("RSX_FP_METADATA_ASSOC");
+    const char* e=ps3_opt_env("RSX_FP_METADATA_ASSOC");
     const int assoc=e&&!strcmp(e,"1");
     u8* a=programs,*b=NULL;
     for(size_t i=64;i+32<=sizeof programs;i+=64)
@@ -77,7 +77,7 @@ int main(void)
            m->constants.values[1][0]==0x3f800000u);
     /* Code-only PSO / texture readers must validate mutated code and
      * accumulate dirty payloads without returning stale constant values. */
-    const char* lazy_env = getenv("RSX_FP_METADATA_LAZY_CONSTANTS");
+    const char* lazy_env = ps3_opt_env("RSX_FP_METADATA_LAZY_CONSTANTS");
     const int lazy = lazy_env && !strcmp(lazy_env, "1");
     u32 code_hash = 0, bytes = 0, units = ~0u;
     const unsigned long long nonfinite_before = g_rsx_fp_nonfinite_constants;
@@ -133,6 +133,35 @@ int main(void)
     put_word(maximum,(2u<<24)|(15u<<9));
     m=rsx_fp_metadata_get(&cache,maximum);
     assert(m && m->hash!=code_hash && m->constants.values[0][0]==0x3e800000u);
+    /* Derived shader metadata must survive payload-only writes, but
+     * instruction changes retire it; the structural key includes its seed. */
+    static _Alignas(16) u8 derived[32];
+    program(derived,0x3f000000u);
+    rsx_fp_metadata* d=rsx_fp_metadata_get_impl(&cache,derived,1);
+    assert(d && d->bytes==32);
+    rsx_fp_texture_usage usage, oracle;
+    assert(rsx_fp_metadata_usage(d,&usage)==rsx_fp_analyze_texture_usage(derived,32,&oracle));
+    assert(usage.sampled_units==oracle.sampled_units &&
+           usage.gamma_candidates==oracle.gamma_candidates &&
+           usage.expand_candidates==oracle.expand_candidates);
+    const u64 seed=1469598103934665603ull;
+    const u64 structural=rsx_fp_metadata_structural(d,seed);
+    assert(structural==rsx_fp_structural_hash(derived,32,seed));
+    assert(rsx_fp_metadata_structural(d,seed+1)==rsx_fp_structural_hash(derived,32,seed+1));
+    assert(rsx_fp_metadata_structural(d,seed)==structural);
+    put_word(derived+16,0x3f800000u);
+    d=rsx_fp_metadata_get_impl(&cache,derived,1);
+    assert(d && d->usage_state && d->structural_valid);
+    assert(d->constants.values[0][0]==0x3f800000u);
+    assert(rsx_fp_metadata_structural(d,seed)==structural);
+    put_word(derived,(2u<<24)|(15u<<9)|1u);
+    d=rsx_fp_metadata_get_impl(&cache,derived,1);
+    assert(d && !d->usage_state && !d->structural_valid);
+    assert(rsx_fp_metadata_structural(d,seed)==rsx_fp_structural_hash(derived,32,seed));
+    assert(rsx_fp_metadata_usage(d,&usage)==rsx_fp_analyze_texture_usage(derived,32,&oracle));
+    assert(usage.sampled_units==oracle.sampled_units &&
+           usage.gamma_candidates==oracle.gamma_candidates &&
+           usage.expand_candidates==oracle.expand_candidates);
     printf("FP metadata: collisions, deferred refresh, max layout passed (%zu-byte entries)\n",
            sizeof(rsx_fp_metadata));
     return 0;
