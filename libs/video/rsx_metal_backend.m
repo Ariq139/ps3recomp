@@ -3802,6 +3802,11 @@ static void eng_bind_pipeline(void* user, u32 pipeline)
 static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
+    static int reuse=-1;
+    if(reuse<0){const char* e=getenv("RSX_ENG_CONSTANT_REUSE");reuse=e && !strcmp(e,"1");}
+    if(reuse && bytes && data && s_eng_stage && s_eng_pending.vs_cb_bytes==bytes &&
+       (u64)s_eng_pending.vs_cb_off+bytes<=s_eng_stage_used &&
+       !memcmp(s_eng_stage+s_eng_pending.vs_cb_off,data,bytes))return;
     if (!eng_stage_copy(data, bytes, &s_eng_pending.vs_cb_off)) bytes = 0;
     s_eng_pending.vs_cb_bytes = bytes;
 }

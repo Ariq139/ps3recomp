@@ -3608,6 +3608,7 @@ static struct {
     u32          scratch_w, scratch_h;
     u32          pipeline;
     u32          vs_bytes, ps_bytes;
+    u64          vs_revision;
     u8*          ucpu;                /* the constants, in the shared UBO's layout */
     u32          tex[RSX_BE_MAX_TEXTURES];
     rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
@@ -4045,10 +4046,19 @@ static u8* vk_eng_ucpu(void)
     if (!s_e2.ucpu && s_g.ubo.size) s_e2.ucpu = (u8*)calloc(1, (size_t)s_g.ubo.size);
     return s_e2.ucpu;
 }
+static int vk_eng_constant_reuse(void)
+{
+    static int on=-1;if(on<0){const char* e=getenv("RSX_ENG_CONSTANT_REUSE");on=e && !strcmp(e,"1");}
+    return on;
+}
 static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!s_g.on || !data || !vk_eng_ucpu()) { s_e2.vs_bytes = 0; return; }
+    if (!s_g.on || !data || !vk_eng_ucpu()) {
+        s_e2.vs_bytes = 0;
+        ++s_e2.vs_revision;
+        return;
+    }
     /* The engine's block ends in the Metal translator's vp_pointsize row (one
      * float4), which this backend's shaders do not declare
      * (RSX_POINT_SIZE_BUILTIN is not defined for them): never read, so it is
@@ -4062,8 +4072,11 @@ static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
     }
     const u32 cap = (u32)s_g.ps_off;
     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
+    if(vk_eng_constant_reuse() && s_e2.vs_revision && s_e2.vs_bytes==bytes &&
+       !memcmp(s_e2.ucpu,data,bytes))return;
     memcpy(s_e2.ucpu, data, bytes);
     s_e2.vs_bytes = bytes;
+    if(++s_e2.vs_revision==0)++s_e2.vs_revision;
 }
 static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 {
@@ -4289,6 +4302,9 @@ static struct {
     u32              max_draws;
     vk_buffer        vb, ib, ub, sb;
     VkDeviceSize     vb_head, ib_head, ub_head, sb_head, ub_align;
+    VkDeviceSize     vs_cached_offset;
+    u64              vs_cached_revision;
+    u32              vs_cached_bytes;
     VkDescriptorPool pool;
     u32              sets;
     unsigned long long draws, flushes;
@@ -4380,6 +4396,7 @@ static void vk_eng_flush(void)
     s_eb_pending = 0;               /* first: the submit below must not re-enter */
     vk_submit_and_wait();
     s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
+    s_eb.vs_cached_revision=0;s_eb.vs_cached_bytes=0;
     if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
     if ((++s_eb.flushes & 0x3FFFu) == 0)
         VK_LOG("draw batching: %llu draws in %llu submissions\n", s_eb.draws, s_eb.flushes);
@@ -4506,7 +4523,12 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
             VkDeviceSize vh = s_eb.vb_head, ih = s_eb.ib_head, uh = s_eb.ub_head;
             voff = vk_eb_take(&vh, VK_EB_VB_BYTES, vbytes, 16u);
             ioff = ibytes ? vk_eb_take(&ih, VK_EB_IB_BYTES, ibytes, 16u) : 0;
-            const VkDeviceSize uvs = vk_eb_take(&uh, VK_EB_UB_BYTES, vsb, s_eb.ub_align);
+            const int reuse_vs=vk_eng_constant_reuse() && s_eb_pending &&
+                s_e2.vs_revision && s_e2.vs_bytes &&
+                s_eb.vs_cached_revision==s_e2.vs_revision && s_eb.vs_cached_bytes==vsb &&
+                s_eb.vs_cached_offset+vsb<=s_eb.ub_head;
+            const VkDeviceSize uvs = reuse_vs?s_eb.vs_cached_offset:
+                vk_eb_take(&uh, VK_EB_UB_BYTES, vsb, s_eb.ub_align);
             const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs : vk_eb_take(&uh, VK_EB_UB_BYTES, psb, s_eb.ub_align);
             if (voff != (VkDeviceSize)-1 && ioff != (VkDeviceSize)-1 && ups != (VkDeviceSize)-1 &&
                 s_eb.sets < VK_EB_MAX_SETS) {
@@ -4517,7 +4539,12 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                 if (pvkAllocateDescriptorSets(s_vk.device, &dai, &set) == VK_SUCCESS) {
                     s_eb.sets++;
                     s_eb.vb_head = vh; s_eb.ib_head = ih; s_eb.ub_head = uh;
-                    memcpy((u8*)s_eb.ub.ptr + uvs, vk_eng_ucpu(), vsb);
+                    if(!reuse_vs) {
+                        memcpy((u8*)s_eb.ub.ptr+uvs,vk_eng_ucpu(),vsb);
+                        s_eb.vs_cached_offset=uvs;
+                        s_eb.vs_cached_revision=s_e2.vs_bytes?s_e2.vs_revision:0;
+                        s_eb.vs_cached_bytes=vsb;
+                    }
                     memcpy((u8*)s_eb.ub.ptr + ups, vk_eng_ucpu() + s_g.ps_off, psb);
                     if (!vk_eng_write_descriptors_to(P, set, s_eb.ub.buf, uvs, ups)) return;
                     break;

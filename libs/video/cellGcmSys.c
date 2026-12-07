@@ -1720,6 +1720,53 @@ static void nv3089_scale_row32(u8* dst,const u8* src,const u32* indices,u32 n)
     for(;i<n;++i)memcpy(dst+(size_t)i*4u,src+(size_t)indices[i]*4u,4u);
 }
 
+/* Linear local-to-local scaling. Read only the exact requested pixels
+ * from a disjoint, bounded source rectangle, and retain the original
+ * vm_write32 publication (PPU/SPU reservations and inline write watches).
+ * The source must be stable for this FIFO operation, as for the staged
+ * tiled path. Overlap, wrap, clipped invalid coordinates and MAIN-memory
+ * mappings retain the original scalar path. */
+static int nv3089_linear_scale32(u32 src,u32 dst,u32 in_pitch,u32 dst_pitch,
+    u32 in_w,u32 in_h,u32 out_x,u32 out_y,u32 out_w,u32 out_h,
+    u32 u0,u32 v0,u32 cx0,u32 cy0,u32 cx1,u32 cy1)
+{
+    if(!nv3089_simd_enabled() || !vm_base || !in_w || !in_h ||
+       (src&3u) || (dst&3u) || (in_pitch&3u) || (dst_pitch&3u) ||
+       (u64)in_w*4u>in_pitch)return 0;
+    u32 xa=out_x<cx0?cx0-out_x:0,ya=out_y<cy0?cy0-out_y:0;
+    u32 xb=out_w,yb=out_h;
+    if((u64)out_x+xb>cx1)xb=cx1>out_x?cx1-out_x:0;
+    if((u64)out_y+yb>cy1)yb=cy1>out_y?cy1-out_y:0;
+    if(xa>=xb || ya>=yb || xb-xa<8u || ((u64)out_x+xb)*4u>dst_pitch)return 0;
+    const u64 sxmax=(nv3089_origin(u0)+(u64)(xb-1u)*s_nv3089.ds_dx)>>20;
+    const u64 symin=(nv3089_origin(v0)+(u64)ya*s_nv3089.dt_dy)>>20;
+    const u64 symax=(nv3089_origin(v0)+(u64)(yb-1u)*s_nv3089.dt_dy)>>20;
+    if(sxmax>=in_w || symax>=in_h)return 0;
+    const u64 sfirst=(u64)src+symin*in_pitch;
+    const u64 send=(u64)src+symax*in_pitch+(u64)in_w*4u;
+    const u64 dfirst=(u64)dst+((u64)out_y+ya)*dst_pitch+((u64)out_x+xa)*4u;
+    const u64 dend=(u64)dst+((u64)out_y+yb-1u)*dst_pitch+((u64)out_x+xb)*4u;
+    const u64 local_end=(u64)s_config.localAddress+s_config.localSize;
+    if(!s_config.localAddress || src<s_config.localAddress || dst<s_config.localAddress ||
+       send>local_end || dend>local_end || send>0x100000000ull || dend>0x100000000ull ||
+       (ppu_vm_size && (send>ppu_vm_size || dend>ppu_vm_size)) ||
+       (sfirst<dend && dfirst<send))return 0;
+    const u32* indices=nv3089_scale_indices(xa,xb,in_w,u0);
+    u8* row=gcm_rows((xb-xa)*4u);
+    if(!indices || !row)return 0;
+    for(u32 y=ya;y<yb;++y) {
+        const u32 sy=(u32)((nv3089_origin(v0)+(u64)y*s_nv3089.dt_dy)>>20);
+        const u8* src_row=vm_base+(u64)src+(u64)sy*in_pitch;
+        nv3089_scale_row32(row,src_row,indices,xb-xa);
+        const u32 de=(u32)((u64)dst+((u64)out_y+y)*dst_pitch+((u64)out_x+xa)*4u);
+        for(u32 i=0;i<xb-xa;++i) {
+            u32 raw;memcpy(&raw,row+(size_t)i*4u,4u);
+            vm_write32(de+i*4u,ps3_bswap32(raw));
+        }
+    }
+    return 1;
+}
+
 static void nv3089_blit(void)
 {
     u32 out_w = s_nv3089.out_sz & 0xFFFF, out_h = s_nv3089.out_sz >> 16;
@@ -1970,6 +2017,10 @@ static void nv3089_blit(void)
                 gcm_row_copy((u32)da, (u32)sa, n);
             }
         }
+    } else if(rowcopy && bpp==4u && src_local && dst_local &&
+        nv3089_linear_scale32(src,dst,in_pitch,dst_pitch,in_w,s_nv3089.in_sz>>16,
+                             out_x,out_y,out_w,out_h,u0,v0,cx0,cy0,cx1,cy1)) {
+        /* Exact scaled source gather; every destination word was published. */
     } else
     for (u32 y = 0; y < out_h; y++) {
         u32 dy = out_y + y;
