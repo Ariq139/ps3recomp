@@ -3087,7 +3087,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
 #endif
         /* Only the process-lifetime FIFO state has an audited writer set. */
         { const char* e=getenv("RSX_D3D12_VP_CONSTANT_GENERATION");
-          if(e && !strcmp(e,"1"))rsx_vp_generation_init(&s_state.vp_constant_generation,1); }
+          if(e && !strcmp(e,"1")) {
+              rsx_vp_generation_init(&s_state.vp_constant_generation,1);
+              s_state.vp_constant_owner=&s_state;
+          } }
         s_inited = 1;
     }
     const int wdiag = gcm_word_diag();

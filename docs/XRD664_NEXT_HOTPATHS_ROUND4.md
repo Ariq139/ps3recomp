@@ -54,7 +54,8 @@ The module and fixture match committed Git blobs
 `d1867301eaf8af15ed55325a77548a9cb693a00d`; only the `PureGprLine`
 class was copied from the otherwise unavailable dependency. This validates
 emission and rejection cases, not generated native execution. The new SPU
-forwarding and discovery fixtures have not been executed here.
+forwarding fixture subsequently passed (see follow-up below); the discovery
+fixture has not been executed here.
 
 The local container cannot resolve github.com or raw.githubusercontent.com
 and has no full checkout; integrated builds and tests have not been run.
@@ -85,3 +86,34 @@ The isolated priority fixture passed with GCC and Clang (`-O2 -Wall -Wextra
 Exact header blob `3c1249827e80cd56fbdaf934685dbc170d945a3b`, test blob
 `a4320dca43f77cf96a6603476c578f7728325f93`. This models the existing
 barrier predicates; it is not concurrent SPURS runtime validation.
+
+### Constant reuse and measurement follow-up
+
+FIFO constant generation tracking now requires an explicit self-identity
+owner token; a copied state cannot inherit the trusted writer contract.
+A full rebuild is required for the changed rsx_state layout. The tested
+portable helper is used directly by D3D12. Exact comparison remains the
+fallback and the audit failure latch remains active for the backend lifetime.
+
+GCC and Clang with undefined-behavior sanitization both passed 65,536
+constant snapshot/slot/upload comparisons, including 32,238 tracked hits
+and 503 full-bank audits each, plus injected audit failure and revision
+wrap fallback. Tested helper blob `a941442481f9dd90403c3a3ed6f20d36f6ba4b2a`,
+fixture `235f13d8d1f3a69497a865762312d53d626a2ffb`, dependency headers
+`70bc09073f1547fb923f2f5d8c0b89c762cc2a1d` and
+`bc62097057ae7645ab9df6c494f526d36a1796e3`. These are CPU-side
+comparisons, not GPU resource/fence or writer coverage validation.
+
+All four SPU region generator tests and three PPU memory generator tests
+passed in isolated copies of the exact module and fixture blobs; the
+register_regions dependency was copied through the _candidate function.
+SPU module `4b7b1f94ad54019f6b533c303c0c9b75b828b8f6`, fixture
+`8fd0e23f15e3c5e3eb16c23a6fa796e6f92305b9`. No generated native title
+execution was performed.
+
+With PERF=1, the new [PERF-R4] line reports interval counters for tracked
+VP constant hits/audits, FP watch hits/failure, exact PSO input hits, indirect
+runs/draws and FP prewarm work/use/waste. Prewarm logical program bytes
+are separated from replay hashbytes; the prewarm duration is a subphase
+of record time, not an additional independent total. Use these counters
+to reject inactive experiments before comparing title frame times.

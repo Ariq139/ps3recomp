@@ -891,13 +891,10 @@ static u32 s_duck_raw = 0;   /* as BOUND (what draw records carry) */
 static u32 s_duck_off = 0;   /* as RESOLVED (what the uploader sees)   */
 /* PERF=1: where a frame's CPU time actually goes. Guessing at this is how you
  * spend an afternoon optimising the wrong loop. */
-#include "rsx_constant_snapshot_cache.h"
+#include "rsx_constant_generation_cache.h"
 _Static_assert(VP_CB_STRIDE == RSX_CONSTANT_SNAPSHOT_BYTES, "constant cache stride");
 static rsx_constant_snapshot_cache s_vp_cb_cache;
-static const rsx_state* s_vp_const_owner;
-static u64 s_vp_const_epoch,s_vp_const_revision;
-static unsigned s_vp_const_audits;
-static int s_vp_const_failed;
+static rsx_constant_generation_cache s_vp_const_tracker;
 #include "rsx_fp_snapshot_cache.h"
 _Static_assert(VP_FPCB_STRIDE == RSX_FP_SNAPSHOT_STRIDE, "FP snapshot stride");
 _Static_assert(VP_FP_MAX_CONSTANTS == RSX_FP_SNAPSHOT_MAX_CONSTANTS, "FP snapshot count");
@@ -914,6 +911,10 @@ static double s_perf_record = 0.0, s_perf_pre = 0.0, s_perf_srv = 0.0, s_perf_ps
 static int s_perf_pso_calls = 0, s_perf_pso_miss = 0, s_perf_pso_hashbytes = 0;
 static u64 s_pso_eviction_epoch;
 static u64 s_perf_pso_bind_skips, s_perf_srv_bind_skips, s_perf_srv_table_hits;
+static u64 s_perf_pso_input_hits,s_perf_indirect_runs,s_perf_indirect_draws;
+static u64 s_perf_fp_warm_lookups,s_perf_fp_warm_hashbytes;
+static u64 s_perf_fp_warm_ready,s_perf_fp_warm_used,s_perf_fp_warm_unused;
+static double s_perf_fp_warm_seconds;
 static int s_perf_ps_blob_hits = 0, s_perf_ps_blob_misses = 0;
 static int s_perf_disk_shader_hits = 0, s_perf_disk_shader_misses = 0;
 static int s_perf_disk_pso_hits = 0, s_perf_disk_pso_misses = 0;
@@ -4816,7 +4817,10 @@ static void d3d12_fp_warm_clear(void)
 {
     for(unsigned i=0;i<s_fp_warm_count;++i) {
         d3d12_compile_request* w=&s_fp_warm[i];
-        if(w->blob)w->blob->lpVtbl->Release(w->blob);
+        if(w->blob) {
+            if(SUCCEEDED(w->hr))++s_perf_fp_warm_unused;
+            w->blob->lpVtbl->Release(w->blob);
+        }
         if(w->errors)w->errors->lpVtbl->Release(w->errors);
         free((void*)w->source);
         memset(w,0,sizeof(*w));
@@ -4848,7 +4852,7 @@ static ID3DBlob* d3d12_fp_warm_take(const char* source,size_t size)
         d3d12_compile_request* w=&s_fp_warm[i];
         if(w->blob && SUCCEEDED(w->hr) && w->size==size &&
            !memcmp(w->source,source,size)) {
-            ID3DBlob* b=w->blob;w->blob=NULL;return b;
+            ID3DBlob* b=w->blob;w->blob=NULL;++s_perf_fp_warm_used;return b;
         }
     }
     return NULL;
@@ -4868,6 +4872,8 @@ static void d3d12_fp_warm_compile(void)
         w->hr=d3d12_compile_cached(w->source,w->size,w->name,NULL,NULL,"main",
                                   w->target,0,0,&w->blob,&w->errors);
     }
+    for(i=0;i<s_fp_warm_count;++i)
+        if(s_fp_warm[i].blob && SUCCEEDED(s_fp_warm[i].hr))++s_perf_fp_warm_ready;
 }
 static ID3DBlob* d3d12_fp_ps_blob(const char* source, ID3DBlob** errors,
                                   HRESULT* result)
@@ -5060,7 +5066,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                     &uhash, &usz, &sampled_units))
                 uhash = rsx_fp_code_hash_ex(vm_base + off, 4096, &usz, &sampled_units);
         }
-        s_perf_pso_hashbytes += (int)(usz ? usz : 64u);
+        if(s_fp_warm_collect)s_perf_fp_warm_hashbytes+=(usz?usz:64u);
+        else s_perf_pso_hashbytes += (int)(usz ? usz : 64u);
     }
     /* Only texture units actually read by this FP affect generated HLSL and
      * therefore belong in the shader cache key. */
@@ -5076,7 +5083,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         }
     }
 
-    if(!s_fp_warm_collect)s_perf_pso_calls++;
+    if(s_fp_warm_collect)++s_perf_fp_warm_lookups;
+    else s_perf_pso_calls++;
     for (u32 u = 0; u < RSX_TEXTURE_UNITS; u++)
         if (depth_rgba_mask & (1u << u))
             uhash = (uhash ^ rsx_remap_to_d3d(draw->tex[u].ctrl1,
@@ -5127,6 +5135,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
            k->texcoord_control_mask==texcoord_control_mask &&
            k->anti_aliasing_control==anti_aliasing_control &&
            k->flat_shading==flat_shading && k->two_sided_lighting==two_sided_lighting) {
+            if(!s_fp_warm_collect)++s_perf_pso_input_hits;
             if(sampler_layout_out)*sampler_layout_out=k->sampler_layout;
             return k->pso;
         }
@@ -7160,35 +7169,10 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
      * viewport float4s in VPConst (offset 8224). */
     memcpy(tail + 2u * 16u, &st->transform_branch_bits, sizeof(st->transform_branch_bits));
     u8* upload = (u8*)s_d3d.vp_cb_mapped + (u64)s_d3d.vp_parity * MAX_DRAWS * VP_CB_STRIDE;
-    const rsx_vp_generation* gen=&st->vp_constant_generation;
-    const int tracked=split_mode && bank==st->vertex_constants && gen->epoch &&
-        !s_vp_const_failed;
-    int equal=0;
-    if(tracked && s_vp_cb_cache.valid && s_vp_const_owner==st &&
-        s_vp_const_epoch==gen->epoch && s_vp_const_revision<=gen->revision &&
-        !memcmp(s_vp_cb_cache.bytes+bank_bytes,tail,VP_CB_STRIDE-bank_bytes)) {
-        equal=1;
-        if(s_vp_const_revision!=gen->revision)
-            for(u32 i=0;i<bank_bytes/RSX_VP_GEN_BLOCK;++i) {
-                if(gen->changed[i]<=s_vp_const_revision)continue;
-                const u32 off=i*RSX_VP_GEN_BLOCK;
-                if(memcmp(s_vp_cb_cache.bytes+off,(const u8*)bank+off,RSX_VP_GEN_BLOCK)) {
-                    equal=0; break;
-                }
-            }
-        /* Periodically audit the skipped ranges. Any disagreement disables
-         * generation reuse for this backend lifetime. */
-        if(equal && (++s_vp_const_audits&63u)==0 &&
-           memcmp(s_vp_cb_cache.bytes,bank,bank_bytes)) {
-            equal=0; s_vp_const_failed=1;
-        }
-    }
-    dr->vp_cb_slot = equal ? s_vp_cb_cache.slot : split_mode
-        ? rsx_constant_snapshot_record_split(&s_vp_cb_cache, bank, snapshot, slot, upload)
-        : rsx_constant_snapshot_record(&s_vp_cb_cache, snapshot, slot, upload);
-    s_vp_const_owner=tracked && !s_vp_const_failed ? st : NULL;
-    s_vp_const_epoch=gen->epoch;
-    s_vp_const_revision=gen->revision;
+    dr->vp_cb_slot=rsx_constant_generation_record(&s_vp_const_tracker,
+        &s_vp_cb_cache,&st->vp_constant_generation,st,
+        bank==st->vertex_constants?st->vp_constant_owner:NULL,
+        bank,snapshot,split_mode,slot,upload);
 
 }
 
@@ -7986,6 +7970,7 @@ static void d3d12_fp_warm_prepass(void)
     if(!mode)return;
     d3d12_fp_warm_clear();
     if(s_fp_warm_skip){--s_fp_warm_skip;return;}
+    const double warm_begin=perf_on()?perf_now():0.0;
     s_fp_warm_collect=1;
     /* Bounded lookahead: only final specialized source strings are reused.
      * A changed attachment or shader yields a different string and falls
@@ -8002,6 +7987,7 @@ static void d3d12_fp_warm_prepass(void)
     }
     s_fp_warm_collect=0;
     d3d12_fp_warm_compile();
+    if(warm_begin)s_perf_fp_warm_seconds+=perf_now()-warm_begin;
 }
 
 /* Compare every recorded state byte except geometry and the diagnostic
@@ -10152,6 +10138,8 @@ static void render_frame_impl(void)
                     (!dr->vp_w || dr->vp_w>=s_d3d.width)
                     ? d3d12_indirect_run(d,dr,draw_vbv.BufferLocation-dr->vb_byte_offset,draw_stride):0;
                 if(indirect_run) {
+                    ++s_perf_indirect_runs;
+                    s_perf_indirect_draws+=indirect_run;
                     /* ExecuteIndirect resets the changed IA binding. */
                     vb_valid=ib_valid=raw_valid=0;
                     d+=indirect_run-1u;
@@ -10871,6 +10859,21 @@ static void render_frame(void)
                 (unsigned long long)s_fp_metadata.sparse_decodes,
                 (unsigned long long)s_fp_metadata.dirty_slots_skipped);
         s_fp_metadata.sparse_decodes = s_fp_metadata.dirty_slots_skipped = 0;
+        fprintf(stderr,"[PERF-R4] VPgen hits=%llu audits=%llu disabled=%d | FPwatch hits=%llu disabled=%d | PSO input hits=%llu | indirect runs=%llu draws=%llu | FPwarm %.3f ms lookups=%llu logical bytes=%llu ready=%llu used=%llu unused=%llu\n",
+            (unsigned long long)s_vp_const_tracker.hits,(unsigned long long)s_vp_const_tracker.audits,s_vp_const_tracker.failed,
+            (unsigned long long)s_fp_metadata.watch_hits,s_fp_metadata.watch_failed,
+            (unsigned long long)s_perf_pso_input_hits,
+            (unsigned long long)s_perf_indirect_runs,(unsigned long long)s_perf_indirect_draws,
+            s_perf_fp_warm_seconds*1000.0,(unsigned long long)s_perf_fp_warm_lookups,
+            (unsigned long long)s_perf_fp_warm_hashbytes,(unsigned long long)s_perf_fp_warm_ready,
+            (unsigned long long)s_perf_fp_warm_used,(unsigned long long)s_perf_fp_warm_unused);
+        /* Keep audit cadence and failure latches across reporting intervals. */
+        s_vp_const_tracker.hits=s_vp_const_tracker.audits=0;
+        s_fp_metadata.watch_hits=0;
+        s_perf_pso_input_hits=s_perf_indirect_runs=s_perf_indirect_draws=0;
+        s_perf_fp_warm_lookups=s_perf_fp_warm_hashbytes=0;
+        s_perf_fp_warm_ready=s_perf_fp_warm_used=s_perf_fp_warm_unused=0;
+        s_perf_fp_warm_seconds=0.0;
         s_perf_fence_wait = 0.0;
         s_perf_fence_calls = s_perf_rt_recreates = s_perf_rt_evicts = 0;
         s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;
@@ -13622,16 +13625,17 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     memset(&s_d3d, 0, sizeof(s_d3d));
     memset(&s_fp_metadata,0,sizeof(s_fp_metadata));
     s_fp_warm_skip=0;
+    s_perf_pso_input_hits=s_perf_indirect_runs=s_perf_indirect_draws=0;
+    s_perf_fp_warm_lookups=s_perf_fp_warm_hashbytes=0;
+    s_perf_fp_warm_ready=s_perf_fp_warm_used=s_perf_fp_warm_unused=0;
+    s_perf_fp_warm_seconds=0.0;
     { const char* e=ps3_opt_env("RSX_D3D12_FP_WATCH");
       if(e && !strcmp(e,"1")) {
           s_fp_metadata.watch_arm=d3d12_fp_watch_arm;
           s_fp_metadata.watch_clean=d3d12_fp_watch_clean;
       } }
     s_vp_cb_cache.valid=0;
-    s_vp_const_owner=NULL;
-    s_vp_const_epoch=s_vp_const_revision=0;
-    s_vp_const_audits=0;
-    s_vp_const_failed=0;
+    memset(&s_vp_const_tracker,0,sizeof(s_vp_const_tracker));
     memset(s_fp_blob_heads,0,sizeof(s_fp_blob_heads));
     memset(s_footprints,0,sizeof(s_footprints));
     s_rt_key_index_valid=0;
