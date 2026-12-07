@@ -181,7 +181,8 @@ if(WIN32 AND PS3RECOMP_XRD664_LOCK_SHARDS)
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_XRD664_LOCK_SHARDS=1)
 endif()
 if(PS3RECOMP_SPU_DRAIN_FAST_RETURN)
-    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPU_DRAIN_FAST_RETURN=1)
+    # The opt-in generated leaf helper is header-inline in lifted TUs.
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_SPU_DRAIN_FAST_RETURN=1)
 endif()
 if(PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK)
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK=1)
@@ -1113,6 +1114,8 @@ if(PS3RECOMP_BUILD_TESTS)
     add_test(NAME ppu_paged_registry COMMAND test_ppu_paged_registry)
     add_executable(test_jq_ready_heads tests/test_jq_ready_heads.c)
     add_test(NAME jq_ready_heads COMMAND test_jq_ready_heads)
+    add_executable(test_jq_wait_priority tests/test_jq_wait_priority.c)
+    add_test(NAME jq_wait_priority COMMAND test_jq_wait_priority)
     if(WIN32)
         add_executable(test_spu_job_write_watch runtime/spu/tests/test_spu_job_write_watch.c)
         add_test(NAME spu_job_write_watch COMMAND test_spu_job_write_watch)
@@ -1178,6 +1181,12 @@ if(PS3RECOMP_BUILD_TESTS)
 
     find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME ppu_adjacent_memory_generator
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_memory_runs.py")
+        add_test(NAME spu_region_generator
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_region_opts.py")
+        add_test(NAME spu_loop_candidate_discovery
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_discover_spu_loop_candidates.py")
         add_test(NAME spu_const_shuffle_proof
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_const_shuffle.py")
         add_test(NAME sys_event_flag_targeted

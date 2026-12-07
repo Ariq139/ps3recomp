@@ -752,8 +752,10 @@ static JqTask* jq_take_wait_preferred(void)
     static unsigned prefer_next=1;
     if(mode<0) { const char* e=ps3_opt_env("SPURS_JQ_WAIT_PRIORITY");
         mode=e && !strcmp(e,"1"); }
-    if(mode && prefer_next && jq_targeted_wake_enabled()) {
-        uint32_t mask=0;
+    if(!mode || !jq_targeted_wake_enabled())
+        return jq_heads_take_ready(&s_dispatch_heads);
+    uint32_t mask=0;
+    if(prefer_next) {
         for(unsigned slot=0;slot<CELL_SPURS_JQ_MAX_QUEUES;++slot) {
             if(!(s_dispatch_heads.ready&(1u<<slot)))continue;
             JqTask* t=s_dispatch_heads.head[slot];
@@ -766,11 +768,8 @@ static JqTask* jq_take_wait_preferred(void)
                 }
             }
         }
-        JqTask* t=jq_heads_take_ready_mask(&s_dispatch_heads,mask);
-        if(t) {prefer_next=0;return t;}
     }
-    prefer_next=1;
-    return jq_heads_take_ready(&s_dispatch_heads);
+    return jq_heads_take_preferred(&s_dispatch_heads,mask,&prefer_next);
 }
 
 static JqTask* jq_take_runnable(void)

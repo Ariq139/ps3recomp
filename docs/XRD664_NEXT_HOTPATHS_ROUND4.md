@@ -70,3 +70,18 @@ eligibility is intentionally strict; the extra upload allocation is bounded
 by FRAME_COUNT * MAX_DRAWS * 32 bytes. Shader prewarm may add redundant CPU
 work and must be measured. No FPS result or speedup is claimed. Keep draft
 pending integrated validation and XRD664 A/B tests, one switch at a time.
+
+## Follow-up validation and fixes
+
+The leaf-drain compile definition now propagates to linked lifted translation
+units when the existing fast-return build option is enabled. No generation-time
+option is enabled implicitly. Waiter-priority credit is restored only by a
+successful oldest-ready dispatch, not a failed/blocked poll. CTest now includes
+the three generator fixtures and a native waiter-priority selection fixture.
+
+The isolated priority fixture passed with GCC and Clang (`-O2 -Wall -Wextra
+-Werror -fsanitize=undefined`): 65,536 dispatches, 30,761 preferred selections,
+10,346 empty/blocked polls per compiler, plus explicit fairness/barrier cases.
+Exact header blob `3c1249827e80cd56fbdaf934685dbc170d945a3b`, test blob
+`a4320dca43f77cf96a6603476c578f7728325f93`. This models the existing
+barrier predicates; it is not concurrent SPURS runtime validation.

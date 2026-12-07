@@ -58,6 +58,22 @@ static inline JqTask* jq_heads_take_ready(JqDispatchHeads* h)
     return jq_heads_take_ready_mask(h,UINT32_MAX);
 }
 
+/* A preference may bypass the oldest runnable head once. Only a successful
+ * oldest dispatch restores the credit; empty/blocked polls do not. Caller
+ * holds the pool lock, and preferred is derived from live waiters. */
+static inline JqTask* jq_heads_take_preferred(JqDispatchHeads* h,
+    uint32_t preferred,unsigned* prefer_next)
+{
+    JqTask* t=NULL;
+    if(*prefer_next && preferred) {
+        t=jq_heads_take_ready_mask(h,preferred);
+        if(t) { *prefer_next=0; return t; }
+    }
+    t=jq_heads_take_ready(h);
+    if(t) *prefer_next=1;
+    return t;
+}
+
 static inline JqTask* jq_heads_take(JqDispatchHeads* h)
 {
     JqTask* best = NULL;
