@@ -44,7 +44,7 @@ extern "C" {
  * guarantees acquisition and release always use the same implementation. */
 static SRWLOCK g_lockline_srw = SRWLOCK_INIT;
 static void spu_lockline_lock_impl(void) { AcquireSRWLockExclusive(&g_lockline_srw); }
-void spu_lockline_unlock(void) { ReleaseSRWLockExclusive(&g_lockline_srw); }
+static void spu_lockline_unlock_impl(void) { ReleaseSRWLockExclusive(&g_lockline_srw); }
 #elif defined(_MSC_VER)
 #include <intrin.h>
 #include <windows.h>   /* SwitchToThread */
@@ -75,13 +75,13 @@ static void spu_lockline_lock_impl(void)
         } while (g_lockline);
     }
 }
-void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+static void spu_lockline_unlock_impl(void) { _InterlockedExchange(&g_lockline, 0); }
 #elif defined(_WIN32)
 /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
 #include <stdatomic.h>
 static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
 static void spu_lockline_lock_impl(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
-void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
+static void spu_lockline_unlock_impl(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
 #else
 #include <pthread.h>
 #include <time.h>
@@ -136,12 +136,37 @@ static void spu_lockline_lock_impl(void)
     }
     if (pthread_mutex_lock(&g_lockline)) abort();
 }
-void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
+static void spu_lockline_unlock_impl(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
 #endif
+
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+/* The registry and multi-line operations retain one exclusive domain.
+ * Single-line PPU writers may share it while holding a per-address lock.
+ * Registry mutation, SPU atomics and all existing callers remain exclusive.
+ * Do not shard with watch callbacks (which may share caller state across
+ * lines), or without stable per-line holder membership. */
+#include <windows.h>
+#define SPU_COH_SHARDS 64u
+static SRWLOCK s_coh_domain = SRWLOCK_INIT;
+static SRWLOCK s_coh_shards[SPU_COH_SHARDS];
+static unsigned s_coh_shard_watches;
+static int spu_coh_line_enabled(void);
+#endif
+
+void spu_lockline_unlock(void)
+{
+    spu_lockline_unlock_impl();
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+    ReleaseSRWLockExclusive(&s_coh_domain);
+#endif
+}
 
 void spu_lockline_lock(void)
 {
     const uint64_t t0 = ps3_ft_locks_on() ? ps3_ft_now() : 0;
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+    AcquireSRWLockExclusive(&s_coh_domain);
+#endif
     spu_lockline_lock_impl();
     if (t0) {
         const uint64_t t1 = ps3_ft_now();
@@ -202,6 +227,30 @@ static int spu_coh_line_enabled(void)
     }
     return value;
 }
+
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+unsigned spu_lockline_lock_range(uint32_t ea, size_t bytes)
+{
+    if (bytes && bytes <= 128u - (ea & 127u) &&
+        spu_coh_line_enabled() && !getenv("SPU_PUTLLC_WHY")) {
+        AcquireSRWLockShared(&s_coh_domain);
+        if (!s_coh_shard_watches) {
+            const unsigned slot = (ea >> 7) & (SPU_COH_SHARDS-1u);
+            AcquireSRWLockExclusive(&s_coh_shards[slot]);
+            return slot+1u;
+        }
+        ReleaseSRWLockShared(&s_coh_domain);
+    }
+    spu_lockline_lock();
+    return 0;
+}
+void spu_lockline_unlock_range(unsigned token)
+{
+    if (!token) { spu_lockline_unlock(); return; }
+    ReleaseSRWLockExclusive(&s_coh_shards[token-1u]);
+    ReleaseSRWLockShared(&s_coh_domain);
+}
+#endif
 
 static void spu_coh_line_bind(spu_context* c, unsigned slot, uint32_t ea)
 {
@@ -389,15 +438,25 @@ void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
     watch->wake = wake;
     watch->opaque = opaque;
     spu_coh_watch_link(s_coh_watch_heads, watch, spu_coh_watch_index_enabled());
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+    ++s_coh_shard_watches;
+#endif
 }
 
 void spu_coh_watch_remove(spu_coh_watch* watch)
 {
     spu_coh_watch_unlink(s_coh_watch_heads, watch, spu_coh_watch_index_enabled());
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+    /* Conservative: never enable sharding again after an unmatched remove. */
+    if (s_coh_shard_watches) --s_coh_shard_watches;
+#endif
 }
 
 static void spu_coh_wake_watches(uint32_t line)
 {
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+    if (!s_coh_shard_watches) return;
+#endif
     spu_coh_watch_notify(s_coh_watch_heads, line, spu_coh_watch_index_enabled());
 }
 
@@ -562,15 +621,19 @@ static inline void spu_coh_notify_holder(spu_context* c, uint32_t line,
     /* Retain the PPU-path reservation-loss diagnostic. */
     if (report) {
         static int s_w = -1;
-        if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-        if (s_w) {
+        int why = __atomic_load_n(&s_w, __ATOMIC_RELAXED);
+        if (why < 0) {
+            why = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+            __atomic_store_n(&s_w, why, __ATOMIC_RELAXED);
+        }
+        if (why) {
             static unsigned long long n;
             if ((++n % 200000) == 1)
                 fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
                         n, line, c->image_id, (void*)c);
         }
     }
-    g_spu_lr_raise++;
+    __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);
     spu_ch_wake(c);
 }
 

@@ -143,18 +143,29 @@ void        ppu_resv_open_done(ppu_context* ctx);
 int         spu_coh_is_reserved(uint32_t addr);
 void        spu_lockline_lock(void);
 void        spu_lockline_unlock(void);
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+unsigned spu_lockline_lock_range(uint32_t ea, size_t bytes);
+void spu_lockline_unlock_range(unsigned token);
+#endif
 void        spu_coh_notify_write(uint32_t addr);
 #ifdef __cplusplus
 }
 #endif
 
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+#define SPU_COH_STORE_LOCK(a,n) unsigned coh_token = spu_lockline_lock_range((uint32_t)(a),(n))
+#define SPU_COH_STORE_UNLOCK() spu_lockline_unlock_range(coh_token)
+#else
+#define SPU_COH_STORE_LOCK(a,n) spu_lockline_lock()
+#define SPU_COH_STORE_UNLOCK() spu_lockline_unlock()
+#endif
 #define VM_WRITE_COH(addr, src, n)                                            \
     do {                                                                      \
         if (spu_coh_line_reserved((uint32_t)(addr))) {                        \
-            spu_lockline_lock();                                              \
+            SPU_COH_STORE_LOCK(addr,n);                                              \
             memcpy(vm_ptr8((uint32_t)(addr)), (src), (n));                    \
             spu_coh_notify_write((uint32_t)(addr));                           \
-            spu_lockline_unlock();                                            \
+            SPU_COH_STORE_UNLOCK();                                            \
         } else {                                                              \
             memcpy(vm_ptr8((uint32_t)(addr)), (src), (n));                    \
         }                                                                     \

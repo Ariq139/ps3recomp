@@ -924,6 +924,10 @@ extern "C" void ppu_log_host_chain(const char* tag);  /* fwd decl (defined below
 extern "C" int  spu_coh_is_reserved(uint32_t addr);
 extern "C" void spu_lockline_lock(void);
 extern "C" void spu_lockline_unlock(void);
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+extern "C" unsigned spu_lockline_lock_range(uint32_t ea, size_t bytes);
+extern "C" void spu_lockline_unlock_range(unsigned token);
+#endif
 extern "C" void spu_coh_notify_write(uint32_t addr);
 
 /* ---------------------------------------------------------------------------
@@ -1855,13 +1859,20 @@ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
 
 /* Every guest store commits through this: on a line no SPU has reserved (all of
  * them, until SPU code runs) it is the plain memcpy it replaced. */
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+#define SPU_COH_STORE_LOCK(a,n) unsigned coh_token = spu_lockline_lock_range((uint32_t)(a),(n))
+#define SPU_COH_STORE_UNLOCK() spu_lockline_unlock_range(coh_token)
+#else
+#define SPU_COH_STORE_LOCK(a,n) spu_lockline_lock()
+#define SPU_COH_STORE_UNLOCK() spu_lockline_unlock()
+#endif
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
         if (spu_coh_line_reserved((uint32_t)(a))) {                           \
-            spu_lockline_lock();                                              \
+            SPU_COH_STORE_LOCK(a,n);                                              \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
             spu_coh_notify_write((uint32_t)(a));                              \
-            spu_lockline_unlock();                                            \
+            SPU_COH_STORE_UNLOCK();                                            \
         } else {                                                              \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
         }                                                                     \
