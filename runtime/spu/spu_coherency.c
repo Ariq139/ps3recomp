@@ -445,11 +445,14 @@ void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
 
 void spu_coh_watch_remove(spu_coh_watch* watch)
 {
-    spu_coh_watch_unlink(s_coh_watch_heads, watch, spu_coh_watch_index_enabled());
 #if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
-    /* Conservative: never enable sharding again after an unmatched remove. */
-    if (s_coh_shard_watches) --s_coh_shard_watches;
+    /* Count actual membership, not unmatched removal attempts. */
+    unsigned bucket = spu_coh_watch_bucket(watch->line, spu_coh_watch_index_enabled());
+    for (spu_coh_watch* w = s_coh_watch_heads[bucket]; w; w = w->next) {
+        if (w == watch) { --s_coh_shard_watches; break; }
+    }
 #endif
+    spu_coh_watch_unlink(s_coh_watch_heads, watch, spu_coh_watch_index_enabled());
 }
 
 static void spu_coh_wake_watches(uint32_t line)

@@ -24,7 +24,7 @@ def mask(text):
                   text, flags=re.S)
 
 
-def outline(data, function, start, entry, exit_pc, mode):
+def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
     mode = mode.upper()
     if mode not in ('OFF', 'CAPTURE', 'NATIVE'):
         raise ValueError('unsupported outline mode')
@@ -107,7 +107,9 @@ def outline(data, function, start, entry, exit_pc, mode):
     # extract validates calls/context escapes; promote_registers enforces the
     # canonical alias-free expression/mutation subset even in CAPTURE mode.
     extract(synthetic, name, allow_leaf=True)
-    promoted = promote_registers(synthetic, name)
+    promoted = promote_registers(synthetic, name, pair_fma=pair_fma and mode == 'NATIVE')
+    if pair_fma and mode == 'NATIVE':
+        info['pair_fma'] = True
     if re.search(r'\b'+re.escape(name)+r'(?:_reference|_registers_safe)?\b', normalized):
         raise ValueError('outline helper name collides with the source')
     if mode == 'NATIVE':
@@ -157,7 +159,8 @@ def verify_native(data, native, info, args):
             subprocess.run(common + ['--source', str(ref_path), '--function',
                            info['reference']], check=True, timeout=180)
             subprocess.run(common + ['--source', str(native_path), '--function',
-                           info['helper'], '--transformed'], check=True, timeout=180)
+                           info['helper'], '--transformed'] + (['--pair-fma'] if args.pair_fma else []),
+                           check=True, timeout=180)
             verified.append(hashlib.sha256(captured).hexdigest())
     info['verified_capture_sha256'] = verified
     info['capture_image'] = args.capture_image
@@ -176,6 +179,8 @@ def main():
     parser.add_argument('--source-sha256', help='reject changed generated source')
     parser.add_argument('--require-verified', action='store_true',
                         help='publish native output only after real captured reference/native replay')
+    parser.add_argument('--pair-fma', action='store_true',
+                        help='pair independent already-unrolled FMA operations; requires verified native replay')
     parser.add_argument('--verify-capture', type=Path, action='append', default=[])
     parser.add_argument('--capture-image', type=lambda s: int(s, 0))
     parser.add_argument('--replay-compiler')
@@ -191,7 +196,10 @@ def main():
             raise ValueError('verified mode requires NATIVE and an exact source SHA256')
         if args.verify_capture and not args.require_verified:
             raise ValueError('capture verification requires --require-verified')
-        output, info = outline(data, args.function, args.start, args.entry, args.exit, args.mode)
+        if args.pair_fma and not args.require_verified:
+            raise ValueError('--pair-fma requires --require-verified and real captures')
+        output, info = outline(data, args.function, args.start, args.entry, args.exit, args.mode,
+                               pair_fma=args.pair_fma)
         if args.require_verified:
             verify_native(data, output, info, args)
     except (ValueError, OSError, subprocess.SubprocessError) as error:

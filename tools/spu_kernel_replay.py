@@ -69,7 +69,34 @@ def extract(source, name, *, with_span=False, validate=True, allow_leaf=False):
     return (body, targets, (match.start(), end)) if with_span else (body, targets)
 
 
-def promote_registers(body, name):
+def pair_promoted_fma(code):
+    """Pack adjacent, independent operations from an already-unrolled loop.
+    Only whole-register FMA/FMS/FNMS with literal promoted-register operands
+    qualify. Reject cross-destination dependencies and all control barriers.
+    """
+    pattern = re.compile(r'\s*kr(\d+)\s*=\s*spu_(fma|fms|fnms)\(kr(\d+),\s*kr(\d+),\s*kr(\d+)\);\s*')
+    lines = code.splitlines(keepends=True)
+    output, pairs = [], 0
+    i = 0
+    while i < len(lines):
+        a = pattern.fullmatch(lines[i])
+        b = pattern.fullmatch(lines[i+1]) if i+1 < len(lines) else None
+        if (a and b and a[2] == b[2] and a[1] != b[1]
+                and a[1] not in b.group(3,4,5) and b[1] not in a.group(3,4,5)):
+            op = {'fma':0,'fms':1,'fnms':2}[a[2]]
+            operands = ', '.join('kr'+r for r in a.group(3,4,5)+b.group(3,4,5))
+            output.append('    { spu_fma_pair_result pair = spu_fma_pair(%d, %s); '
+                          'kr%s = pair.first; kr%s = pair.second; }\n' %
+                          (op, operands, a[1], b[1]))
+            pairs += 1
+            i += 2
+            continue
+        output.append(lines[i])
+        i += 1
+    return ''.join(output), pairs
+
+
+def promote_registers(body, name, *, pair_fma=False):
     """Temporary pure-leaf candidate; the production generated file is untouched.
 
     Only constant-index vector-register accesses are promoted. All referenced
@@ -173,15 +200,19 @@ static int @SAFE@(const spu_context* ctx) {
                     for r in sorted({int(m[1]) for m in refs}))
     opening = promoted.index('{')+1
     promoted = promoted[:opening] + guard + loads + promoted[opening:]
+    if pair_fma:
+        promoted, pairs = pair_promoted_fma(promoted)
+        if not pairs:
+            raise ValueError('no adjacent independent FMA pairs in selected block')
     return reference+'\n'+predicate+'\n'+promoted
 
 
-def extract_transformed(source, name, *, allow_leaf=False):
+def extract_transformed(source, name, *, allow_leaf=False, pair_fma=False):
     """Accept only the exact guarded transform reproduced from its pure baseline."""
     baseline, targets, ref_span = extract(source, name+'_reference', with_span=True, allow_leaf=allow_leaf)
     original = re.sub(r'\bvoid\s+'+re.escape(name+'_reference')+r'\b',
                       'void '+name, baseline, count=1)
-    expected = promote_registers(original.replace('\r\n', '\n'), name)
+    expected = promote_registers(original.replace('\r\n', '\n'), name, pair_fma=pair_fma)
     _, _, public_span = extract(source, name, with_span=True, validate=False)
     actual = source[ref_span[0]:public_span[1]]
     if actual.replace('\r\n', '\n') != expected:
@@ -355,6 +386,8 @@ def main():
                         help='test temporary guarded GPR-local candidate; no generated files changed')
     parser.add_argument('--transformed', action='store_true',
                         help='verify/replay a full source emitted by promote_spu_kernel.py')
+    parser.add_argument('--pair-fma', action='store_true',
+                        help='reproduce exact independent FMA pairing in a promoted block')
     parser.add_argument('--leaf-block', action='store_true',
                         help='explicitly allow a pure outlined block with no trampoline write')
     parser.add_argument('--benchmark-iterations', type=int, default=0,
@@ -365,6 +398,8 @@ def main():
     if args.transformed and args.promote_registers:
         parser.error('transformed source is already promoted')
     promoted_variant = args.promote_registers or args.transformed
+    if args.pair_fma and not promoted_variant:
+        parser.error('--pair-fma requires promotion or transformed replay')
     if args.benchmark_iterations < 0 or args.benchmark_iterations > 1000000:
         parser.error('benchmark iterations must be between 0 and 1000000')
     if args.benchmark_iterations and not promoted_variant:
@@ -379,11 +414,11 @@ def main():
         raise SystemExit('unsupported capture version/layout')
     text = args.source.read_text()
     if args.transformed:
-        body, targets = extract_transformed(text, args.function, allow_leaf=args.leaf_block)
+        body, targets = extract_transformed(text, args.function, allow_leaf=args.leaf_block, pair_fma=args.pair_fma)
     else:
         body, targets = extract(text, args.function, allow_leaf=args.leaf_block)
         if args.promote_registers:
-            body = promote_registers(body, args.function)
+            body = promote_registers(body, args.function, pair_fma=args.pair_fma)
     if not targets:
         # Only used to preserve a pre-existing TLS value in leaf replay. It is
         # never executed or written into the real capture.
