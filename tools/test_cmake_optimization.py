@@ -26,7 +26,8 @@ CPU = ["PS3RECOMP_SPU_DRAIN_FAST_RETURN", "PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX",
        "PS3RECOMP_PPU_VMX_NATIVE_PERMUTE", "PS3RECOMP_AUDIO_SSE2_MIX",
        "PS3RECOMP_SPU_LOCKLINE_SRW", "PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK"]
 XRD = ["PS3RECOMP_XRD664_WIDE_VMX", "PS3RECOMP_XRD664_SPU_HALFWORD",
-       "PS3RECOMP_XRD664_SMALL_DMA", "PS3RECOMP_XRD664_LOCK_SHARDS"]
+       "PS3RECOMP_XRD664_SMALL_DMA", "PS3RECOMP_XRD664_LOCK_SHARDS",
+       "PS3RECOMP_XRD664_SSE_ESTIMATES"]
 SDK = CPU + XRD + ["PS3RECOMP_D3D12_GPU_UPLOAD", "PS3RECOMP_D3D12_FRAME_COUNT"]
 
 
@@ -118,7 +119,7 @@ class OptimizationOptions(unittest.TestCase):
         self.configure("-UPS3RECOMP_XRD664_WIDE_VMX",
                        "-UPS3RECOMP_XRD664_LOCK_SHARDS",
                        "-UPS3RECOMP_D3D12_FRAME_COUNT", "-DTEST_WIN=OFF")
-        self.assertTrue(all(self.sdk[k] == "ON" for k in XRD[:3]))
+        self.assertTrue(all(self.sdk[k] == "ON" for k in XRD if k != "PS3RECOMP_XRD664_LOCK_SHARDS"))
         self.assertEqual(self.sdk[XRD[3]], "OFF")
         self.assertEqual(self.sdk["PS3RECOMP_D3D12_FRAME_COUNT"], "2")
         self.configure("-DPS3RECOMP_XRD_OPTIMIZE=OFF")

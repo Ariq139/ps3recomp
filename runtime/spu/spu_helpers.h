@@ -1982,6 +1982,9 @@ SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
     const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
     return spu__xe_st(spu__xe_cxflt(d, _mm_setzero_si128(), nz, i8));
 }
+#elif defined(SPU_SSE_ESTIMATES) && SPU_SSE_ESTIMATES && !defined(SPU_SCALAR_HELPERS) && \
+    !defined(__ARM_NEON) && !defined(_M_ARM64EC) && (defined(__SSE2__) || defined(_M_X64))
+#include "spu_sse_estimates.h"
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
 #include <arm_neon.h>
 /* fi and cflts four lanes at a time on ARM64 (the others keep their references).

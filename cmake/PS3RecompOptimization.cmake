@@ -57,7 +57,8 @@ macro(ps3recomp_resolve_runtime_optimizations)
     foreach(_ps3_feature IN ITEMS
             PS3RECOMP_XRD664_WIDE_VMX
             PS3RECOMP_XRD664_SPU_HALFWORD
-            PS3RECOMP_XRD664_SMALL_DMA)
+            PS3RECOMP_XRD664_SMALL_DMA
+            PS3RECOMP_XRD664_SSE_ESTIMATES)
         ps3recomp_optimization_value(${_ps3_feature} "${PS3RECOMP_XRD_OPTIMIZE}")
     endforeach()
     if(WIN32)

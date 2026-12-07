@@ -93,6 +93,24 @@ static HRESULT d3d12_compile_cached(
     const D3D_SHADER_MACRO* defines, ID3DInclude* include,
     LPCSTR entry_point, LPCSTR target, UINT flags1, UINT flags2,
     ID3DBlob** code, ID3DBlob** errors);
+
+typedef struct {
+    const char* source;
+    SIZE_T size;
+    const char* name;
+    const char* target;
+    ID3DBlob* blob;
+    ID3DBlob* errors;
+    HRESULT hr;
+    int miss;
+} d3d12_compile_request;
+static void d3d12_compile_pair(d3d12_compile_request* a,d3d12_compile_request* b);
+static int d3d12_parallel_compile_enabled(void)
+{
+    static int on=-1;if(on<0){const char* e=getenv("RSX_D3D12_PARALLEL_COMPILE");on=e && !strcmp(e,"1");}
+    return on;
+}
+
 static void d3d12_pipeline_cache_open(void);
 static void d3d12_pipeline_cache_save(void);
 
@@ -2671,6 +2689,47 @@ static void d3d12_vtex_masks(const rsx_state* st, u32* mask,
     if (one_d_mask) *one_d_mask = d1;
 }
 
+
+/* Four independent base-VP variants. Descriptors and bytecode remain alive
+ * until both compiler threads join; only the owner publishes PSO pointers.
+ * The guest-FP PSO cache and its draw-dependent state remain serial. */
+typedef struct {
+    ID3D12Device* device;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc[4];
+    ID3D12PipelineState* out[4];
+    HRESULT result[4];
+} d3d12_base_pso_batch;
+static void d3d12_base_pso_one(d3d12_base_pso_batch* b,unsigned i)
+{
+    b->result[i]=b->device->lpVtbl->CreateGraphicsPipelineState(b->device,
+        &b->desc[i],&IID_ID3D12PipelineState,(void**)&b->out[i]);
+}
+static DWORD WINAPI d3d12_base_pso_worker(LPVOID arg)
+{
+    d3d12_base_pso_batch* b=(d3d12_base_pso_batch*)arg;
+    d3d12_base_pso_one(b,1);d3d12_base_pso_one(b,3);return 0;
+}
+static HRESULT d3d12_build_base_variants(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+    ID3D12PipelineState** main,ID3D12PipelineState** z16,
+    ID3D12PipelineState** no_rt,ID3D12PipelineState** no_rt_z16)
+{
+    d3d12_base_pso_batch b={0};
+    b.device=s_d3d.device;
+    for(unsigned i=0;i<4;++i){
+        b.desc[i]=*pd;
+        b.desc[i].DSVFormat=(i&1u)?DXGI_FORMAT_D16_UNORM:DXGI_FORMAT_D24_UNORM_S8_UINT;
+        b.desc[i].NumRenderTargets=(i&2u)?0:1;
+    }
+    HANDLE thread=NULL;
+    if(d3d12_parallel_compile_enabled())thread=CreateThread(NULL,0,d3d12_base_pso_worker,&b,0,NULL);
+    if(thread){
+        d3d12_base_pso_one(&b,0);d3d12_base_pso_one(&b,2);
+        WaitForSingleObject(thread,INFINITE);CloseHandle(thread);
+    }else for(unsigned i=0;i<4;++i)d3d12_base_pso_one(&b,i);
+    *main=b.out[0];*z16=b.out[1];*no_rt=b.out[2];*no_rt_z16=b.out[3];
+    return b.result[0];
+}
+
 static void compile_vp(void)
 {
     extern int rsx_vp_decompile_textures(const uint8_t*, u32, u32, u32, u32,
@@ -2762,22 +2821,8 @@ static void compile_vp(void)
     pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
     pd.DepthStencilState.StencilEnable = FALSE;
     pd.SampleDesc.Count = 1;
-    hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&s_d3d.pipeline_state_vp);
-    pd.DSVFormat = DXGI_FORMAT_D16_UNORM;
-    s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-        s_d3d.device, &pd, &IID_ID3D12PipelineState,
-        (void**)&s_d3d.pipeline_state_vp_z16);
-    pd.NumRenderTargets = 0;
-    pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-    s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-        s_d3d.device, &pd, &IID_ID3D12PipelineState,
-        (void**)&s_d3d.pipeline_state_vp_no_rt);
-    pd.DSVFormat = DXGI_FORMAT_D16_UNORM;
-    s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-        s_d3d.device, &pd, &IID_ID3D12PipelineState,
-        (void**)&s_d3d.pipeline_state_vp_no_rt_z16);
-    pd.NumRenderTargets = 1;
-    pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    hr=d3d12_build_base_variants(&pd,&s_d3d.pipeline_state_vp,&s_d3d.pipeline_state_vp_z16,
+        &s_d3d.pipeline_state_vp_no_rt,&s_d3d.pipeline_state_vp_no_rt_z16);
 
     /* Second PSO: same VS but a COLOUR-only PS (no texture sample, no alpha
      * discard) for untextured 3D geometry (vkcube's cube). The atlas PS above
@@ -2796,24 +2841,9 @@ static void compile_vp(void)
                                  "main", "ps_5_0", 0, 0, &pcb, &ec)) && pcb) {
             pd.PS.pShaderBytecode = pcb->lpVtbl->GetBufferPointer(pcb);
             pd.PS.BytecodeLength  = pcb->lpVtbl->GetBufferSize(pcb);
-            HRESULT hr2 = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-                s_d3d.device, &pd, &IID_ID3D12PipelineState,
-                (void**)&s_d3d.pipeline_state_vp_color);
-            pd.DSVFormat = DXGI_FORMAT_D16_UNORM;
-            s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-                s_d3d.device, &pd, &IID_ID3D12PipelineState,
-                (void**)&s_d3d.pipeline_state_vp_color_z16);
-            pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-            pd.NumRenderTargets = 0;
-            s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-                s_d3d.device, &pd, &IID_ID3D12PipelineState,
-                (void**)&s_d3d.pipeline_state_vp_color_no_rt);
-            pd.DSVFormat = DXGI_FORMAT_D16_UNORM;
-            s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-                s_d3d.device, &pd, &IID_ID3D12PipelineState,
-                (void**)&s_d3d.pipeline_state_vp_color_no_rt_z16);
-            pd.NumRenderTargets = 1;
-            pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            HRESULT hr2=d3d12_build_base_variants(&pd,&s_d3d.pipeline_state_vp_color,
+                &s_d3d.pipeline_state_vp_color_z16,&s_d3d.pipeline_state_vp_color_no_rt,
+                &s_d3d.pipeline_state_vp_color_no_rt_z16);
             printf(SUCCEEDED(hr2) ? "[VP] colour pipeline ready\n"
                                   : "[VP] colour PSO FAIL (0x%08lX)\n", hr2);
             pcb->lpVtbl->Release(pcb);
@@ -3129,10 +3159,26 @@ static int vp_get_vs(const rsx_state* st)
         }
     }
     ID3DBlob* vb = NULL; ID3DBlob* e = NULL;
-    HRESULT hr = d3d12_compile_cached(hlsl, strlen(hlsl), "guest_vp2", NULL, NULL,
-                            "main", "vs_5_0", 0, 0, &vb, &e);
+    static char raw_hlsl[280 * 1024];
+    ID3DBlob* raw_blob=NULL;
+    ID3DBlob* raw_errors=NULL;
+    HRESULT raw_hr=E_FAIL;
+    const int paired=d3d12_parallel_compile_enabled() &&
+        rsx_raw_vertex_wrap_hlsl(hlsl,input_mask,raw_hlsl,sizeof(raw_hlsl));
+    HRESULT hr;
+    if(paired) {
+        d3d12_compile_request normal={hlsl,strlen(hlsl),"guest_vp2","vs_5_0"};
+        d3d12_compile_request raw={raw_hlsl,strlen(raw_hlsl),"guest_vp_raw","vs_5_0"};
+        d3d12_compile_pair(&normal,&raw);
+        vb=normal.blob;e=normal.errors;hr=normal.hr;
+        raw_blob=raw.blob;raw_errors=raw.errors;raw_hr=raw.hr;
+    } else hr=d3d12_compile_cached(hlsl,strlen(hlsl),"guest_vp2",NULL,NULL,
+                            "main","vs_5_0",0,0,&vb,&e);
     if (e) e->lpVtbl->Release(e);
     if (FAILED(hr) || !vb) {
+        if(vb)vb->lpVtbl->Release(vb);
+        if(raw_blob)raw_blob->lpVtbl->Release(raw_blob);
+        if(raw_errors)raw_errors->lpVtbl->Release(raw_errors);
         static int _e=0; if (PS3_LOG_FIRST(_e, 4)) printf("[VP] per-draw VS compile FAIL (hash=0x%08X)\n", hash);
         return -1;
     }
@@ -3143,6 +3189,8 @@ static int vp_get_vs(const rsx_state* st)
                                                sizeof(*entries) * (size_t)capacity);
         if (!entries) {
             vb->lpVtbl->Release(vb);
+            if(raw_blob)raw_blob->lpVtbl->Release(raw_blob);
+            if(raw_errors)raw_errors->lpVtbl->Release(raw_errors);
             fprintf(stderr, "[VP] cannot grow vertex program cache\n");
             return -1;
         }
@@ -3164,19 +3212,18 @@ static int vp_get_vs(const rsx_state* st)
     }
     s_d3d.vp_vs[slot].vs   = vb;
     s_d3d.vp_vs[slot].raw_vs = NULL;
-    static char raw_hlsl[280 * 1024];
-    if (rsx_raw_vertex_wrap_hlsl(hlsl, input_mask, raw_hlsl, sizeof(raw_hlsl))) {
-        ID3DBlob* errors = NULL;
-        HRESULT raw_hr = d3d12_compile_cached(raw_hlsl, strlen(raw_hlsl),
-            "guest_vp_raw", NULL, NULL, "main", "vs_5_0", 0, 0,
-            &s_d3d.vp_vs[slot].raw_vs, &errors);
-        if (FAILED(raw_hr)) {
-            static int failures = 0;
-            if (PS3_LOG_FIRST(failures, 8))
-                fprintf(stderr, "[VP] GPU fetch compile failed: %s\n",
-                    errors ? (const char*)errors->lpVtbl->GetBufferPointer(errors) : "unknown");
+    if(paired || rsx_raw_vertex_wrap_hlsl(hlsl,input_mask,raw_hlsl,sizeof(raw_hlsl))) {
+        if(!paired)raw_hr=d3d12_compile_cached(raw_hlsl,strlen(raw_hlsl),
+            "guest_vp_raw",NULL,NULL,"main","vs_5_0",0,0,&raw_blob,&raw_errors);
+        if(FAILED(raw_hr)) {
+            static int failures=0;
+            if(PS3_LOG_FIRST(failures,8))
+                fprintf(stderr,"[VP] GPU fetch compile failed: %s\n",
+                    raw_errors?(const char*)raw_errors->lpVtbl->GetBufferPointer(raw_errors):"unknown");
+            if(raw_blob){raw_blob->lpVtbl->Release(raw_blob);raw_blob=NULL;}
         }
-        if (errors) errors->lpVtbl->Release(errors);
+        s_d3d.vp_vs[slot].raw_vs=raw_blob;
+        if(raw_errors)raw_errors->lpVtbl->Release(raw_errors);
     }
     s_d3d.vp_vs[slot].uses_c03 =
         (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
@@ -4389,6 +4436,39 @@ static HRESULT d3d12_compile_cached(
         d3d12_shader_cache_write(source, source_size, source_name, entry_point,
                                  target, flags1, flags2, *code);
     return hr;
+}
+
+
+/* Only immutable source strings cross threads. Disk-cache lookup, counters,
+ * publication and renderer state remain on the owner thread. */
+static DWORD WINAPI d3d12_compile_worker(LPVOID opaque)
+{
+    d3d12_compile_request* r=(d3d12_compile_request*)opaque;
+    r->hr=D3DCompile(r->source,r->size,r->name,NULL,NULL,"main",r->target,0,0,&r->blob,&r->errors);
+    return 0;
+}
+static void d3d12_compile_pair(d3d12_compile_request* a,d3d12_compile_request* b)
+{
+    d3d12_compile_request* req[2]={a,b};
+    for(unsigned i=0;i<2;++i) {
+        d3d12_compile_request* r=req[i];
+        r->blob=r->errors=NULL;r->hr=S_OK;r->miss=0;
+        if(d3d12_shader_cache_read(r->source,r->size,r->name,"main",r->target,0,0,&r->blob))
+            ++s_perf_disk_shader_hits;
+        else {++s_perf_disk_shader_misses;r->miss=1;}
+    }
+    HANDLE thread=NULL;
+    if(a->miss && b->miss)thread=CreateThread(NULL,0,d3d12_compile_worker,b,0,NULL);
+    if(a->miss)d3d12_compile_worker(a);
+    if(b->miss) {
+        if(thread){WaitForSingleObject(thread,INFINITE);CloseHandle(thread);}
+        else d3d12_compile_worker(b);
+    }
+    for(unsigned i=0;i<2;++i) {
+        d3d12_compile_request* r=req[i];
+        if(r->miss && SUCCEEDED(r->hr) && r->blob)
+            d3d12_shader_cache_write(r->source,r->size,r->name,"main",r->target,0,0,r->blob);
+    }
 }
 
 static void d3d12_pipeline_cache_open(void)
