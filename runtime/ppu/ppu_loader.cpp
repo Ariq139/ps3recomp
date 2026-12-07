@@ -43,6 +43,12 @@
 #include "../ps3_console.h"
 extern "C" const char* cellGame_get_boot_path(void);
 #include "ps3emu/error_codes.h"
+/* This translation unit defines the slow ABI accessors. The generated
+ * lifted-code macros would rewrite those definitions into the inline
+ * wrappers and also bypass their diagnostic/coherency behavior. */
+#ifndef PPU_NO_INLINE_LOADS
+#define PPU_NO_INLINE_LOADS 1
+#endif
 #include "ppu_recomp.h"
 #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
