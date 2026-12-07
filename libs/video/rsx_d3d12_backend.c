@@ -885,6 +885,10 @@ static u32 s_duck_off = 0;   /* as RESOLVED (what the uploader sees)   */
 #include "rsx_constant_snapshot_cache.h"
 _Static_assert(VP_CB_STRIDE == RSX_CONSTANT_SNAPSHOT_BYTES, "constant cache stride");
 static rsx_constant_snapshot_cache s_vp_cb_cache;
+static const rsx_state* s_vp_const_owner;
+static u64 s_vp_const_epoch,s_vp_const_revision;
+static unsigned s_vp_const_audits;
+static int s_vp_const_failed;
 #include "rsx_fp_snapshot_cache.h"
 _Static_assert(VP_FPCB_STRIDE == RSX_FP_SNAPSHOT_STRIDE, "FP snapshot stride");
 _Static_assert(VP_FP_MAX_CONSTANTS == RSX_FP_SNAPSHOT_MAX_CONSTANTS, "FP snapshot count");
@@ -7004,9 +7008,35 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
      * viewport float4s in VPConst (offset 8224). */
     memcpy(tail + 2u * 16u, &st->transform_branch_bits, sizeof(st->transform_branch_bits));
     u8* upload = (u8*)s_d3d.vp_cb_mapped + (u64)s_d3d.vp_parity * MAX_DRAWS * VP_CB_STRIDE;
-    dr->vp_cb_slot = split_mode
+    const rsx_vp_generation* gen=&st->vp_constant_generation;
+    const int tracked=split_mode && bank==st->vertex_constants && gen->epoch &&
+        !s_vp_const_failed;
+    int equal=0;
+    if(tracked && s_vp_cb_cache.valid && s_vp_const_owner==st &&
+        s_vp_const_epoch==gen->epoch && s_vp_const_revision<=gen->revision &&
+        !memcmp(s_vp_cb_cache.bytes+bank_bytes,tail,VP_CB_STRIDE-bank_bytes)) {
+        equal=1;
+        if(s_vp_const_revision!=gen->revision)
+            for(u32 i=0;i<bank_bytes/RSX_VP_GEN_BLOCK;++i) {
+                if(gen->changed[i]<=s_vp_const_revision)continue;
+                const u32 off=i*RSX_VP_GEN_BLOCK;
+                if(memcmp(s_vp_cb_cache.bytes+off,(const u8*)bank+off,RSX_VP_GEN_BLOCK)) {
+                    equal=0; break;
+                }
+            }
+        /* Periodically audit the skipped ranges. Any disagreement disables
+         * generation reuse for this backend lifetime. */
+        if(equal && (++s_vp_const_audits&63u)==0 &&
+           memcmp(s_vp_cb_cache.bytes,bank,bank_bytes)) {
+            equal=0; s_vp_const_failed=1;
+        }
+    }
+    dr->vp_cb_slot = equal ? s_vp_cb_cache.slot : split_mode
         ? rsx_constant_snapshot_record_split(&s_vp_cb_cache, bank, snapshot, slot, upload)
         : rsx_constant_snapshot_record(&s_vp_cb_cache, snapshot, slot, upload);
+    s_vp_const_owner=tracked && !s_vp_const_failed ? st : NULL;
+    s_vp_const_epoch=gen->epoch;
+    s_vp_const_revision=gen->revision;
 
 }
 
@@ -13314,6 +13344,11 @@ static rsx_backend s_d3d12_backend = {0};
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
+    s_vp_cb_cache.valid=0;
+    s_vp_const_owner=NULL;
+    s_vp_const_epoch=s_vp_const_revision=0;
+    s_vp_const_audits=0;
+    s_vp_const_failed=0;
     memset(s_fp_blob_heads,0,sizeof(s_fp_blob_heads));
     memset(s_footprints,0,sizeof(s_footprints));
     s_rt_key_index_valid=0;

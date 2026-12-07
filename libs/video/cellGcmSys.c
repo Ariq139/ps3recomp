@@ -1726,6 +1726,21 @@ static void nv3089_scale_row32(u8* dst,const u8* src,const u32* indices,u32 n)
  * The source must be stable for this FIFO operation, as for the staged
  * tiled path. Overlap, wrap, clipped invalid coordinates and MAIN-memory
  * mappings retain the original scalar path. */
+/* The row-copy experiment is only for the already-proven disjoint LOCAL
+ * scaling route. Keep per-word publication if any reservation or inline
+ * write diagnostic is active. The guest must not sample partially written
+ * LOCAL surfaces during a FIFO transfer (same contract as ROWCOPY). */
+static int nv3089_bulk_row(u32 dst,const u8* row,u32 bytes)
+{
+    static int enabled=-1;
+    if(enabled<0) { const char* e=getenv("GCM_NV3089_BULK_ROW");
+        enabled=e && !strcmp(e,"1"); }
+    if(!enabled || !bytes || g_ww_lo<g_ww_hi || g_resv_store_active>0 ||
+       vm_block_reserved(dst,bytes))return 0;
+    vm_memcpy_to(dst,row,bytes);
+    return 1;
+}
+
 static int nv3089_linear_scale32(u32 src,u32 dst,u32 in_pitch,u32 dst_pitch,
     u32 in_w,u32 in_h,u32 out_x,u32 out_y,u32 out_w,u32 out_h,
     u32 u0,u32 v0,u32 cx0,u32 cy0,u32 cx1,u32 cy1)
@@ -1759,6 +1774,7 @@ static int nv3089_linear_scale32(u32 src,u32 dst,u32 in_pitch,u32 dst_pitch,
         const u8* src_row=vm_base+(u64)src+(u64)sy*in_pitch;
         nv3089_scale_row32(row,src_row,indices,xb-xa);
         const u32 de=(u32)((u64)dst+((u64)out_y+y)*dst_pitch+((u64)out_x+xa)*4u);
+        if(nv3089_bulk_row(de,row,(xb-xa)*4u))continue;
         for(u32 i=0;i<xb-xa;++i) {
             u32 raw;memcpy(&raw,row+(size_t)i*4u,4u);
             vm_write32(de+i*4u,ps3_bswap32(raw));
@@ -3069,6 +3085,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * its VP writes. Other states and fixtures retain exact comparison. */
         rsx_vp_generation_init(&s_state.vp_generation,1);
 #endif
+        /* Only the process-lifetime FIFO state has an audited writer set. */
+        { const char* e=getenv("RSX_D3D12_VP_CONSTANT_GENERATION");
+          if(e && !strcmp(e,"1"))rsx_vp_generation_init(&s_state.vp_constant_generation,1); }
         s_inited = 1;
     }
     const int wdiag = gcm_word_diag();
