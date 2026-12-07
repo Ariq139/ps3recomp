@@ -27,6 +27,8 @@
 #include <vector>
 #include <atomic>
 #include <new>
+#include <mutex>
+#include <algorithm>
 #ifdef _WIN32
 #  include <windows.h>
 #else
@@ -55,6 +57,7 @@ extern "C" const char* cellGame_get_boot_path(void);
 #include <unistd.h>
 #endif
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
+static uint32_t ppu_prof_resolve_host_exception(void* ra);
 
 /* Resolve the GUEST function on the host stack (closest lifted entry below
  * each frame) -- the same trick the [BLOCK] profiler uses. */
@@ -1466,7 +1469,7 @@ static LONG WINAPI ppu_guard_veh(EXCEPTION_POINTERS* ep)
             uint32_t guest = (uint32_t)(tgt - (uintptr_t)vm_base);
             char* mbase = (char*)GetModuleHandleA(NULL);
             { extern uint32_t ppu_prof_resolve_host(void*);
-              uint32_t gfn = ppu_prof_resolve_host((void*)ep->ContextRecord->Rip);
+              uint32_t gfn = ppu_prof_resolve_host_exception((void*)ep->ContextRecord->Rip);
               fprintf(stderr, "[GUARD] WRITE guest=0x%08X from RIP rva=0x%llX guest-fn=0x%08X%s\n",
                       guest, (unsigned long long)((char*)ep->ContextRecord->Rip - mbase), gfn,
                       (guest == s_guard_ea) ? "  <<< watched addr!" : ""); }
@@ -2485,6 +2488,8 @@ static uint32_t g_addr[PPU_HASH_SIZE];
 static ppu_fn   g_fn[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 static uint32_t g_fn_gen = 0;   /* bumped by every registration; see ppu_lookup_icall */
+static std::mutex g_registry_prof_lock; /* registration and inverse snapshot rebuild */
+static std::atomic<uint64_t> g_prof_gen{1};
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
 static PpuPagedRegistry<ppu_fn> g_paged_registry;
 #endif
@@ -2494,10 +2499,12 @@ static inline void ppu_publish_registration(uint32_t a, ppu_fn fn)
     g_paged_registry.record(a, fn);
 #endif
     __atomic_fetch_add(&g_fn_gen, 1u, __ATOMIC_RELEASE);
+    g_prof_gen.fetch_add(1, std::memory_order_release);
 }
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
+    const std::lock_guard<std::mutex> lock(g_registry_prof_lock);
     uint32_t a = (uint32_t)addr;
     uint32_t i = ppu_hash_home(a);
     /* Bounded probe: never loop past the whole table. A full table (function
@@ -2515,58 +2522,71 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
                 "0x%08X dropped\n", g_fn_count, (unsigned)PPU_HASH_SIZE, a);
 }
 
-/* Host-RA -> guest-function resolver for the sampling profiler. The lifted
- * ABI does not maintain guest lr, so the only reliable callsite breadcrumb at
- * syscall time is the HOST return address; map it to the lifted function's
- * guest address via the (host fn ptr -> guest addr) inverse of the registry.
- * Built lazily on first use (registration is boot-time-only). */
-static struct { void* host; uint32_t guest; } g_inv[PPU_HASH_SIZE];
-static uint32_t g_inv_n = 0;
-static uint32_t ppu_prof_resolve_host_slow(void* ra);
+/* The inverse map is rebuilt under the same mutex as registration.
+ * A generation-qualified TLS cache never reads the mutable inverse array.
+ * The try-lock path is for exception diagnostics (which may interrupt the
+ * thread while it owns the lock); an unavailable result is not cached. */
+static struct HostGuest { uintptr_t host; uint32_t guest; } g_inv[PPU_HASH_SIZE];
+static uint32_t g_inv_n;
+static uint64_t g_inv_generation;
+static uint32_t ppu_prof_resolve_host_locked(void* ra, uint64_t generation)
+{
+    if (g_inv_generation != generation) {
+        g_inv_n = 0;
+        for (uint32_t i = 0; i < PPU_HASH_SIZE; ++i)
+            if (g_fn[i]) g_inv[g_inv_n++] = HostGuest{(uintptr_t)g_fn[i],g_addr[i]};
+        std::sort(g_inv,g_inv+g_inv_n,[](const HostGuest& a,const HostGuest& b) {
+            return a.host < b.host || (a.host == b.host && a.guest < b.guest);
+        });
+        g_inv_generation = generation;
+    }
+    const uintptr_t target = (uintptr_t)ra;
+    uint32_t lo=0,hi=g_inv_n;
+    while (lo<hi) {
+        const uint32_t mid=lo+(hi-lo)/2;
+        if(g_inv[mid].host<=target) lo=mid+1; else hi=mid;
+    }
+    return lo ? g_inv[lo-1].guest : 0;
+}
+static uint32_t ppu_prof_resolve_host_exception(void* ra)
+{
+    /* The diagnostic must never wait on a lock that the faulting thread
+     * may own. Do not touch the TLS cache from this re-entrant path. */
+    if (!g_registry_prof_lock.try_lock()) return 0;
+    const std::lock_guard<std::mutex> lock(g_registry_prof_lock,std::adopt_lock);
+    return ppu_prof_resolve_host_locked(ra,g_prof_gen.load(std::memory_order_relaxed));
+}
 extern "C" uint32_t ppu_prof_resolve_host(void* ra)
 {
-    /* Every lv2 syscall and HLE call stamps its caller for the sampling
-     * profiler, and the binary search below missed the cache on most of its
-     * steps: in God of War HD gameplay it was a third of lv2_syscall. Call
-     * sites are few, so each thread keeps its last answer per site. The
-     * inverse table is built once, so an answer does not go stale. */
+    static PPU_THREAD_LOCAL uint64_t cache_generation;
 #if defined(PS3RECOMP_PPU_PROF_ASSOC_CACHE) && PS3RECOMP_PPU_PROF_ASSOC_CACHE
-    static PPU_THREAD_LOCAL PpuLookupCache<uint32_t,128> t_ra;
-    uint32_t cached;
-    if (g_inv_n && t_ra.get((uintptr_t)ra,0,cached)) return cached;
-    const uint32_t g = ppu_prof_resolve_host_slow(ra);
-    if (g_inv_n) t_ra.put((uintptr_t)ra,0,g);
-    return g;
+    static PPU_THREAD_LOCAL PpuLookupCache<uint32_t,128> cache;
 #else
-    struct RaSlot { void* ra; uint32_t guest; };
-    static PPU_THREAD_LOCAL RaSlot t_ra[256];
-    RaSlot& slot = t_ra[((uintptr_t)ra >> 2) & 255u];
-    if (slot.ra == ra && g_inv_n) return slot.guest;
-    const uint32_t g = ppu_prof_resolve_host_slow(ra);
-    if (g_inv_n) { slot.ra = ra; slot.guest = g; }
-    return g;
+    struct RaSlot { void* ra; uint32_t guest; bool valid; };
+    static PPU_THREAD_LOCAL RaSlot cache[256];
 #endif
-}
-
-static uint32_t ppu_prof_resolve_host_slow(void* ra)
-{
-    if (!g_inv_n) {
-        for (uint32_t i = 0; i < PPU_HASH_SIZE; i++)
-            if (g_fn[i]) { g_inv[g_inv_n].host = (void*)g_fn[i]; g_inv[g_inv_n].guest = g_addr[i]; g_inv_n++; }
-        /* insertion-sort-free: qsort by host ptr */
-        qsort(g_inv, g_inv_n, sizeof(g_inv[0]),
-              [](const void* a, const void* b) -> int {
-                  const void* ha = ((decltype(&g_inv[0]))a)->host;
-                  const void* hb = ((decltype(&g_inv[0]))b)->host;
-                  return ha < hb ? -1 : (ha > hb ? 1 : 0);
-              });
-        if (!g_inv_n) return 0;
+    uint64_t generation=g_prof_gen.load(std::memory_order_acquire);
+    if(cache_generation!=generation) {
+        memset(&cache,0,sizeof cache);
+        cache_generation=generation;
     }
-    /* greatest host fn <= ra */
-    uint32_t lo = 0, hi = g_inv_n;
-    while (lo < hi) { uint32_t mid = (lo + hi) / 2;
-        if (g_inv[mid].host <= ra) lo = mid + 1; else hi = mid; }
-    return lo ? g_inv[lo - 1].guest : 0;
+    uint32_t guest;
+#if defined(PS3RECOMP_PPU_PROF_ASSOC_CACHE) && PS3RECOMP_PPU_PROF_ASSOC_CACHE
+    if(cache.get((uintptr_t)ra,0,guest)) return guest;
+#else
+    RaSlot& slot=cache[((uintptr_t)ra>>2)&255u];
+    if(slot.valid && slot.ra==ra) return slot.guest;
+#endif
+    const std::lock_guard<std::mutex> lock(g_registry_prof_lock);
+    generation=g_prof_gen.load(std::memory_order_relaxed);
+    if(cache_generation!=generation) { memset(&cache,0,sizeof cache); cache_generation=generation; }
+    guest=ppu_prof_resolve_host_locked(ra,generation);
+#if defined(PS3RECOMP_PPU_PROF_ASSOC_CACHE) && PS3RECOMP_PPU_PROF_ASSOC_CACHE
+    cache.put((uintptr_t)ra,0,guest);
+#else
+    slot=RaSlot{ra,guest,true};
+#endif
+    return guest;
 }
 
 static ppu_fn ppu_lookup(uint32_t a);
@@ -3016,9 +3036,82 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
     }
 }
 
+static void ppu_execute_registered(ppu_context* ctx,uint32_t addr,ppu_fn fn)
+{
+    /* Recursion-depth guard: a malformed/cyclic jump table (or a tail-call
+     * chain that never converges) can dispatch recursively without bound
+     * and blow the host stack. Cap the depth, log once, then unwind. */
+    int& s_depth = g_dispatch_depth;
+    if (s_depth > 4000) {
+        static int warned = 0;
+        if (PS3_LOG_FIRST(warned, 8))
+            fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, s_depth);
+        return;
+    }
+    s_depth++;
+    /* PPU_TOCFIX: the dispatched function's TOC (r2) is the OPD toc we were
+     * called with. Tail-call trampoline links (`b target`) are intra-module, so
+     * they must all run with THIS same r2. A link that does a cross-module call
+     * and then restores r2 from a stale [r1+0x28] frame slot (shared across the
+     * tail-call chain) can leave r2 corrupted for the next link -> the metaclass
+     * deserializer ran with a wrong TOC -> garbage globals -> abort. Re-pin r2
+     * to the dispatched toc before each link so the chain stays consistent. */
+    uint32_t _toc0 = (uint32_t)ctx->gpr[2];
+    static int _tf=-1; if(_tf<0)_tf=getenv("PPU_TOCFIX")?1:0;
+    if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
+    g_vcall_sp++;
+    fn(ctx);
+    while (g_trampoline_fn) {
+        void (*tf)(void*) = g_trampoline_fn;
+        g_trampoline_fn = 0;
+        if (_tf) ctx->gpr[2] = _toc0;
+        tf(ctx);
+    }
+    if (g_vcall_sp > 0) g_vcall_sp--;
+    /* PPU_RETWATCH=<hex>: catch the first vcall(s) whose RETURN value (r3)
+     * equals this, pinning the exact virtual method that produces the poison. */
+    { static int64_t rw=-2; if(rw==-2){const char*e=getenv("PPU_RETWATCH"); rw=e?(int64_t)strtoul(e,0,16):-1;}
+      if(rw>=0 && (uint32_t)ctx->gpr[3]==(uint32_t)rw){ static int _n=0; if(PS3_LOG_FIRST(_n, 8)){
+        fprintf(stderr,"[RETWATCH] vcall -> func_%08X returned r3=0x%08X\n", addr, (uint32_t)rw);
+#ifdef _WIN32
+        void* bt[16]; unsigned short fr=RtlCaptureStackBackTrace(0,16,bt,0);
+        char ln[760]; int p=snprintf(ln,sizeof ln,"      RET-hostbt:");
+        for(int i=0;i<fr&&i<10;i++){ uintptr_t tgt=(uintptr_t)bt[i]; uint32_t bg=0; uintptr_t bh=0;
+          for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
+          if(bg&&(tgt-bh)<0x1400) p+=snprintf(ln+p,sizeof(ln)-p," func_%08X+0x%llX",bg,(unsigned long long)(tgt-bh)); }
+        fprintf(stderr,"%s\n",ln);
+#endif
+      } } }
+    s_depth--;
+
+}
+
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+static bool ppu_icall_fast_enabled()
+{
+    /* Same startup-only diagnostic policy as the legacy checks. All
+     * non-null recovery and explicit-target dispatches still go slow. */
+    static const bool enabled=[] {
+        const char* const keys[]={"BCTRL_RING","PS3_BREADCRUMB","PPU_TOCWATCH","PS3_CALLTRACE","PS3_CALLTRACE_LR","PS3_CALLTRACE_TO","PS3_CALLTRACE_FROM","PS3_CALLTRACE_R5","FLOW_FORCE_RTCFG","SPURS_TRACE","PS3_PRX_CALLTRACE","PPU_RETWATCH","PPU_TOCFIX"};
+        for(const char* key:keys) if(getenv(key)) return false;
+        return true;
+    }();
+    return enabled;
+}
+#endif
+
 static void ps3_indirect_call_impl(ppu_context* ctx)
 {
     g_active_ctx = ctx;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    if(ppu_icall_fast_enabled() && !g_icall_target_set) {
+        const uint32_t target=(uint32_t)ctx->ctr;
+        if(target) if(ppu_fn fn=ppu_lookup_icall(target)) {
+            ppu_execute_registered(ctx,target,fn);
+            return;
+        }
+    }
+#endif
     /* BCTRL_RING=1: keep the last N indirect-call targets per thread, and let
      * anything that can name a moment dump them. A render path built out of
      * function pointers and vtables -- a scene graph -- cannot be mapped from
@@ -3287,54 +3380,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
             fn = fn2;
         }
     }
-    if (fn) {
-        /* Recursion-depth guard: a malformed/cyclic jump table (or a tail-call
-         * chain that never converges) can dispatch recursively without bound
-         * and blow the host stack. Cap the depth, log once, then unwind. */
-        int& s_depth = g_dispatch_depth;
-        if (s_depth > 4000) {
-            static int warned = 0;
-            if (PS3_LOG_FIRST(warned, 8))
-                fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, s_depth);
-            return;
-        }
-        s_depth++;
-        /* PPU_TOCFIX: the dispatched function's TOC (r2) is the OPD toc we were
-         * called with. Tail-call trampoline links (`b target`) are intra-module, so
-         * they must all run with THIS same r2. A link that does a cross-module call
-         * and then restores r2 from a stale [r1+0x28] frame slot (shared across the
-         * tail-call chain) can leave r2 corrupted for the next link -> the metaclass
-         * deserializer ran with a wrong TOC -> garbage globals -> abort. Re-pin r2
-         * to the dispatched toc before each link so the chain stays consistent. */
-        uint32_t _toc0 = (uint32_t)ctx->gpr[2];
-        static int _tf=-1; if(_tf<0)_tf=getenv("PPU_TOCFIX")?1:0;
-        if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
-        g_vcall_sp++;
-        fn(ctx);
-        while (g_trampoline_fn) {
-            void (*tf)(void*) = g_trampoline_fn;
-            g_trampoline_fn = 0;
-            if (_tf) ctx->gpr[2] = _toc0;
-            tf(ctx);
-        }
-        if (g_vcall_sp > 0) g_vcall_sp--;
-        /* PPU_RETWATCH=<hex>: catch the first vcall(s) whose RETURN value (r3)
-         * equals this, pinning the exact virtual method that produces the poison. */
-        { static int64_t rw=-2; if(rw==-2){const char*e=getenv("PPU_RETWATCH"); rw=e?(int64_t)strtoul(e,0,16):-1;}
-          if(rw>=0 && (uint32_t)ctx->gpr[3]==(uint32_t)rw){ static int _n=0; if(PS3_LOG_FIRST(_n, 8)){
-            fprintf(stderr,"[RETWATCH] vcall -> func_%08X returned r3=0x%08X\n", addr, (uint32_t)rw);
-#ifdef _WIN32
-            void* bt[16]; unsigned short fr=RtlCaptureStackBackTrace(0,16,bt,0);
-            char ln[760]; int p=snprintf(ln,sizeof ln,"      RET-hostbt:");
-            for(int i=0;i<fr&&i<10;i++){ uintptr_t tgt=(uintptr_t)bt[i]; uint32_t bg=0; uintptr_t bh=0;
-              for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-              if(bg&&(tgt-bh)<0x1400) p+=snprintf(ln+p,sizeof(ln)-p," func_%08X+0x%llX",bg,(unsigned long long)(tgt-bh)); }
-            fprintf(stderr,"%s\n",ln);
-#endif
-          } } }
-        s_depth--;
-        return;
-    }
+    if (fn) { ppu_execute_registered(ctx,addr,fn); return; }
     /* Garbage virtual-call guard: a call target that resolves to no registered
      * function AND lands in the data/string-pool range (0x10000000..0x30000000 is
      * mapped data/SPURS/heap, never valid PPU code -- game .text is <0x10000000,
