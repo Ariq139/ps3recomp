@@ -19,6 +19,7 @@
 #include "rsx_tiling.h"
 #include "rsx_vertex_formats.h"
 #include "rsx_vp_decompiler.h"
+#include "rsx_tex_layout_cache.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,8 @@ extern u32 ppu_vm_size;
 #define ENG_MAX_SURFACES   64
 #define ENG_MAX_ZDEPTHS    64
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
+#define RSX_TEXTURE_REGISTRY_CAP ENG_MAX_TEXTURES
+#include "rsx_texture_registry.h"
 #define ENG_MAX_VTEXTURES  64
 #define ENG_MAX_PIPELINES  8192
 #define ENG_PIPELINE_INDEX 16384u        /* open-addressed key index, 2x the table */
@@ -164,6 +167,7 @@ typedef struct {
     u64 last_use_serial;
     u32 depth;                  /* slices of a 3D texture, else 1 */
     u32 levels;                 /* SET_TEXTURE_FORMAT mipmap count it was built with */
+    u32 span;                   /* exact guest span for this full texture key */
     int rewritten;              /* guest bytes rewritten by the engine itself */
 
 } eng_texture;
@@ -222,6 +226,10 @@ static struct {
     u32 n_zdepths;
     eng_texture textures[ENG_MAX_TEXTURES];
     u32 n_textures;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    rsx_texture_registry texture_registry;
+    rsx_tex_layout_cache texture_layouts;
+#endif
     eng_pipeline pipelines[ENG_MAX_PIPELINES];
     u32 n_pipelines;
     u16 pipeline_index[ENG_PIPELINE_INDEX];   /* pipelines[] slot + 1, 0 = empty */
@@ -1448,26 +1456,34 @@ static rsx_be_format eng_texfmt(rsx_texfmt f)
 /* How many guest bytes a texture occupies: the whole mip chain, times six for
  * a cube map. That is what the content hash has to cover, or a title
  * animating one face or one lower level keeps its stale upload. */
-static u32 eng_texture_span(u32 fmt, u32 w, u32 h, u32 levels, u32 pitch, int cube)
+static const rsx_tex_level* eng_texture_layout(u32 fmt,u32 w,u32 h,u32 levels,u32 pitch,
+                                               rsx_tex_level* scratch,u32* n)
 {
-    if (cube) return rsx_texture_cube_face_stride(fmt, w, h, levels, pitch) * 6u;
-    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
-    const u32 n = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
-    if (!n) return 0;
-    return lv[n - 1].offset + lv[n - 1].tl.face_bytes;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    const rsx_tex_layout_key key={fmt,w,h,pitch,levels,1};
+    return rsx_tex_layout_get(&g.texture_layouts,key,scratch,n,1);
+#else
+    *n=rsx_texture_mip_chain(fmt,w,h,levels,pitch,scratch);
+    return scratch;
+#endif
 }
 
-/* A 3D texture: each level is `depth` slices (halving with the level), one
- * face_bytes each -- consecutive for a linear image, one Morton block for a
- * swizzled one. */
-static u32 eng_texture_span_3d(u32 fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch)
+/* Layout is immutable geometry, independent of guest contents. A 3D
+ * texture has depth slices per level; cube faces start at 128-byte
+ * boundaries, exactly as in rsx_texture_cube_face_stride. */
+static u32 eng_texture_layout_span(const rsx_tex_level* lv,u32 n,u32 depth,int cube)
 {
-    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
-    const u32 n = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
-    if (!n) return 0;
-    u32 total = 0, d = depth ? depth : 1u;
-    for (u32 m = 0; m < n; m++) { total += lv[m].tl.face_bytes * d; if (d > 1) d >>= 1; }
-    return total;
+    if(!n) return 0;
+    if(depth>1) {
+        u32 total=0;
+        for(u32 m=0;m<n;++m) {
+            total+=lv[m].tl.face_bytes*depth;
+            if(depth>1) depth>>=1;
+        }
+        return total;
+    }
+    const u32 total=lv[n-1].offset+lv[n-1].tl.face_bytes;
+    return cube ? ((total+127u)&~127u)*6u : total;
 }
 
 /* Slice z of a swizzled 3D level, de-interleaved into row-major rows of
@@ -1586,8 +1602,9 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                               u32 levels, u32 pitch, int cube, u32 remap, u32 depth,
                               u32 into)
 {
-    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
-    const u32 nlv = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
+    rsx_tex_level scratch[RSX_MAX_TEXTURE_LEVELS];
+    u32 nlv;
+    const rsx_tex_level* lv=eng_texture_layout(fmt,w,h,levels,pitch,scratch,&nlv);
     if (!nlv || !lv[0].tl.face_bytes) return 0;
     /* A volume: every slice of every level decoded and uploaded on its own.
      * inFAMOUS 2's occlusion volumes read an 8x8x8 cone LUT; uploaded as its
@@ -1597,7 +1614,7 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
      * blocks interleaved) drew dark squares where the smoke was. */
     if (!into && depth > 1 && !cube && g.be->texture_create_3d && g.be->texture_upload_3d &&
         (lv[0].tl.compressed || lv[0].tl.bytes_per_texel)) {
-        const u32 span = eng_texture_span_3d(fmt, w, h, depth, levels, pitch);
+        const u32 span = eng_texture_layout_span(lv,nlv,depth,0);
         const u8* src = eng_guest_linear(location, offset, span);
         if (!src) return 0;
         const u32 handle = g.be->texture_create_3d(g.be->user, eng_texfmt(lv[0].tl.fmt),
@@ -1639,9 +1656,8 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         return handle;
     }
     const u32 faces = cube ? 6u : 1u;
-    const u32 face_stride = cube
-        ? rsx_texture_cube_face_stride(fmt, w, h, levels, pitch) : 0u;
-    const u32 span = eng_texture_span(fmt, w, h, levels, pitch, cube);
+    const u32 span=eng_texture_layout_span(lv,nlv,1,cube);
+    const u32 face_stride=cube ? ((lv[nlv-1].offset+lv[nlv-1].tl.face_bytes+127u)&~127u) : 0u;
     const u8* src = eng_guest_linear(location, offset, span);
     if (!src) return 0;
 
@@ -1679,34 +1695,37 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
 {
     if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
     if (!depth) depth = 1;
-    const u32 span = depth > 1 ? eng_texture_span_3d(fmt, w, h, depth, levels, pitch)
-                               : eng_texture_span(fmt, w, h, levels, pitch, cube);
-    if (!span) return 0;
-
-    /* A scene binds the same few hundred textures every frame, and a linear
-     * scan of the whole cache per bind averaged several hundred entries.
-     * Remember where each key was last found; a remembered slot is used only
-     * if its entry still matches, otherwise the scan runs as before. Keys are
-     * unique in the cache, so the result is the same either way. */
-    static u16 s_slot_memo[4096];
-    const u32 memo = (offset >> 4 ^ offset >> 16 ^ fmt * 0x9E37u ^ w * 31u ^ h ^
-                      location << 11) & 4095u;
-#define ENG_TEXTURE_KEY_MATCHES(e) ((e)->location == location && (e)->offset == offset && \
-        (e)->format == fmt && (e)->width == w && (e)->height == h && \
-        (e)->pitch == pitch && (e)->remap == remap && \
-        (e)->cubemap == (u32)(cube != 0) && (e)->depth == depth)
-    eng_texture* hit = NULL;
-    if (s_slot_memo[memo] < g.n_textures && ENG_TEXTURE_KEY_MATCHES(&g.textures[s_slot_memo[memo]])) {
-        hit = &g.textures[s_slot_memo[memo]];
-    } else {
-        for (u32 i = 0; i < g.n_textures; i++)
-            if (ENG_TEXTURE_KEY_MATCHES(&g.textures[i])) {
-                hit = &g.textures[i];
-                s_slot_memo[memo] = (u16)i;
-                break;
-            }
+    const rsx_texture_key key={location,offset,fmt,w,h,pitch,remap,(u32)(cube!=0),depth,levels};
+    eng_texture* hit=NULL;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    const int found=rsx_texture_registry_find(&g.texture_registry,&key);
+    if(found>=0) hit=&g.textures[found];
+#else
+    /* Baseline keeps the existing direct-mapped hint and linear fallback.
+     * Both paths now include mip count in the exact resource identity. */
+    static u32 s_slot_memo[4096];
+    const u32 memo=(offset>>4 ^ offset>>16 ^ fmt*0x9E37u ^ w*31u ^ h ^
+                    location<<11 ^ levels*0x85EBu)&4095u;
+#define ENG_TEXTURE_KEY_MATCHES(e) ((e)->location==location && (e)->offset==offset && \
+    (e)->format==fmt && (e)->width==w && (e)->height==h && (e)->pitch==pitch && \
+    (e)->remap==remap && (e)->cubemap==(u32)(cube!=0) && (e)->depth==depth && (e)->levels==levels)
+    if(s_slot_memo[memo]<g.n_textures && ENG_TEXTURE_KEY_MATCHES(&g.textures[s_slot_memo[memo]]))
+        hit=&g.textures[s_slot_memo[memo]];
+    else for(u32 i=0;i<g.n_textures;++i) if(ENG_TEXTURE_KEY_MATCHES(&g.textures[i])) {
+        hit=&g.textures[i]; s_slot_memo[memo]=i; break;
     }
 #undef ENG_TEXTURE_KEY_MATCHES
+    (void)key;
+#endif
+    u32 span;
+    if(hit) span=hit->span;
+    else {
+        rsx_tex_level scratch[RSX_MAX_TEXTURE_LEVELS];
+        u32 n;
+        const rsx_tex_level* lv=eng_texture_layout(fmt,w,h,levels,pitch,scratch,&n);
+        span=eng_texture_layout_span(lv,n,depth,cube);
+    }
+    if(!span) return 0;
     if (hit) {
         eng_texture* e = hit;
         if (e->handle && e->last_hash_frame != g.frames) {
@@ -1758,18 +1777,27 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
             }
         }
         e->last_use_serial = ++g.texture_use_serial;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        rsx_texture_registry_touch(&g.texture_registry,(u32)(e-g.textures));
+#endif
         return e->handle;
     }
 
     u32 index;
     u32 evicted = 0;
     if (g.n_textures < ENG_MAX_TEXTURES) {
-        index = g.n_textures++;
+        index = g.n_textures; /* do not publish an unsuccessful allocation */
     } else {
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+        const int oldest=rsx_texture_registry_oldest(&g.texture_registry);
+        if(oldest<0) return 0;
+        index=(u32)oldest;
+#else
         index = 0;
         for (u32 i = 1; i < g.n_textures; i++)
             if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
                 index = i;
+#endif
         evicted = g.textures[index].handle;
     }
 
@@ -1777,7 +1805,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     memset(&e, 0, sizeof(e));
     e.location = location; e.offset = offset; e.format = fmt;
     e.width = w; e.height = h; e.pitch = pitch;
-    e.remap = remap; e.cubemap = (u32)(cube != 0); e.depth = depth; e.levels = levels;
+    e.remap = remap; e.cubemap = (u32)(cube != 0); e.depth = depth; e.levels = levels; e.span=span;
     e.last_hash_frame = g.frames;
     e.last_full_frame = g.frames - (index & (ENG_TEXHASH_FULL_EVERY - 1u));
     e.last_use_serial = ++g.texture_use_serial;
@@ -1786,8 +1814,15 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
       e.sparse_hash = eng_texture_sparse_hash(location, offset, span, &readable); }
     e.handle = eng_texture_upload(location, offset, fmt, w, h, levels, pitch,
                                   cube, remap, depth, 0u);
-    if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
-    if (e.handle || !evicted) g.textures[index] = e;
+    if(!e.handle) return 0; /* failed creation leaves the old index/LRU intact */
+    if(evicted) g.be->texture_release(g.be->user,evicted);
+    g.textures[index]=e;
+    if(index==g.n_textures) ++g.n_textures;
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    rsx_texture_registry_replace(&g.texture_registry,index,&key);
+#else
+    s_slot_memo[memo]=index;
+#endif
     return e.handle;
 }
 
