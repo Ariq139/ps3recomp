@@ -50,6 +50,51 @@ static inline void rsx_decode_depth24_row(uint8_t* dst, const uint8_t* src, size
         memcpy(dst + 4*i, &f, 4);
     }
 }
+/* 4x2 Morton tile for byte-preserving and component-endian formats.
+ * Eight source texels: t0 t1 b0 b1 t2 t3 b2 b3. The caller guarantees
+ * complete tiles, separate buffers, and supported sizes/components. */
+static inline void rsx_decode_component_tile4x2(uint8_t* top,uint8_t* bottom,
+    const uint8_t* src,unsigned bpp,unsigned component)
+{
+    if (bpp==1u) {
+        __m128i v=_mm_loadl_epi64((const __m128i*)src);
+        v=_mm_shufflelo_epi16(v,_MM_SHUFFLE(3,1,2,0));
+        uint32_t a=(uint32_t)_mm_cvtsi128_si32(v);
+        uint32_t b=(uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(v,4));
+        memcpy(top,&a,4);memcpy(bottom,&b,4);
+    } else if(bpp==2u) {
+        __m128i v=_mm_loadu_si128((const __m128i*)src);
+        if(component==2u)v=rsx_wide_swap16(v);
+        v=_mm_shuffle_epi32(v,_MM_SHUFFLE(3,1,2,0));
+        _mm_storel_epi64((__m128i*)top,v);
+        _mm_storel_epi64((__m128i*)bottom,_mm_srli_si128(v,8));
+    } else if(bpp==4u) {
+        __m128i a=_mm_loadu_si128((const __m128i*)src);
+        __m128i b=_mm_loadu_si128((const __m128i*)(src+16));
+        if(component==2u){a=rsx_wide_swap16(a);b=rsx_wide_swap16(b);}
+        else if(component==4u){a=rsx_wide_swap32(a);b=rsx_wide_swap32(b);}
+        _mm_storeu_si128((__m128i*)top,_mm_unpacklo_epi64(a,b));
+        _mm_storeu_si128((__m128i*)bottom,_mm_unpackhi_epi64(a,b));
+    } else {
+        const size_t half=2u*bpp;
+        rsx_decode_endian_row(top,src,half,component);
+        rsx_decode_endian_row(bottom,src+half,half,component);
+        rsx_decode_endian_row(top+half,src+2u*half,half,component);
+        rsx_decode_endian_row(bottom+half,src+3u*half,half,component);
+    }
+}
+static inline void rsx_decode_depth24_tile4x2(uint8_t* top,uint8_t* bottom,
+                                              const uint8_t* src)
+{
+    const __m128 scale=_mm_set1_ps(16777215.0f);
+    __m128i a=rsx_wide_swap32(_mm_loadu_si128((const __m128i*)src));
+    __m128i b=rsx_wide_swap32(_mm_loadu_si128((const __m128i*)(src+16)));
+    a=_mm_castps_si128(_mm_div_ps(_mm_cvtepi32_ps(_mm_srli_epi32(a,8)),scale));
+    b=_mm_castps_si128(_mm_div_ps(_mm_cvtepi32_ps(_mm_srli_epi32(b,8)),scale));
+    _mm_storeu_si128((__m128i*)top,_mm_unpacklo_epi64(a,b));
+    _mm_storeu_si128((__m128i*)bottom,_mm_unpackhi_epi64(a,b));
+}
+
 /* 4x2 Morton tile: two 2x2 tiles contiguous in source. The existing exact
  * packed16 conversion emits them in source order; interleave row halves. */
 static inline void rsx_decode_packed16_tile4x2(uint8_t* top, uint8_t* bottom,

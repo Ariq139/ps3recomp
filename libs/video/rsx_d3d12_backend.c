@@ -6312,7 +6312,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     }
     int slot = -1, freeslot = -1;
     int empty_slot = -1;
-    if (mode == RSX_TEX_CACHE_SPARSE && s_vp_tex_picker_index_valid) {
+    static int exact_picker=-1;
+    if (exact_picker<0) {
+        const char* e=getenv("RSX_D3D12_EXACT_TEX_PICKER");
+        exact_picker=e && !strcmp(e,"1");
+    }
+    if ((mode == RSX_TEX_CACHE_SPARSE ||
+         (mode == RSX_TEX_CACHE_EXACT && exact_picker)) && s_vp_tex_picker_index_valid) {
         /* Sorted bucket lookup found the same first stale unused entry as
          * the original scan, or proved that no matching resident exists. */
         slot = indexed_stale;
@@ -6471,8 +6477,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     rsx_tex_watch_stamp watch_pending = {0};
     /* A slot may switch between mipmapped (exact) and base-only (sparse)
      * contents. Never retain a snapshot from its previous texture. */
-    if (snapshot->bytes)
-        rsx_tex_snapshot_release(snapshot, &s_vp_tex_snapshot_bytes);
+    static int recycle_snapshot=-1;
+    if(recycle_snapshot<0) {
+        const char* e=getenv("RSX_D3D12_TEX_SNAPSHOT_RECYCLE");
+        recycle_snapshot=e && !strcmp(e,"1");
+    }
+    if (snapshot->bytes) {
+        if (recycle_snapshot && mode==RSX_TEX_CACHE_EXACT)
+            rsx_tex_snapshot_invalidate(snapshot);
+        else rsx_tex_snapshot_release(snapshot, &s_vp_tex_snapshot_bytes);
+    }
 
     D3D12_RESOURCE_DESC td = {0};
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -6607,8 +6621,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     }
     if (mode == RSX_TEX_CACHE_EXACT &&
         (!vp_tex_snapshot_readable(vm_base, off, exact_face_bytes, face_stride, faces) ||
-         !rsx_tex_snapshot_capture(snapshot, &s_vp_tex_snapshot_bytes,
-            VP_TEX_SNAPSHOT_BUDGET, vm_base + off, exact_face_bytes, face_stride, faces))) {
+         !rsx_tex_snapshot_capture_mode(snapshot, &s_vp_tex_snapshot_bytes,
+            VP_TEX_SNAPSHOT_BUDGET, vm_base + off, exact_face_bytes, face_stride, faces,
+            recycle_snapshot))) {
+        rsx_tex_snapshot_release(snapshot,&s_vp_tex_snapshot_bytes);
         static int n;
         if (PS3_LOG_FIRST(n, 16))
             fprintf(stderr, "[TEXEXACT] snapshot unavailable key=0x%08X bytes=%llu resident=%zu; no reuse\n",
@@ -6639,7 +6655,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     /* Pixel conversion -- deswizzle, channel order, block copy -- is RSX
      * semantics and lives in rsx_texture_layout.c, so a second backend gets
      * it by calling this rather than porting the loops again. */
-    const u8* decode_src = snapshot->bytes
+    const u8* decode_src = snapshot->size && snapshot->bytes
         ? snapshot->bytes + (size_t)_f * exact_face_bytes : vm_base + off;
     if (gpu_decode) memcpy(mapped, decode_src, (size_t)raw_bytes);
     else rsx_texture_decode(mapped, pitch, decode_src, w, h, &tl,
@@ -6974,7 +6990,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     s_perf_tex_uploads++;
     if (mode == RSX_TEX_CACHE_SPARSE)
         t->csum = tex_csum(vm_base + off, nb);
-    else if (mode == RSX_TEX_CACHE_EXACT && snapshot->bytes && faces == 1u && nb == exact_face_bytes)
+    else if (mode == RSX_TEX_CACHE_EXACT && snapshot->size && snapshot->bytes && faces == 1u && nb == exact_face_bytes)
         t->csum = tex_csum(snapshot->bytes, nb);
     else
         t->csum = 0;
