@@ -17,6 +17,12 @@ int main(void)
     assert(!GET()); assert(PUT()); assert(GET()==2);
     assert(!memcmp(plan,got_plan,sizeof plan) && !memcmp(ids,got_ids,sizeof ids));
     assert(!memcmp(dense,got_dense,sizeof dense));
+    rsx_raw_plan_view view;
+    assert(rsx_raw_plan_cache_lookup_view(&cache,key,sizeof key,input,sizeof input,
+        got_plan,sizeof got_plan,&view,3)==2);
+    assert(((uintptr_t)view.ids & 3u)==0 && ((uintptr_t)view.dense & 3u)==0);
+    assert(view.dense_count==2 && !memcmp(view.ids,ids,sizeof ids) &&
+        !memcmp(view.dense,dense,sizeof dense));
     input[2]^=1; assert(!GET()); input[2]^=1; assert(GET()==2);
     for (unsigned i=0;i<4;++i) { key[i]^=1; assert(!GET()); key[i]^=1; }
     /* Caller scratch reuse cannot mutate cached IDs, plan or indices. */

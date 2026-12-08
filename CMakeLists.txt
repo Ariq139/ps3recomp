@@ -589,6 +589,8 @@ if(PS3RECOMP_BUILD_TESTS)
     add_test(NAME spu_masked_hash COMMAND test_spu_masked_hash)
     add_executable(test_spu_job_plan_cache runtime/spu/tests/test_spu_job_plan_cache.c)
     add_test(NAME spu_job_plan_cache COMMAND test_spu_job_plan_cache)
+    add_executable(test_rsx_index_fused tests/test_rsx_index_fused.c)
+    add_test(NAME rsx_index_fused COMMAND test_rsx_index_fused)
     add_executable(test_rsx_shader_run
         libs/video/tests/test_rsx_shader_run.c
         libs/video/rsx_vp_upload.c)

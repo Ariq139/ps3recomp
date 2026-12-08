@@ -12608,6 +12608,17 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         associative_upload = setting && !strcmp(setting, "1");
     }
     u32* dense = s_raw_vertex_ids + output_count;
+    const u32* ready_ids = s_raw_vertex_ids;
+    const u32* ready_dense = dense;
+    static int plan_view_mode=-1, fused_index_mode=-1;
+    if (plan_view_mode<0) {
+        const char* e=getenv("RSX_RAW_PLAN_VIEW");
+        plan_view_mode=e && !strcmp(e,"1");
+        e=getenv("RSX_RAW_INDEX_FUSED");
+        fused_index_mode=e && !strcmp(e,"1");
+    }
+    u32 fused_lo=0, fused_hi=0;
+    int fused_bounds=0;
     /* A preparation cache hit is independent of GPU packet residency. The
      * first experiment covers only LOCAL vertex attributes and LOCAL indices:
      * cellGcmResolveLocated(1, x) is localAddress+x, so the current local base
@@ -12670,8 +12681,18 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         memcpy(plan_key.attribs, state->vertex_attribs, sizeof plan_key.attribs);
         memcpy(plan_key.constants, state->vertex_data4f, sizeof plan_key.constants);
         ++s_perf_raw_plan_attempts;
-        prepared = rsx_raw_plan_cache_lookup(&s_raw_plan_cache, &plan_key, sizeof plan_key,
-            cache_input, cache_input_bytes, &plan, sizeof plan, s_raw_vertex_ids, dense, output_count);
+        if (plan_view_mode) {
+            rsx_raw_plan_view view;
+            prepared = rsx_raw_plan_cache_lookup_view(&s_raw_plan_cache, &plan_key, sizeof plan_key,
+                cache_input, cache_input_bytes, &plan, sizeof plan, &view, output_count);
+            if (prepared) {
+                ready_ids=view.ids;
+                ready_dense=view.dense;
+            }
+        } else {
+            prepared = rsx_raw_plan_cache_lookup(&s_raw_plan_cache, &plan_key, sizeof plan_key,
+                cache_input, cache_input_bytes, &plan, sizeof plan, s_raw_vertex_ids, dense, output_count);
+        }
         if (prepared) ++s_perf_raw_plan_hits;
     }
     if (!prepared) {
@@ -12702,8 +12723,15 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
                 s_raw_vertex_ids[i] = source_ids[s_raw_vertex_ids[i]];
         } else if (index_simd && indexed && !immediate && primitive == RSX_PRIMITIVE_TRIANGLES &&
             state->shade_mode != CELL_GCM_FLAT && (u64)first + output_count <= 0x100000000ull) {
-            rsx_index_decode_be(s_raw_vertex_ids, (cache_input ? cache_input : index_data + (u64)first * index_size),
-                output_count, index_size, state->vertex_data_base_index, 1);
+            const u8* src = cache_input ? cache_input : index_data + (u64)first * index_size;
+            if (fused_index_mode && shared_bounds) {
+                rsx_index_decode_bounds(s_raw_vertex_ids, src, output_count,
+                    index_size, state->vertex_data_base_index, 1, &fused_lo, &fused_hi);
+                fused_bounds=1;
+            } else {
+                rsx_index_decode_be(s_raw_vertex_ids, src, output_count,
+                    index_size, state->vertex_data_base_index, 1);
+            }
         } else {
             for (u32 i = 0; i < output_count; ++i) {
                 const u32 source = first + rsx_raw_vertex_source(primitive, i,
@@ -12722,7 +12750,11 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
                 s_raw_vertex_ids[i] = vertex;
             }
         }
-        if (shared_bounds) {
+        if (fused_bounds) {
+            prepared = rsx_raw_vertex_prepare_best_bounds(state, s_d3d.vp_upload_mask,
+                s_raw_vertex_ids, output_count, dense, capacity, cellGcmResolveLocated,
+                &plan, indexed_enabled, index_simd, fused_lo, fused_hi);
+        } else if (shared_bounds) {
             prepared = rsx_raw_vertex_prepare_best(state, s_d3d.vp_upload_mask,
                 s_raw_vertex_ids, output_count, dense, capacity, cellGcmResolveLocated,
                 &plan, indexed_enabled, index_simd);
@@ -12750,12 +12782,12 @@ static u32 upload_vertices_raw(const rsx_state* state, u32 primitive, u32 first,
         (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset;
     int reused = 0;
     if (reuse_enabled) reused = rsx_raw_upload_reuse_mode(d3d12_raw_cache(), &plan,
-        native_indexed ? dense : s_raw_vertex_ids, s_raw_vertex_ids,
+        native_indexed ? ready_dense : ready_ids, ready_ids,
         native_indexed ? output_count : 0, vm_base, s_d3d.vp_vb_offset,
         destination, packet_offset, associative_upload);
     else {
-        rsx_raw_vertex_write(&plan, native_indexed ? dense : s_raw_vertex_ids, vm_base, destination);
-        if (native_indexed) memcpy(destination + plan.bytes, s_raw_vertex_ids, output_count * 4u);
+        rsx_raw_vertex_write(&plan, native_indexed ? ready_dense : ready_ids, vm_base, destination);
+        if (native_indexed) memcpy(destination + plan.bytes, ready_ids, output_count * 4u);
         if (packet_bytes > plan.bytes + (native_indexed ? output_count * 4u : 0u))
             memset(destination + plan.bytes + output_count * 4u, 0, packet_bytes - plan.bytes - output_count * 4u);
         *packet_offset = s_d3d.vp_vb_offset;
