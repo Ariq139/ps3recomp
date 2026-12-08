@@ -3808,10 +3808,9 @@ static void dr_capture_zeta(D3D12DrawRecord* dr, const rsx_state* st)
  * RSXDrawCommands.cpp, RSXThread.cpp, and VKDraw.cpp. This is a local HLSL /
  * D3D12 implementation; no RPCS3 function body was copied. See the license
  * audit for provenance limits. */
-static void dr_capture_extended_rsx_state(D3D12DrawRecord* dr, const rsx_state* st)
+static void dr_capture_static_state(D3D12DrawRecord* dr, const rsx_state* st)
 {
     dr_capture_poly_offset(dr, st);
-    dr_capture_zeta(dr, st);
     dr->rt_none = st && st->color_target == CELL_GCM_SURFACE_TARGET_NONE;
     dr->flat_shading = st && st->shade_mode == CELL_GCM_FLAT;
     dr->two_sided_lighting = st && st->two_sided_lighting;
@@ -3874,14 +3873,7 @@ static void dr_capture_extended_rsx_state(D3D12DrawRecord* dr, const rsx_state* 
             dr->tex[u].pitch = dr->tex[u].border_color = 0;
     if (st) for (u32 i = 0; i < 10; i++)
         dr->texcoord_control_mask |= (st->tex_coord_control[i] & 1u) << i;
-    dr->vtex_mask = dr->vtex_cube_mask = dr->vtex_1d_mask = 0;
-    memset(dr->vtex, 0, sizeof dr->vtex);
-    for (u32 u = 0; u < RSX_TEXTURE_UNITS; u++) dr->tex_depth[u] = -1;
-    for (u32 u = 0; u < RSX_MAX_VERTEX_TEXTURES; u++) dr->vtex_depth[u] = -1;
-    for (u32 u = 0; u < RSX_MAX_VERTEX_TEXTURES; u++)
-        dr->vtex_rt[u] = -1;
     if (st) {
-        extern u32 cellGcmResolveLocated(int local, u32 offset);
         for (u32 u = 0; u < RSX_TEXTURE_UNITS; u++) {
             const rsx_texture_state* t = &st->textures[u];
             dr->tex[u].filter = t->filter;
@@ -3906,6 +3898,33 @@ static void dr_capture_extended_rsx_state(D3D12DrawRecord* dr, const rsx_state* 
                 dr->tex_shadow_compare_key |= (u64)zfunc << (4u * u);
             }
         }
+    }
+    dr->fog_mode = st ? st->fog_mode : 0x0800u;
+    dr->fog_param0_bits = dr->fog_param1_bits = 0;
+    if (st) {
+        memcpy(&dr->fog_param0_bits, &st->fog_params[0], sizeof(u32));
+        memcpy(&dr->fog_param1_bits, &st->fog_params[1], sizeof(u32));
+        dr->shader_window = st->shader_window;
+        dr->vp_min_depth = st->clip_min;
+        dr->vp_max_depth = st->clip_max;
+    } else {
+        dr->shader_window = 0x1000;
+        dr->vp_min_depth = 0.0f;
+        dr->vp_max_depth = 1.0f;
+    }
+}
+
+static void dr_capture_dynamic_state(D3D12DrawRecord* dr, const rsx_state* st)
+{
+    dr_capture_zeta(dr, st);
+    dr->vtex_mask = dr->vtex_cube_mask = dr->vtex_1d_mask = 0;
+    memset(dr->vtex, 0, sizeof dr->vtex);
+    for (u32 u = 0; u < RSX_TEXTURE_UNITS; u++) dr->tex_depth[u] = -1;
+    for (u32 u = 0; u < RSX_MAX_VERTEX_TEXTURES; u++) dr->vtex_depth[u] = -1;
+    for (u32 u = 0; u < RSX_MAX_VERTEX_TEXTURES; u++)
+        dr->vtex_rt[u] = -1;
+    if (st) {
+        extern u32 cellGcmResolveLocated(int local, u32 offset);
         d3d12_vtex_masks(st, &dr->vtex_mask,
                          &dr->vtex_cube_mask, &dr->vtex_1d_mask);
         for (u32 u = 0; u < RSX_MAX_VERTEX_TEXTURES; u++) {
@@ -3928,20 +3947,199 @@ static void dr_capture_extended_rsx_state(D3D12DrawRecord* dr, const rsx_state* 
             dr->vtex[u].set = 1;
         }
     }
-    dr->fog_mode = st ? st->fog_mode : 0x0800u;
-    dr->fog_param0_bits = dr->fog_param1_bits = 0;
-    if (st) {
-        memcpy(&dr->fog_param0_bits, &st->fog_params[0], sizeof(u32));
-        memcpy(&dr->fog_param1_bits, &st->fog_params[1], sizeof(u32));
-        dr->shader_window = st->shader_window;
-        dr->vp_min_depth = st->clip_min;
-        dr->vp_max_depth = st->clip_max;
-    } else {
-        dr->shader_window = 0x1000;
-        dr->vp_min_depth = 0.0f;
-        dr->vp_max_depth = 1.0f;
+}
+
+
+/* Exact-key derived draw template. Only the static capture's inputs and
+ * outputs participate. Mapping-dependent zeta/vertex texture EAs, per-draw
+ * constants, offsets, RT selection, set/cube flags and resource ownership
+ * are never restored from a cached template. */
+#define DR_TEMPLATE_INPUT(X) \
+    X(color_target) \
+    X(shade_mode) \
+    X(two_sided_lighting) \
+    X(depth_test_enable) \
+    X(depth_mask) \
+    X(depth_func) \
+    X(alpha_ref) \
+    X(surface_format) \
+    X(color_mask_mrt) \
+    X(blend_enable_mrt) \
+    X(shader_packer) \
+    X(shader_control) \
+    X(blend_color) \
+    X(blend_color2) \
+    X(zmin_max_control) \
+    X(scissor_x) \
+    X(scissor_y) \
+    X(scissor_w) \
+    X(scissor_h) \
+    X(stencil_test_enable) \
+    X(two_sided_stencil) \
+    X(stencil_func) \
+    X(stencil_ref) \
+    X(stencil_func_mask) \
+    X(stencil_write_mask) \
+    X(stencil_op_fail) \
+    X(stencil_op_zfail) \
+    X(stencil_op_zpass) \
+    X(back_stencil_func) \
+    X(back_stencil_ref) \
+    X(back_stencil_mask) \
+    X(back_stencil_write_mask) \
+    X(back_stencil_op_fail) \
+    X(back_stencil_op_zfail) \
+    X(back_stencil_op_zpass) \
+    X(anti_aliasing_control) \
+    X(tex_coord_control) \
+    X(fog_mode) \
+    X(fog_params) \
+    X(shader_window) \
+    X(clip_min) \
+    X(clip_max) \
+    X(poly_offset_fill) \
+    X(poly_offset_scale) \
+    X(poly_offset_bias)
+#define DR_TEMPLATE_OUTPUT(X) \
+    X(rt_none) \
+    X(flat_shading) \
+    X(two_sided_lighting) \
+    X(depth_test) \
+    X(depth_write) \
+    X(depth_func) \
+    X(alpha_ref) \
+    X(color_mask_mrt) \
+    X(blend_enable_mrt) \
+    X(shader_packer) \
+    X(srgb_output) \
+    X(blend_color) \
+    X(zmin_max_control) \
+    X(scissor_x) \
+    X(scissor_y) \
+    X(scissor_w) \
+    X(scissor_h) \
+    X(stencil) \
+    X(texcoord_control_mask) \
+    X(anti_aliasing_control) \
+    X(tex_shadow_mask) \
+    X(tex_shadow_compare_key) \
+    X(tex_shadow) \
+    X(gamma_masks) \
+    X(fog_mode) \
+    X(fog_param0_bits) \
+    X(fog_param1_bits) \
+    X(shader_window) \
+    X(vp_min_depth) \
+    X(vp_max_depth) \
+    X(poly_fill) \
+    X(poly_scale_bits) \
+    X(poly_bias_bits)
+#define DR_TEMPLATE_TEX_INPUT(X) \
+    X(filter) \
+    X(address) \
+    X(control0) \
+    X(control3) \
+    X(border_color) \
+    X(format) \
+    X(control1)
+#define DR_TEMPLATE_TEX_OUTPUT(X) \
+    X(filter) \
+    X(address) \
+    X(control0) \
+    X(pitch) \
+    X(border_color)
+
+typedef struct {
+#define FIELD(f) unsigned char f[sizeof(((rsx_state*)0)->f)];
+    DR_TEMPLATE_INPUT(FIELD)
+#undef FIELD
+    struct {
+#define FIELD(f) unsigned char f[sizeof(((rsx_texture_state*)0)->f)];
+        DR_TEMPLATE_TEX_INPUT(FIELD)
+#undef FIELD
+        unsigned char set[sizeof(((D3D12DrawRecord*)0)->tex[0].set)];
+        unsigned char cube[sizeof(((D3D12DrawRecord*)0)->tex[0].cube)];
+    } tex[RSX_TEXTURE_UNITS];
+} dr_static_key;
+
+static void dr_static_key_make(dr_static_key* k,const D3D12DrawRecord* dr,
+                              const rsx_state* st)
+{
+#define FIELD(f) memcpy(k->f,&st->f,sizeof(k->f));
+    DR_TEMPLATE_INPUT(FIELD)
+#undef FIELD
+    for(u32 u=0;u<RSX_TEXTURE_UNITS;++u) {
+#define FIELD(f) memcpy(k->tex[u].f,&st->textures[u].f,sizeof(k->tex[u].f));
+        DR_TEMPLATE_TEX_INPUT(FIELD)
+#undef FIELD
+        memcpy(k->tex[u].set,&dr->tex[u].set,sizeof(k->tex[u].set));
+        memcpy(k->tex[u].cube,&dr->tex[u].cube,sizeof(k->tex[u].cube));
     }
 }
+static void dr_static_copy(D3D12DrawRecord* dst,const D3D12DrawRecord* src)
+{
+#define FIELD(f) memcpy(&dst->f,&src->f,sizeof(dst->f));
+    DR_TEMPLATE_OUTPUT(FIELD)
+#undef FIELD
+    for(u32 u=0;u<RSX_TEXTURE_UNITS;++u) {
+#define FIELD(f) dst->tex[u].f=src->tex[u].f;
+        DR_TEMPLATE_TEX_OUTPUT(FIELD)
+#undef FIELD
+    }
+}
+static int dr_static_equal(const D3D12DrawRecord* a,const D3D12DrawRecord* b)
+{
+#define FIELD(f) if(memcmp(&a->f,&b->f,sizeof(a->f)))return 0;
+    DR_TEMPLATE_OUTPUT(FIELD)
+#undef FIELD
+    for(u32 u=0;u<RSX_TEXTURE_UNITS;++u) {
+#define FIELD(f) if(a->tex[u].f!=b->tex[u].f)return 0;
+        DR_TEMPLATE_TEX_OUTPUT(FIELD)
+#undef FIELD
+    }
+    return 1;
+}
+#undef DR_TEMPLATE_INPUT
+#undef DR_TEMPLATE_OUTPUT
+#undef DR_TEMPLATE_TEX_INPUT
+#undef DR_TEMPLATE_TEX_OUTPUT
+
+static void dr_capture_extended_rsx_state(D3D12DrawRecord* dr,const rsx_state* st)
+{
+    static int enabled=-1,audit;
+    if(enabled<0) {
+        const char* e=getenv("RSX_D3D12_DRAW_TEMPLATE");
+        enabled=e && !strcmp(e,"1");
+        e=getenv("RSX_D3D12_DRAW_TEMPLATE_AUDIT");
+        audit=e && !strcmp(e,"1");
+    }
+    if(enabled && st) {
+        static dr_static_key last;
+        static D3D12DrawRecord cached;
+        static int valid;
+        dr_static_key key;
+        /* Only byte arrays: no padding or float equality shortcuts. */
+        dr_static_key_make(&key,dr,st);
+        if(valid && !memcmp(&last,&key,sizeof(key))) {
+            dr_static_copy(dr,&cached);
+            if(audit) {
+                D3D12DrawRecord reference=*dr;
+                dr_capture_static_state(&reference,st);
+                if(!dr_static_equal(dr,&reference)) {
+                    dr_static_copy(dr,&reference);
+                    enabled=0;valid=0;
+                    fprintf(stderr,"[DRAW-TEMPLATE] static-state mismatch; disabled\n");
+                }
+            }
+        } else {
+            dr_capture_static_state(dr,st);
+            dr_static_copy(&cached,dr);
+            last=key;valid=1;
+        }
+    } else dr_capture_static_state(dr,st);
+    dr_capture_dynamic_state(dr,st);
+}
+
 
 /* NV4097_SET_DEPTH_FUNC carries the GL comparison enum. D3D12 uses a distinct
  * enum numbering, so convert explicitly and match the other local backends'

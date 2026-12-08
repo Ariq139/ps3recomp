@@ -1219,6 +1219,8 @@ if(PS3RECOMP_BUILD_TESTS)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_memory_runs.py")
         add_test(NAME xrd664_followup_helpers
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_xrd664_followup_helpers.py")
+        add_test(NAME rsx_draw_template_fields
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_rsx_draw_template_fields.py")
         add_test(NAME spu_region_generator
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_region_opts.py")
         add_test(NAME spu_loop_candidate_discovery
