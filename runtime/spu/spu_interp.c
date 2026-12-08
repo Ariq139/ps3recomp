@@ -459,7 +459,45 @@ static int spu_block_pure(spu_op op)
     default:return 0;
     }
 }
-static unsigned spu_interp_block_run(spu_context* ctx,unsigned budget)
+/* Pure-block executor: no channel/memory/branch side effects, no per-op PC
+ * publication. Cases mirror spu_execute_decoded's exact arithmetic helpers.
+ * It is used only after the live-word whitelist has been validated. */
+static inline void spu_execute_pure_block_op(spu_context* ctx, spu_ins d)
+{
+    switch (d.op) {
+    case SPU_il:  DST = spu_il(I); break;
+    case SPU_ilh: DST = spu_ilh((uint16_t)I); break;
+    case SPU_ilhu: DST = spu_splat_u32((uint32_t)I << 16); break;
+    case SPU_ila:  DST = spu_splat_u32((uint32_t)I & 0x3FFFF); break;
+    case SPU_iohl: DST = spu_ori(DST, (int32_t)((uint32_t)I & 0xFFFF)); break;
+    case SPU_a:  DST = spu_a(A,B); break;
+    case SPU_ai: DST = spu_ai(A,I); break;
+    case SPU_sf: DST = spu_sf(A,B); break;
+    case SPU_sfi:DST = spu_sfi(A,I); break;
+    case SPU_ah: DST = spu_ah(A,B); break;
+    case SPU_ahi:DST = spu_ahi(A,I); break;
+    case SPU_sfh:DST = spu_sfh(A,B); break;
+    case SPU_sfhi:DST = spu_sfhi(A,I); break;
+    case SPU_and: DST = spu_and(A,B); break;
+    case SPU_or:  DST = spu_or(A,B); break;
+    case SPU_xor: DST = spu_xor(A,B); break;
+    case SPU_nand:DST = spu_nand(A,B); break;
+    case SPU_nor: DST = spu_nor(A,B); break;
+    case SPU_andc:DST = spu_andc(A,B); break;
+    case SPU_orc: DST = spu_orc(A,B); break;
+    case SPU_eqv: DST = spu_eqv(A,B); break;
+    case SPU_andi:DST = spu_andi(A,I); break;
+    case SPU_ori: DST = spu_ori(A,I); break;
+    case SPU_xori:DST = spu_xori(A,I); break;
+    case SPU_ceq: DST = spu_ceq(A,B); break;
+    case SPU_ceqh:DST = spu_ceqh(A,B); break;
+    case SPU_ceqb:DST = spu_ceqb(A,B); break;
+    case SPU_nop: case SPU_lnop: break;
+    default: abort(); /* internal whitelist violation, never a guest opcode */
+    }
+}
+
+static unsigned spu_interp_block_run(spu_context* ctx,unsigned budget,int pure_exec)
 {
     const uint32_t pc=ctx->pc;
     if (budget<2 || ctx->ls!=ctx->ls_store || ctx->image_id>=0 ||
@@ -482,8 +520,14 @@ static unsigned spu_interp_block_run(spu_context* ctx,unsigned budget)
     const unsigned n=b->count<budget?b->count:budget;
     if(n<2) return 0;
     /* Each whitelisted instruction necessarily falls through without halt. */
-    for(unsigned i=0;i<n;++i)
-        spu_execute_decoded(ctx,pc+i*4u,b->words[i],b->ins[i]);
+    if (pure_exec) {
+        for (unsigned i=0; i<n; ++i)
+            spu_execute_pure_block_op(ctx,b->ins[i]);
+        ctx->pc = (pc + n*4u) & 0x3FFFCu;
+    } else {
+        for(unsigned i=0;i<n;++i)
+            spu_execute_decoded(ctx,pc+i*4u,b->words[i],b->ins[i]);
+    }
     return n;
 }
 
@@ -606,7 +650,15 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
     uint32_t ring[64]; int rc=0, rn=0;
     spu_decode_cache_entry* decode_cache = spu_interp_decode_cache_for_thread();
     const char* block_env=getenv("SPU_INTERP_BLOCK_CACHE");
-    const int blocks=block_env && !strcmp(block_env,"1") && _tr<=0 && !_cap && _g1<=0 && !interp_stats_on();
+    const int stats = interp_stats_on();
+    const int blocks=block_env && !strcmp(block_env,"1") && _tr<=0 && !_cap && _g1<=0 && !stats;
+    const char* pure_env = blocks ? getenv("SPU_INTERP_PURE_BLOCKS") : NULL;
+    const int pure_exec = pure_env && !strcmp(pure_env,"1");
+    const char* sparse_env = getenv("SPU_INTERP_SPARSE_PC");
+    const int sparse_pc = sparse_env && !strcmp(sparse_env,"1") &&
+        !stats && _tr<=0 && !_cap && _g1<=0 && ctx->image_id<0 &&
+        spu_private_job_ls(ctx) && !getenv("SPU_PCSAMPLE") &&
+        !getenv("SPU_CALLTRACE");
     for (;;) {
         /* Cooperate at instruction boundaries, with at most 63 instructions
          * between checks. Scanning the LV2 group table for every arithmetic
@@ -639,7 +691,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
          * another image's functions that happen to share an LS address. */
         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
         if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
-        g_spu_interp_last_pc = ctx->pc;
+        if (!sparse_pc || (steps & 63u) == 0) g_spu_interp_last_pc = ctx->pc;
         if (_g1>0) {
             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
             if (inr) { _g1in = 1; }
@@ -655,15 +707,17 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
             }
         }
         if (blocks) {
-            const unsigned n=spu_interp_block_run(ctx,64u-(unsigned)(steps&63u));
+            const unsigned n=spu_interp_block_run(ctx,64u-(unsigned)(steps&63u),pure_exec);
             if(n) {
-                steps+=n;g_spu_interp_last_pc=(ctx->pc-4u)&0x3FFFCu;
+                steps+=n;
+                if (!sparse_pc || (steps & 63u)==0)
+                    g_spu_interp_last_pc=(ctx->pc-4u)&0x3FFFCu;
                 continue;
             }
         }
         if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
         steps++;
-        if (interp_stats_on()) interp_stats_step(ctx);
+        if (stats) interp_stats_step(ctx);
         /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
          * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
         if (_tr>0 && _cap && steps == _cap) {
@@ -679,7 +733,9 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
             #undef LB
             fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
         }
+        const uint32_t attempted_pc = ctx->pc;
         if (spu_step(ctx, decode_cache)) {
+            if (sparse_pc) g_spu_interp_last_pc = attempted_pc;
             /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
              * the SPU queue number to its out-mailbox, stops, and lv2 replies
              * with {CELL_OK, data1, data2, data3} in the in-mailbox -- which is

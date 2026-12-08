@@ -756,8 +756,10 @@ static JqTask* jq_take_wait_preferred(void)
         return jq_heads_take_ready(&s_dispatch_heads);
     uint32_t mask=0;
     if(prefer_next) {
-        for(unsigned slot=0;slot<CELL_SPURS_JQ_MAX_QUEUES;++slot) {
-            if(!(s_dispatch_heads.ready&(1u<<slot)))continue;
+        uint32_t candidates = s_dispatch_heads.ready & s_jq_waiter_slots;
+        while (candidates) {
+            const unsigned slot = (unsigned)__builtin_ctz(candidates);
+            candidates &= candidates - 1u;
             JqTask* t=s_dispatch_heads.head[slot];
             if(!t || !jq_task_runnable(t))continue;
             for(JqCompletionWaiter* w=s_jq_targeted_waiters[slot];w;w=w->next) {

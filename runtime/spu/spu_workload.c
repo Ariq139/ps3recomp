@@ -760,13 +760,19 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
     /* Load the SPU ELF into a fresh local store, then run the lifted entry with
      * the task arg in r3. 256 KB is heap-allocated (too large for the stack,
      * and spu_run_lifted_job already builds a full spu_context on its stack). */
-    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+    /* This synchronous dispatcher is the sole owner of the fresh image.
+     * Stage into the actual context, not an external/borrowed LS pointer.
+     * Persistent task stores and published workers keep their old paths. */
+    const char* direct = ps3_env_once("SPU_LS_DIRECT_STAGE");
+    spu_context* owned = direct && !strcmp(direct, "1")
+        ? (spu_context*)calloc(1, sizeof(*owned)) : NULL;
+    uint8_t* ls = owned ? owned->ls_store : (uint8_t*)calloc(1, SPU_LS_SIZE);
     if (!ls) return 0;
 
     uint32_t entry = 0;
     if (!spu_elf_load_to_ls(image, image_size, ls, &entry)) {
         fprintf(stderr, "[spu_workload] dispatch fp=0x%016llX: not a valid SPU ELF\n", (unsigned long long)fp);
-        free(ls);
+        free(owned ? (void*)owned : (void*)ls);
         return 0;
     }
 
@@ -774,9 +780,12 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
         "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
         (unsigned long long)fp, entry, args_ea, image_id);
 
-    spu_run_lifted_job_img(fn, ls, args_ea, image_id);
+    if (owned)
+        spu_run_lifted_job_abi_context(owned, ls, args_ea, image_id, 0, 0, 0);
+    else
+        spu_run_lifted_job_img(fn, ls, args_ea, image_id);
 
-    free(ls);
+    free(owned ? (void*)owned : (void*)ls);
     return 1;
 }
 
