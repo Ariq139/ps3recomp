@@ -607,6 +607,9 @@ static inline void rsx_vp_const_word(rsx_state* state, u32 reg_offset, u32 data)
           static int _max=-1; if(_max<0){const char*m=getenv("TCONST_MAX");_max=m?atoi(m):64;}
           int _hit = _en && (getenv("TCONST_ALL") ? (_n<_max) : (slot>=12 && slot<=30 && _n<400));
           if(_hit){ _n++; fprintf(stderr,"[TCONST] load=%u slot=%u lane=%u = %.4f\n", state->transform_constant_load, slot, lane, f); } }
+        if (state->vp_constant_generation.epoch &&
+            memcmp(&state->vertex_constants[slot][lane], &f, 4))
+            rsx_vp_generation_mark(&state->vp_constant_generation,slot*16u+lane*4u,4);
         state->vertex_constants[slot][lane] = f;
         { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && slot==256 && lane==0 && PS3_LOG_FIRST(_sq, 500))
             fprintf(stderr, "[SEQ] upload c256.x=%.4f (load=%u)\n", f, state->transform_constant_load); }
@@ -651,7 +654,7 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     if (tr || !count) return 0;
     const u32 end = method + count * 4;
     if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
-        if (rsx_vp_upload_words_tracked(state->vp_ucode, sizeof(state->vp_ucode),
+        if (rsx_vp_bulk_ucode_tracked(state->vp_ucode, sizeof(state->vp_ucode),
                                 &state->vp_ucode_write, &state->vp_ucode_bytes,
                                 &state->vp_dirty, src, count, &state->vp_generation))
             return 1;
@@ -681,8 +684,19 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
                 RSX_MAX_VERTEX_CONSTANTS, state->transform_constant_load,
                 (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4,
                 count - i, src + i * 4u, &state->vertex_constants_lo,
-                &state->vertex_constants_hi, &state->vertex_constants_dirty))
+                &state->vertex_constants_hi, &state->vertex_constants_dirty)) {
+            if(state->vp_constant_generation.epoch) {
+                const u64 first=(u64)state->transform_constant_load*16u+
+                    (method+i*4u-NV4097_SET_TRANSFORM_CONSTANT);
+                const u32 limit=RSX_MAX_VERTEX_CONSTANTS*16u;
+                if(first<limit) {
+                    u32 bytes=(count-i)*4u;
+                    if(bytes>limit-(u32)first)bytes=limit-(u32)first;
+                    rsx_vp_generation_mark(&state->vp_constant_generation,(u32)first,bytes);
+                }
+            }
             return 1;
+        }
         for (; i < count; i++) {
             u32 v; memcpy(&v, src + i * 4, 4);
             rsx_vp_const_word(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4, __builtin_bswap32(v));

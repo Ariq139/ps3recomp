@@ -51,6 +51,7 @@ extern "C" const char* cellGame_get_boot_path(void);
 #endif
 #include "ppu_recomp.h"
 #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
+#include "ppu_resv_contexts.h"
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
@@ -924,6 +925,10 @@ extern "C" void ppu_log_host_chain(const char* tag);  /* fwd decl (defined below
 extern "C" int  spu_coh_is_reserved(uint32_t addr);
 extern "C" void spu_lockline_lock(void);
 extern "C" void spu_lockline_unlock(void);
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+extern "C" unsigned spu_lockline_lock_range(uint32_t ea, size_t bytes);
+extern "C" void spu_lockline_unlock_range(unsigned token);
+#endif
 extern "C" void spu_coh_notify_write(uint32_t addr);
 
 /* ---------------------------------------------------------------------------
@@ -1132,6 +1137,13 @@ static int s_resv_open_armed;                    /* a note has run */
 static int s_resv_line_open[PPU_RESV_LINE_SLOTS];   /* the same, by line hash */
 static PPU_THREAD_LOCAL ppu_context* t_resv_open_ctx;   /* context this thread counted */
 static PPU_THREAD_LOCAL uint32_t     t_resv_open_line;
+static PPU_THREAD_LOCAL ppu_resv_context_table t_resv_contexts;
+static int s_resv_context_overflow;
+static bool ppu_resv_context_mode()
+{
+    static const bool enabled=[](){const char* e=getenv("PS3RECOMP_PPU_RESV_CONTEXTS");return e && !strcmp(e,"1");}();
+    return enabled;
+}
 static inline int* ppu_resv_line_slot(uint32_t ea)
 {
     return &s_resv_line_open[(ea >> 7) & (PPU_RESV_LINE_SLOTS - 1u)];
@@ -1156,7 +1168,18 @@ extern "C" void ppu_resv_open_note(ppu_context* ctx, uint32_t ea)
 {
     if (ppu_resv_open_resolve() <= 0) return;
     const uint32_t line = ea & ~127u;
-    if (t_resv_open_ctx == ctx && ctx) {
+    if (ppu_resv_context_mode()) {
+        ppu_resv_context_entry* e=ppu_resv_context_find(&t_resv_contexts,ctx,1);
+        if(!e) {
+            /* An untracked reservation invalidates the skip proof. Publish
+             * before the guest load and retain conservative scans thereafter. */
+            __atomic_store_n(&s_resv_context_overflow,1,__ATOMIC_SEQ_CST);
+        } else if(!e->ctx || e->line!=line) {
+            __atomic_fetch_add(ppu_resv_line_slot(line),1,__ATOMIC_SEQ_CST);
+            if(e->ctx)__atomic_fetch_sub(ppu_resv_line_slot(e->line),1,__ATOMIC_RELEASE);
+            e->ctx=ctx;e->line=line;
+        }
+    } else if (t_resv_open_ctx == ctx && ctx) {
         if (t_resv_open_line != line) {
             __atomic_fetch_add(ppu_resv_line_slot(line), 1, __ATOMIC_SEQ_CST);
             __atomic_fetch_sub(ppu_resv_line_slot(t_resv_open_line), 1, __ATOMIC_RELEASE);
@@ -1175,6 +1198,14 @@ extern "C" void ppu_resv_open_note(ppu_context* ctx, uint32_t ea)
  * after the conditional store and its breaks. */
 extern "C" void ppu_resv_open_done(ppu_context* ctx)
 {
+    if(ppu_resv_context_mode()) {
+        ppu_resv_context_entry* e=ppu_resv_context_find(&t_resv_contexts,ctx,0);
+        if(e) {
+            __atomic_fetch_sub(ppu_resv_line_slot(e->line),1,__ATOMIC_RELEASE);
+            e->ctx=nullptr;
+        }
+        return;
+    }
     if (!ctx || t_resv_open_ctx != ctx) return;
     t_resv_open_ctx = nullptr;
     __atomic_fetch_sub(ppu_resv_line_slot(t_resv_open_line), 1, __ATOMIC_RELEASE);
@@ -1202,7 +1233,14 @@ static inline bool ppu_resv_line_clear(ppu_context* self, uint32_t ea)
         !__atomic_load_n(&s_resv_open_armed, __ATOMIC_RELAXED)) return false;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     int* slot = ppu_resv_line_slot(ea);
-    const int own = self && t_resv_open_ctx == self && ppu_resv_line_slot(t_resv_open_line) == slot;
+    int own;
+    if(ppu_resv_context_mode()) {
+        if(__atomic_load_n(&s_resv_context_overflow,__ATOMIC_SEQ_CST))return false;
+        ppu_resv_context_entry* e=ppu_resv_context_find(&t_resv_contexts,self,0);
+        own=e && ppu_resv_line_slot(e->line)==slot;
+    } else {
+        own=self && t_resv_open_ctx==self && ppu_resv_line_slot(t_resv_open_line)==slot;
+    }
     return __atomic_load_n(slot, __ATOMIC_SEQ_CST) <= own;
 }
 
@@ -1855,13 +1893,20 @@ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
 
 /* Every guest store commits through this: on a line no SPU has reserved (all of
  * them, until SPU code runs) it is the plain memcpy it replaced. */
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+#define SPU_COH_STORE_LOCK(a,n) unsigned coh_token = spu_lockline_lock_range((uint32_t)(a),(n))
+#define SPU_COH_STORE_UNLOCK() spu_lockline_unlock_range(coh_token)
+#else
+#define SPU_COH_STORE_LOCK(a,n) spu_lockline_lock()
+#define SPU_COH_STORE_UNLOCK() spu_lockline_unlock()
+#endif
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
         if (spu_coh_line_reserved((uint32_t)(a))) {                           \
-            spu_lockline_lock();                                              \
+            SPU_COH_STORE_LOCK(a,n);                                              \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
             spu_coh_notify_write((uint32_t)(a));                              \
-            spu_lockline_unlock();                                            \
+            SPU_COH_STORE_UNLOCK();                                            \
         } else {                                                              \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
         }                                                                     \
@@ -3656,6 +3701,7 @@ extern "C" void ppu_unlifted_stub(uint64_t addr, ppu_context* ctx)
 extern "C" int lv2_try_syscall(ppu_context* ctx);
 extern "C" int64_t sys_mmapper_allocate_address(ppu_context* ctx);
 extern "C" int64_t sys_mmapper_search_map_address(uint32_t start, uint32_t size, uint32_t* out);
+extern "C" uint32_t ps3_mmapper_block_size(uint32_t mem_id);
 
 /* lv2 syscall dispatch: r11 = syscall number, args in r3.. (PPC ABI).
  * A few syscalls the CRT needs at boot are handled inline (boot-tuned); the
@@ -3794,7 +3840,6 @@ static void lv2_syscall_impl(ppu_context* ctx, bool known, uint32_t guest_functi
                    * the allocate_memory bookkeeping (PSL1GHT maps its heap
                    * blocks this way; the old stub returned OK without writing
                    * alloc_addr -> the guest used a garbage pointer). */
-        extern uint32_t ps3_mmapper_block_size(uint32_t mem_id);
         uint32_t start  = (uint32_t)ctx->gpr[3];
         uint32_t mem_id = (uint32_t)ctx->gpr[4];
         uint32_t outp   = (uint32_t)ctx->gpr[6];

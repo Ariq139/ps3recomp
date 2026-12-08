@@ -51,7 +51,8 @@ import sys
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from register_regions import SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine, promote_register_regions
+from register_regions import (_candidate, SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine,
+                              promote_register_regions, promote_spu_cfg_loops)
 from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
 from spu_const_shuffle import ShuffleFacts
 from spu_opt_flags import add_spu_optimization_arguments, apply_spu_optimization_arguments
@@ -584,8 +585,10 @@ class SPULifter:
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
         last_insn = None
         shuffle_facts = ShuffleFacts()
-        promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace
+        promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1"
+                        or os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1") and not self.trace
         pure = SPU_PURE_GPR | (SPU_FLOAT_GPR if self.float_regions else frozenset())
+        leaf_inline = os.environ.get("PS3RECOMP_SPU_INLINE_LEAVES") == "1" and not self.trace
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
                 continue
@@ -622,7 +625,9 @@ class SPULifter:
                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")
                 emitted = f"    {c}"
                 region = (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma) and not self.trace
-                if (promote_gprs and insn.mnemonic in pure) or (region and insn.mnemonic in REGION_MNEMONICS):
+                if ((promote_gprs and insn.mnemonic in pure) or
+                        (leaf_inline and insn.mnemonic in SPU_PURE_GPR) or
+                        (region and insn.mnemonic in REGION_MNEMONICS)):
                     emitted = PureGprLine(emitted, "spu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
@@ -1200,15 +1205,52 @@ class SPULifter:
         lines.append("")
         return "\n".join(lines)
 
+    def _inlineable_leaves(self):
+        """Only exact decoded, context-free integer statements followed by
+        a normal link return. Keep the original call bracket and drain:
+        depth guards, diagnostics, pending transfers and return-PC checks
+        therefore still execute at the same architectural boundary."""
+        if (self.trace or self.reloc or getattr(self,"weak_emit",False)
+                or os.environ.get("PS3RECOMP_SPU_INLINE_LEAVES") != "1"):
+            return {}
+        leaves={}
+        for f in self.functions:
+            b=f.body_lines
+            if not 2<=len(b)<=9 or str(b[-1]).strip()!="SPU_RET(ctx);":
+                continue
+            if all(isinstance(x,PureGprLine) and x.arch=="spu"
+                   and x.mnemonic in SPU_PURE_GPR and _candidate(x,"spu")
+                   for x in b[:-1]):
+                # Preserve actual r0 value even if an instruction changed it.
+                leaves[f.name]=" ".join(str(x).strip() for x in b[:-1])+(
+                    " ctx->pc = ctx->gpr[0]._u32[0];"
+                    " if (ctx->host_depth == 0) g_spu_trampoline_fn = spu_indirect_branch;")
+        return leaves
+
     def emit_source(self,header_name: str) -> str:
         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
+        leaves = self._inlineable_leaves()
         for f in self.functions:
             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
             body = f.body_lines
+            if leaves:
+                # Only substitute the exact direct-call bracket. No tail,
+                # indirect, stub or external calls are changed.
+                pattern = r"(ctx->host_depth\+\+; )([A-Za-z_]\w*spu_func_[0-9A-Fa-f]{8}|spu_func_[0-9A-Fa-f]{8})\(ctx\);( spu_drain_call\(ctx,)"
+                leaf_drain=os.environ.get("PS3RECOMP_SPU_LEAF_DRAIN")=="1"
+                def inline_call(match):
+                    code=leaves.get(match[2])
+                    if code is None: return match[0]
+                    drain=" spu_drain_leaf_return(ctx," if leaf_drain else match[3]
+                    return match[1]+"{ "+code+" }"+drain
+                body=[re.sub(pattern,inline_call,x) if "ctx->host_depth++; " in x else x for x in body]
             if not self.trace and (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma):
                 body = optimize_spu_regions(body,dma=self.fuse_mfc_setup,
-                                            ls=self.forward_private_ls,pair=self.pair_fma)
+                                            ls=self.forward_private_ls,pair=self.pair_fma,
+                                            ls_region=self.forward_private_ls and os.environ.get("PS3RECOMP_SPU_LS_REGION")=="1")
+            if not self.trace and os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1":
+                body = promote_spu_cfg_loops(body)
             if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:
                 body = promote_register_regions(body, "spu", float_regions=self.float_regions,
                                                 max_run=self.gpr_region_length)

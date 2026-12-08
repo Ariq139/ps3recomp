@@ -38,6 +38,8 @@ void rsx_live_draw_set_display_buffer(
     u32 b, u32 l, u32 o, u32 p, u32 w, u32 h)
 { (void)b; (void)l; (void)o; (void)p; (void)w; (void)h; }
 void rsx_live_draw_method(u32 m, u32 a) { (void)m; (void)a; }
+int rsx_live_draw_vp_run(u32 m, const u8* src, u32 n)
+{ (void)m; (void)src; (void)n; return 0; }
 void rsx_live_draw_set_fifo_position(u32 g, u32 p) { (void)g; (void)p; }
 void rsx_live_draw_note_inline_transfer(u32 d, u32 o, u32 v)
 { (void)d; (void)o; (void)v; }
@@ -8947,6 +8949,16 @@ void rsx_live_draw_set_display_buffer(
     fprintf(stderr,
             "[live-draw] display buffer %u = loc%u:0x%08X pitch=%u %ux%u\n",
             buffer_id, location, offset, pitch, width, height);
+}
+
+int rsx_live_draw_vp_run(u32 method, const u8* src, u32 count)
+{
+    /* Do not bypass the live path's per-method serialization/movie policy.
+     * Only the ordinary single-writer path may consume a whole run. */
+    if (!g.ready || ld_movie_composite_ui_enabled() ||
+        g_ld_debug_layer_enabled || g_ld_movie_mode || g_ld_host_waiting)
+        return 0;
+    return rsx_dispatch_vp_run(&g.rsx, method, src, count);
 }
 
 void rsx_live_draw_method(u32 method, u32 arg)

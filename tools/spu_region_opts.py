@@ -103,6 +103,62 @@ def _ls(lines,i):
         j+=1
     return None
 
+def _ls_region(lines,i):
+    """Bounded straight-line multi-address LS forwarding. Preserve every
+    store and first read; invalidate ALL facts on any store (aliasing),
+    and invalidate base-relative facts whenever their base is written."""
+    if not _tag(lines[i],("lqd","lqa","lqr","stqd","stqa","stqr")): return None
+    facts={}
+    fast=[]
+    used=0
+    end=i
+    last_forward=i
+    for j in range(i,min(i+32,len(lines))):
+        if not _next(lines,i,j): break
+        line=lines[j]
+        if _tag(line,("stqd","stqa","stqr")):
+            m=_STORE.fullmatch(line)
+            if not m or int(m[2])>=128: break
+            addr=_address(m[1])
+            if addr is None: break
+            facts.clear()
+            fast.append(str(line).strip())
+            name=f"_ls_region_{j-i}"
+            fast.append(f"const u128 {name} = ctx->gpr[{m[2]}];")
+            facts[addr]=name
+        elif _tag(line,("lqd","lqa","lqr")):
+            m=_LOAD.fullmatch(line)
+            if not m or int(m[1])>=128: break
+            dest=int(m[1]); addr=_address(m[2])
+            if addr is None: break
+            saved=facts.get(addr)
+            if saved is not None:
+                fast.append(f"ctx->gpr[{dest}] = {saved};")
+                used+=1
+                last_forward=j
+            else:
+                fast.append(str(line).strip())
+                if addr[0]!=dest:
+                    saved=f"_ls_region_{j-i}"
+                    fast.append(f"const u128 {saved} = ctx->gpr[{dest}];")
+                    facts[addr]=saved
+            facts={a:v for a,v in facts.items() if a[0]!=dest}
+        elif _tag(line,SPU_PURE_GPR|SPU_FLOAT_GPR):
+            candidate=_candidate(line,"spu",True)
+            if candidate is None: break
+            fast.append(str(line).strip())
+            facts={a:v for a,v in facts.items() if a[0]!=candidate[0]}
+        else: break
+        end=j+1
+    # Leave the existing small two-access peephole its original cases.
+    if not used or (used==1 and last_forward-i<=5): return None
+    return end,["{ /* bounded private LS region */",
+                "    if (spu_ls_forward_allowed(ctx)) {",
+                *["        "+x for x in fast],
+                "    } else {",
+                *["        "+str(x).strip() for x in lines[i:end]],
+                "    }","}"]
+
 def _pair(lines,i):
     if not _next(lines,i,i+1): return None
     if not all(_tag(line,("fma","fms","fnms")) for line in lines[i:i+2]): return None
@@ -116,12 +172,12 @@ def _pair(lines,i):
                 f"    ctx->gpr[{a[1]}] = _pair.first;",
                 f"    ctx->gpr[{b[1]}] = _pair.second;","}"]
 
-def optimize_spu_regions(lines,*,dma=False,ls=False,pair=False):
+def optimize_spu_regions(lines,*,dma=False,ls=False,pair=False,ls_region=False):
     result=[]
     i=0
     while i<len(lines):
         found=None
-        for enabled,fn in ((dma,_dma),(ls,_ls),(pair,_pair)):
+        for enabled,fn in ((dma,_dma),(ls_region,_ls_region),(ls,_ls),(pair,_pair)):
             if enabled:
                 found=fn(lines,i)
                 if found is not None: break

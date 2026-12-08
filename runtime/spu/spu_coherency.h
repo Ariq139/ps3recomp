@@ -42,6 +42,10 @@ extern "C" {
  * reserved. The critical sections are two 128-byte memcpy and a memcmp. */
 void spu_lockline_lock(void);
 void spu_lockline_unlock(void);
+#if defined(_WIN32) && defined(PS3RECOMP_XRD664_LOCK_SHARDS) && PS3RECOMP_XRD664_LOCK_SHARDS
+unsigned spu_lockline_lock_range(uint32_t ea, size_t bytes);
+void spu_lockline_unlock_range(unsigned token);
+#endif
 
 /* Mark `ea`'s 128-byte line as SPU-reserved and remember `ctx` as a possible
  * reservation holder. Called from the SPU's GETLLAR with the lock held.

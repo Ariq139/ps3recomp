@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import struct
 from outline_spu_loop import outline, validate_capture
-from spu_kernel_replay import SNAPSHOT_BYTES
+from spu_kernel_replay import SNAPSHOT_BYTES, pair_promoted_fma, extract_transformed
 from promote_spu_kernel import transform
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -58,6 +58,17 @@ loc_00000104:
     ctx->pc = 0x110; g_spu_trampoline_fn = after; return;
 }
 '''
+
+# Independent vector pairing only after promotion; no dependencies/labels crossed.
+pair_source = '    kr1 = spu_fma(kr3, kr4, kr5);\n    kr2 = spu_fma(kr6, kr7, kr8);\n'
+paired, count = pair_promoted_fma(pair_source)
+assert count == 1 and 'spu_fma_pair(0, kr3, kr4, kr5, kr6, kr7, kr8)' in paired
+for rejected in (pair_source.replace('kr6,','kr1,'),
+                 pair_source.replace('kr3,','kr2,'),
+                 pair_source.replace('    kr2 =','loc_00000100:\n    kr2 ='),
+                 pair_source.replace('kr2 = spu_fma','kr2 = spu_fms')):
+    assert pair_promoted_fma(rejected) == (rejected, 0)
+print('independent unrolled FMA pairing and dependency barriers PASS')
 
 # Check the capture identity/layout gate independently of real replay.
 # This synthetic header is deliberately not asserted to be executable proof.

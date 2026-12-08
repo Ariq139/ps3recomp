@@ -42,6 +42,7 @@
  */
 
 #include "rsx_dispatch.h"
+#include "rsx_vp_upload.h"
 #include "cellGcmSys.h"
 #include "rsx_commands.h"
 
@@ -308,6 +309,7 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
     const u32 max_words = RSX_DSP_NUM_CONSTANTS * 4;
     if (count > max_words)
         count = max_words;
+    if(rsx->constants_track && count)rsx->constants_dirty=UINT32_MAX;
     memcpy(rsx->constants, words, count * sizeof(u32));
 }
 
@@ -410,31 +412,14 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
          method == 0x0A84))     /* SCALED4S second word */
         rsx->sink.immediate_vertex(rsx->sink.user, rsx);
 
-    /* Transform program upload window: word goes to instruction slot
-     * VP_UPLOAD_FROM_ID; the load pointer advances after every completed
-     * vec4 (hardware auto-increment, confirmed against the RPCS3 oracle). */
-    if (method >= M_VP_UPLOAD_INST && method < M_VP_UPLOAD_INST + 32 * 4) {
-        const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
-        u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
-        const u32 pos = *load * 4 + lane;
-        if (pos < RSX_DSP_VP_WORDS) {
-            if (rsx->vp_generation.epoch && rsx->vp[pos]!=arg)
-                rsx_vp_generation_mark(&rsx->vp_generation,pos*4u,4u);
-            rsx->vp[pos] = arg;
-        }
-        if (lane == 3)
-            (*load)++;
+    /* Preserve the same upload-window state changes in the scalar handler and
+     * the bounded bulk path. */
+    const int upload_kind = rsx_dispatch_vp_upload_word(rsx, method, arg);
+    if (upload_kind == RSX_VP_UPLOAD_PROGRAM)
         return;
-    }
-
-    /* Transform constant upload window: word i of the burst writes
-     * constants[VP_UPLOAD_CONST_ID + i/4][i%4]; the load pointer does NOT
-     * advance. */
-    if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4) {
+    if (upload_kind == RSX_VP_UPLOAD_CONSTANT) {
         const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
         const u32 slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
-        if (slot < RSX_DSP_NUM_CONSTANTS)
-            rsx->constants[slot][word & 3] = arg;
         /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
          * slot range (first 400) -- what a shader's constants really were. */
         { static int lo = -2, hi = 0, n = 0;

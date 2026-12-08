@@ -483,6 +483,22 @@ static MFC_DIAG_COLD void mfc_diag_submit_hist(spu_context* spu, uint32_t lsa, u
 /* One coherent PUT implementation shared by the original path and the
  * opt-in ordinary-memory path. Preserve both scans, issuer exclusion and
  * the lockguard. The caller still performs the existing PUT notification. */
+/* Constant-length memcpy lets the host compiler select inline vector
+ * loads/stores. Eligibility and all DMA publication remain with the caller. */
+static inline void mfc_copy_bytes(void* dst,const void* src,uint32_t size)
+{
+#if defined(SPU_DMA_SMALL_COPY) && SPU_DMA_SMALL_COPY
+    switch(size) {
+    case 16: memcpy(dst,src,16);return;
+    case 32: memcpy(dst,src,32);return;
+    case 64: memcpy(dst,src,64);return;
+    case 128: memcpy(dst,src,128);return;
+    default: break;
+    }
+#endif
+    memcpy(dst,src,size);
+}
+
 static inline void mfc_copy_put(spu_context* spu,uint32_t ea,uint8_t* ea_ptr,
                                 const uint8_t* ls_ptr,uint32_t size)
 {
@@ -534,14 +550,14 @@ static inline void mfc_copy_put(spu_context* spu,uint32_t ea,uint8_t* ea_ptr,
         }
     } else if (span_reserved) {
         spu_lockline_lock();
-        memcpy(ea_ptr, ls_ptr, size);
+        mfc_copy_bytes(ea_ptr, ls_ptr, size);
         for (uint32_t a = a0; ; a += 128u) {
             if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
             if (a == a1) break;
         }
         spu_lockline_unlock();
     } else {
-        memcpy(ea_ptr, ls_ptr, size);
+        mfc_copy_bytes(ea_ptr, ls_ptr, size);
         /* Fresh scan: never recopy a line already written unlocked.
          * Resume after each notification rather than carrying a bitmap
          * byte snapshot across the lock/unlock boundary. */
@@ -620,7 +636,7 @@ static inline int mfc_try_fast_transfer(spu_context* spu,uint32_t lsa,uint64_t e
     uint8_t* ls_ptr=spu->ls+lsa;
     uint8_t* ea_ptr=vm_base+(uint32_t)ea;
     if (cmd==MFC_GET_CMD) {
-        memcpy(ls_ptr,ea_ptr,size);
+        mfc_copy_bytes(ls_ptr,ea_ptr,size);
         /* Required even for ordinary RAM: invalidate/recognize resident code. */
         extern void spu_overlay_note_get(spu_context*,uint32_t,const uint8_t*,uint32_t);
         spu_overlay_note_get(spu,(uint32_t)ea,ls_ptr,size);
@@ -1196,18 +1212,58 @@ static inline unsigned mfc_try_list_get_run(spu_context* spu, uint32_t el,
     return count;
 }
 
+
+/* Private-image, contiguous ordinary-RAM PUT lists. Keep the original
+ * per-element path if a consumer observes individual PUT publications, if
+ * the target has reservation history, or if diagnostics are enabled.
+ * The selected fast-image contract must guarantee no peer reads or modifies
+ * the payload until tag completion. mfc_copy_put still handles a reservation
+ * racing the preflight; this is not a replacement for its coherence checks. */
+static inline int mfc_put_list_runs_enabled(void)
+{
+    static int mode=-1;
+    int on=__atomic_load_n(&mode,__ATOMIC_RELAXED);
+    if(on<0){
+        const char* e=getenv("SPU_DMA_PUT_LIST_RUNS");
+        on=e && !strcmp(e,"1") && !getenv("SPU_LOCKGUARD") &&
+           !getenv("SPU_DMA_FAST_STATS") && !getenv("SPU_DUMP_OVL");
+        __atomic_store_n(&mode,on,__ATOMIC_RELAXED);
+    }
+    return on;
+}
+static inline unsigned mfc_try_list_put_run(spu_context* spu,uint32_t el,
+        uint32_t remaining,uint32_t src_lsa,uint64_t ea_base,uint32_t* next_lsa)
+{
+    extern void (*g_spu_put_hook)(uint32_t,uint32_t);
+    if(!mfc_put_list_runs_enabled() || g_spu_put_hook || (ea_base>>32))return 0;
+    spu_dma_list_run run;
+    unsigned count=spu_dma_plan_get_run(spu->ls,SPU_LS_SIZE,el,remaining,src_lsa,&run);
+    if(!count || !mfc_fast_eligible(spu,run.lsa,run.ea,run.bytes,MFC_PUT_CMD))return 0;
+    const uint32_t first=run.ea&~127u,last=(run.ea+run.bytes-1u)&~127u;
+    if(spu_coh_next_reserved(first,last)!=UINT32_MAX)return 0;
+    mfc_copy_put(spu,run.ea,vm_base+run.ea,spu->ls+run.lsa,run.bytes);
+    *next_lsa=run.lsa+run.bytes;
+    return count;
+}
+
 static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
     const int runs = base_cmd == MFC_GET_CMD && mfc_list_runs_enabled() &&
                      mfc_fast_image() == spu->image_id;
+    const int put_runs=base_cmd==MFC_PUT_CMD && mfc_put_list_runs_enabled() &&
+                       mfc_fast_image()==spu->image_id;
     for (uint32_t i = 0; i < num_left; i++) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
         if (runs && num_left - i >= 2u) {
             unsigned count = mfc_try_list_get_run(spu, el, num_left - i,
                                          dest_lsa, ea_base, base_cmd, &dest_lsa);
             if (count) { i += count - 1u; continue; }
+        }
+        if(put_runs && num_left-i>=2u) {
+            unsigned count=mfc_try_list_put_run(spu,el,num_left-i,dest_lsa,ea_base,&dest_lsa);
+            if(count){i+=count-1u;continue;}
         }
         uint32_t size_and_flags = spu_ls_read32(spu, el);
         uint32_t eal = spu_ls_read32(spu, el + 4);
@@ -1406,6 +1462,26 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
     }
 }
 
+/* Private-image ordinary commands can bypass the submit diagnostic body,
+ * but never the repeat watchdog, tag bookkeeping or transfer eligibility.
+ * Resolve every omitted diagnostic's presence at startup. */
+static inline int mfc_submit_fast_enabled(void)
+{
+    static int mode=-1;
+    int on=__atomic_load_n(&mode,__ATOMIC_ACQUIRE);
+    if(on<0) {
+        const char* e=getenv("SPU_DMA_FAST_SUBMIT");
+        on=e && !strcmp(e,"1") && !mfc_diag_mask() &&
+            !getenv("SPU_WATCHEA") && !getenv("SPU_WATCHLSA") &&
+            !getenv("SPU_ROWCOV") && !getenv("SPU_VRAMPC") &&
+            !getenv("SPU_H2LSRC") && !getenv("SPU_DMATRACE") &&
+            !getenv("SPU_DMATRACE_ALL") && !getenv("SPU_DMATRACE_RAW") &&
+            !getenv("YDKJ_CRI_CHAIN") && !getenv("SPU_CMDDUMP");
+        __atomic_store_n(&mode,on,__ATOMIC_RELEASE);
+    }
+    return on;
+}
+
 static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 {
     const unsigned diag = mfc_diag_mask();
@@ -1415,7 +1491,12 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     uint32_t size = spu->mfc_size;
     uint32_t tag  = spu->mfc_tag & 0x1F;
     int rc = 0;
-
+    const int fast_submit=mfc_submit_fast_enabled() && mfc_fast_image()>=0 &&
+        spu->image_id==mfc_fast_image() && spu->spurs_job_services &&
+        !spu->policy_mode && !spu->spu_group_id && spu->ls==spu->ls_store &&
+        (cmd==MFC_GET_CMD || cmd==MFC_PUT_CMD) &&
+        ea>=0x10000u && ea<0x10000000ull;
+    if(!fast_submit) {
     /* SPU_WATCHEA=<hex guest addr>: report every DMA whose destination range
      * covers one word, with the SPU id, its pc and the value the word holds
      * after the transfer.
@@ -1659,6 +1740,8 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
         }
     }
 
+    } /* full submit diagnostics and title-specific repair */
+
     /* A job re-issuing the SAME transfer forever is wedged, not slow: nothing
      * about its state can change if the DMA is all it is doing. This used to
      * count only REJECTED transfers, so once the EA check started committing
@@ -1750,6 +1833,11 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
         /* For synchronous emulation these are no-ops; all prior DMAs
          * have already completed. */
         mfc->tag_completed |= (1u << tag);
+        return 0;
+    }
+
+    if(fast_submit && mfc_try_fast_transfer(spu,lsa,ea,size,cmd)) {
+        if(!(spu->list_stall_mask & (1u<<tag)))mfc->tag_completed|=1u<<tag;
         return 0;
     }
 

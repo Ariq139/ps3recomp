@@ -11,6 +11,7 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
 #include "../../runtime/spu/spu_workload.h"
 #include "../../runtime/spu/spu_immutable_fingerprint.h"
+#include "../../runtime/memory/vm_watch_hooks.h"
 #include "../system/sysPrxForUser.h"
 #include "ps3emu/ps3_ftrace.h"
 #include <stdio.h>
@@ -110,18 +111,90 @@ static CONDITION_VARIABLE s_jq_cond = CONDITION_VARIABLE_INIT;
 static CONDITION_VARIABLE s_jq_worker_cond = CONDITION_VARIABLE_INIT;
 static CONDITION_VARIABLE s_jq_producer_cond = CONDITION_VARIABLE_INIT;
 static HANDLE s_jq_threads[JQ_WORKER_MAX];
+/* Both experiments use the pool mutex for registration, notification and
+ * predicate checks. Worker 0 can be ineligible during a synchronous lease. */
+static CONDITION_VARIABLE s_jq_worker_cv[JQ_WORKER_MAX];
+static CONDITION_VARIABLE s_jq_producer_cv[CELL_SPURS_JQ_MAX_QUEUES];
+static unsigned s_jq_parked_workers, s_jq_signalled_workers, s_jq_wake_cursor;
+static unsigned s_jq_producer_count[CELL_SPURS_JQ_MAX_QUEUES];
+static int jq_worker_wake_enabled(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char* e = ps3_opt_env("SPURS_JQ_WORKER_WAKE");
+        mode = e && !strcmp(e, "1");
+        if (mode) for (unsigned i = 0; i < JQ_WORKER_MAX; ++i)
+            InitializeConditionVariable(&s_jq_worker_cv[i]);
+    }
+    return mode;
+}
+static int jq_producer_wake_enabled(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char* e = ps3_opt_env("SPURS_JQ_PRODUCER_WAKE");
+        mode = e && !strcmp(e, "1");
+        if (mode) for (unsigned i = 0; i < CELL_SPURS_JQ_MAX_QUEUES; ++i)
+            InitializeConditionVariable(&s_jq_producer_cv[i]);
+    }
+    return mode;
+}
 static void jq_lock(void) { AcquireSRWLockExclusive(&s_jq_mutex); }
 static void jq_unlock(void) { ReleaseSRWLockExclusive(&s_jq_mutex); }
-static void jq_notify_workers(void) { if (s_jq_worker_waiters) WakeAllConditionVariable(&s_jq_worker_cond); }
-static void jq_notify_producers(void) { if (s_jq_producer_waiters) WakeAllConditionVariable(&s_jq_producer_cond); }
-static void jq_notify(void) {
+static void jq_notify_workers(void) {
+    if (!s_jq_worker_waiters) return;
+    if (!jq_worker_wake_enabled()) { WakeAllConditionVariable(&s_jq_worker_cond); return; }
+    if (s_pool_stopping) {
+        for (unsigned i = 0; i < JQ_WORKER_MAX; ++i)
+            if (s_jq_parked_workers & (1u << i)) WakeConditionVariable(&s_jq_worker_cv[i]);
+        return;
+    }
+    if (!s_waiting_tasks) return;
+    unsigned eligible = s_jq_parked_workers & ~s_jq_signalled_workers;
+    if (s_jq_spu0_busy) eligible &= ~1u;
+    for (unsigned n = 0; n < JQ_WORKER_MAX; ++n) {
+        unsigned i = (s_jq_wake_cursor + n) % JQ_WORKER_MAX;
+        if (!(eligible & (1u << i))) continue;
+        s_jq_signalled_workers |= 1u << i;
+        s_jq_wake_cursor = (i + 1u) % JQ_WORKER_MAX;
+        WakeConditionVariable(&s_jq_worker_cv[i]);
+        break;
+    }
+}
+static void jq_notify_producers(unsigned slot) {
+    if (!s_jq_producer_waiters) return;
+    if (!jq_producer_wake_enabled()) { WakeAllConditionVariable(&s_jq_producer_cond); return; }
+    if (slot < CELL_SPURS_JQ_MAX_QUEUES) {
+        if (s_jq_producer_count[slot]) WakeAllConditionVariable(&s_jq_producer_cv[slot]);
+    } else {
+        for (unsigned i = 0; i < CELL_SPURS_JQ_MAX_QUEUES; ++i)
+            if (s_jq_producer_count[i]) WakeAllConditionVariable(&s_jq_producer_cv[i]);
+    }
+}
+static void jq_notify(unsigned slot) {
     if (s_jq_completion_waiters) WakeAllConditionVariable(&s_jq_cond);
     if (!jq_selective_wake() || s_waiting_tasks || s_pool_stopping) jq_notify_workers();
-    jq_notify_producers();
+    jq_notify_producers(slot);
 }
 static void jq_await(void) { ++s_jq_completion_waiters; SleepConditionVariableSRW(&s_jq_cond, &s_jq_mutex, INFINITE, 0); --s_jq_completion_waiters; }
-static void jq_await_worker(void) { ++s_jq_worker_waiters; SleepConditionVariableSRW(&s_jq_worker_cond, &s_jq_mutex, INFINITE, 0); --s_jq_worker_waiters; }
-static void jq_await_producer(void) { ++s_jq_producer_waiters; SleepConditionVariableSRW(&s_jq_producer_cond, &s_jq_mutex, INFINITE, 0); --s_jq_producer_waiters; }
+static void jq_await_worker(unsigned worker) {
+    ++s_jq_worker_waiters;
+    if (jq_worker_wake_enabled()) {
+        const unsigned bit = 1u << worker;
+        s_jq_parked_workers |= bit;
+        SleepConditionVariableSRW(&s_jq_worker_cv[worker], &s_jq_mutex, INFINITE, 0);
+        s_jq_parked_workers &= ~bit;
+        s_jq_signalled_workers &= ~bit;
+    } else SleepConditionVariableSRW(&s_jq_worker_cond, &s_jq_mutex, INFINITE, 0);
+    --s_jq_worker_waiters;
+}
+static void jq_await_producer(unsigned slot) {
+    ++s_jq_producer_waiters;
+    if (jq_producer_wake_enabled()) {
+        ++s_jq_producer_count[slot];
+        SleepConditionVariableSRW(&s_jq_producer_cv[slot], &s_jq_mutex, INFINITE, 0);
+        --s_jq_producer_count[slot];
+    } else SleepConditionVariableSRW(&s_jq_producer_cond, &s_jq_mutex, INFINITE, 0);
+    --s_jq_producer_waiters;
+}
 #else
 static pthread_mutex_t s_jq_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_jq_cond = PTHREAD_COND_INITIALIZER;
@@ -131,15 +204,15 @@ static pthread_t s_jq_threads[JQ_WORKER_MAX];
 static void jq_lock(void) { pthread_mutex_lock(&s_jq_mutex); }
 static void jq_unlock(void) { pthread_mutex_unlock(&s_jq_mutex); }
 static void jq_notify_workers(void) { if (s_jq_worker_waiters) pthread_cond_broadcast(&s_jq_worker_cond); }
-static void jq_notify_producers(void) { if (s_jq_producer_waiters) pthread_cond_broadcast(&s_jq_producer_cond); }
-static void jq_notify(void) {
+static void jq_notify_producers(unsigned slot) { (void)slot; if (s_jq_producer_waiters) pthread_cond_broadcast(&s_jq_producer_cond); }
+static void jq_notify(unsigned slot) {
     if (s_jq_completion_waiters) pthread_cond_broadcast(&s_jq_cond);
     if (!jq_selective_wake() || s_waiting_tasks || s_pool_stopping) jq_notify_workers();
-    jq_notify_producers();
+    jq_notify_producers(slot);
 }
 static void jq_await(void) { ++s_jq_completion_waiters; pthread_cond_wait(&s_jq_cond, &s_jq_mutex); --s_jq_completion_waiters; }
-static void jq_await_worker(void) { ++s_jq_worker_waiters; pthread_cond_wait(&s_jq_worker_cond, &s_jq_mutex); --s_jq_worker_waiters; }
-static void jq_await_producer(void) { ++s_jq_producer_waiters; pthread_cond_wait(&s_jq_producer_cond, &s_jq_mutex); --s_jq_producer_waiters; }
+static void jq_await_worker(unsigned worker) { (void)worker; ++s_jq_worker_waiters; pthread_cond_wait(&s_jq_worker_cond, &s_jq_mutex); --s_jq_worker_waiters; }
+static void jq_await_producer(unsigned slot) { (void)slot; ++s_jq_producer_waiters; pthread_cond_wait(&s_jq_producer_cond, &s_jq_mutex); --s_jq_producer_waiters; }
 #endif
 
 static void jq_trace_port2(const char* op, u32 port_ea, u32 queue_ea,
@@ -295,11 +368,14 @@ static int jq_completion_pending(uint32_t slot, uint32_t mask,
 }
 #include "jq_completion_wait.h"
 
+static void jq_ready_refresh_locked(unsigned q);
+
 /* Both sync and async completions use this path under the lock. */
 static void jq_finish_locked(JqTask* t, s32 status)
 {
     JqState* q = &s_queues[t->queue_slot];
     jq_pending_remove(q, t);
+    jq_ready_refresh_locked(t->queue_slot);
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
     jq_id_remove(&q->completed_ids,q->completedIds[q->completedHead],q->completedHead);
     jq_id_insert(&q->completed_ids,t->id,q->completedHead);
@@ -313,7 +389,7 @@ static void jq_finish_locked(JqTask* t, s32 status)
     atomic_fetch_sub_explicit(&s_active_job_dispatches, 1,
                               memory_order_acq_rel);
     jq_notify_targeted(t->queue_slot, t->id, t->tag, t->tag_serial);
-    jq_notify();
+    jq_notify(t->queue_slot);
     /* Completion is recorded after publishing the state and notifying waiters.
      * Waiters still have to reacquire the pool lock before returning. */
     if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
@@ -344,6 +420,7 @@ static int jq_descriptor_recycle_enabled(void)
 struct JqImage {
     u32 ea, size, refs, slot;
     spu_immutable_fingerprint fingerprint;
+    uint64_t watch_epoch; /* immutable once published */
     uint8_t bytes[];
 };
 static JqImage* s_jq_images[JQ_IMAGE_SLOTS];
@@ -372,37 +449,98 @@ static int jq_share_images(void)
     }
     return on == 2;
 }
+
+/* Optional independent resource lock. No resource-locked path acquires the
+ * scheduler lock. Shutdown uses scheduler -> resources and the published
+ * stopping flag; all image refs and recycle lists share this one domain. */
+#ifdef _WIN32
+static SRWLOCK s_jq_resource_mutex=SRWLOCK_INIT;
+#else
+static pthread_mutex_t s_jq_resource_mutex=PTHREAD_MUTEX_INITIALIZER;
+#endif
+static int jq_split_resources(void)
+{
+    static atomic_int mode;
+    int v=atomic_load_explicit(&mode,memory_order_relaxed);
+    if(!v){const char* e=ps3_opt_env("SPURS_JQ_RESOURCE_LOCK");
+        v=e && !strcmp(e,"1")?2:1;atomic_store_explicit(&mode,v,memory_order_relaxed);}
+    return v==2;
+}
+static void jq_resources_lock(void)
+{
+    if(!jq_split_resources()){jq_lock();return;}
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_jq_resource_mutex);
+#else
+    pthread_mutex_lock(&s_jq_resource_mutex);
+#endif
+}
+static void jq_resources_unlock(void)
+{
+    if(!jq_split_resources()){jq_unlock();return;}
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_jq_resource_mutex);
+#else
+    pthread_mutex_unlock(&s_jq_resource_mutex);
+#endif
+}
+
 static void jq_image_release(JqImage* image)
 {
     if (!image) return;
-    jq_lock();
+    jq_resources_lock();
     const int destroy = jq_directory_drop(s_jq_images, image, jq_persist_images(),
         atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
-    jq_unlock();
+    jq_resources_unlock();
     if (destroy) free(image);
 }
 static JqImage* jq_image_capture(u32 ea, u32 size)
 {
     const u32 slot = ((ea >> 4) ^ (ea >> 16) ^ (size >> 4)) & (JQ_IMAGE_SLOTS - 1u);
-    jq_lock();
+    jq_resources_lock();
     JqImage* old = s_jq_images[slot];
     if (old && old->ea == ea && old->size == size && old->refs != UINT32_MAX)
         ++old->refs;
     else old = NULL;
-    jq_unlock();
+    jq_resources_unlock();
     /* Guest reads outside the queue lock (may fault); pin protects snapshot.
      * The title must synchronize binary writes with submission, as for memcpy. */
+    static atomic_int watch_mode;
+    int mode=atomic_load_explicit(&watch_mode,memory_order_relaxed);
+    if(!mode) {
+        const char* e=ps3_opt_env("SPURS_JQ_IMAGE_WATCH");
+        mode=e && !strcmp(e,"1")?2:1;
+        atomic_store_explicit(&watch_mode,mode,memory_order_relaxed);
+    }
+    /* Exact immutable snapshots still define identity. A clean watch was
+     * armed before the original copy and published only after that copy.
+     * Keep a periodic byte-for-byte audit and globally fall back if a
+     * supposedly clean epoch disagrees with the old immutable image. */
+    static atomic_uint audits;
+    static atomic_int watch_failed;
+    if (old && mode==2 && !atomic_load_explicit(&watch_failed,memory_order_relaxed) &&
+        vm_watch_stamp_clean(ea,size,old->watch_epoch)) {
+        if((atomic_fetch_add_explicit(&audits,1,memory_order_relaxed)&15u)!=0) return old;
+        if(!memcmp(old->bytes,vm_base+ea,size)) return old;
+        if(vm_watch_stamp_clean(ea,size,old->watch_epoch))
+            atomic_store_explicit(&watch_failed,1,memory_order_relaxed);
+    }
     if (old && !memcmp(old->bytes, vm_base + ea, size)) return old;
     jq_image_release(old);
     JqImage* image = (JqImage*)malloc(sizeof(*image) + (size_t)size);
     if (!image) return NULL;
     image->ea = ea; image->size = size; image->slot = slot; image->refs = 1;
     spu_immutable_fingerprint_init(&image->fingerprint);
+    image->watch_epoch=0;
+    if(mode==2 && size>=4096u && size<=65536u &&
+       !atomic_load_explicit(&watch_failed,memory_order_relaxed))
+        image->watch_epoch=vm_watch_arm_writable(ea,size);
     memcpy(image->bytes, vm_base + ea, size);
-    jq_lock();
+    if(!vm_watch_stamp_clean(ea,size,image->watch_epoch)) image->watch_epoch=0;
+    jq_resources_lock();
     JqImage* evicted = jq_directory_publish(s_jq_images, image,
         jq_persist_images() && atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
-    jq_unlock();
+    jq_resources_unlock();
     free(evicted);
     return image;
 }
@@ -416,6 +554,21 @@ static JqImage* jq_image_capture(u32 ea, u32 size)
 #define JQ_ALLOC_PER_CLASS 2u
 static JqTask* s_alloc_free[JQ_ALLOC_CLASSES];
 static unsigned s_alloc_count[JQ_ALLOC_CLASSES];
+/* One cross-thread retirement mailbox per worker and small size class.
+ * A producer takes exclusive ownership by exchange. Only joined workers
+ * publish, so shutdown can empty all remaining slots after joining. */
+#define JQ_MAILBOX_CLASSES 5u /* 256 B..4 KiB; larger allocations stay pooled */
+static _Atomic(JqTask*) s_worker_mailbox[JQ_WORKER_MAX][JQ_MAILBOX_CLASSES];
+static int jq_worker_mailbox_enabled(void) {
+    static atomic_int mode;
+    int v = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (!v) {
+        const char* e = ps3_opt_env("SPURS_JQ_WORKER_MAILBOX");
+        v = e && !strcmp(e, "1") ? 2 : 1;
+        atomic_store_explicit(&mode, v, memory_order_relaxed);
+    }
+    return v == 2;
+}
 
 static int jq_recycle_enabled(void)
 {
@@ -439,18 +592,25 @@ static JqTask* jq_alloc_task(u32 bytes)
 {
     if (!jq_recycle_enabled()) return (JqTask*)malloc(sizeof(JqTask) + bytes);
     const unsigned c = jq_alloc_class(bytes);
-    jq_lock();
+    if (c < JQ_MAILBOX_CLASSES && jq_worker_mailbox_enabled())
+        for (unsigned w = 0; w < JQ_WORKER_MAX; ++w) {
+            if(!atomic_load_explicit(&s_worker_mailbox[w][c],memory_order_relaxed))continue;
+            JqTask* cached = atomic_exchange_explicit(&s_worker_mailbox[w][c], NULL,
+                                                      memory_order_acq_rel);
+            if (cached) return cached;
+        }
+    jq_resources_lock();
     JqTask* t = s_alloc_free[c];
     if (t) {
         s_alloc_free[c] = t->next;
         --s_alloc_count[c];
     }
-    jq_unlock();
+    jq_resources_unlock();
     return t ? t : (JqTask*)malloc(sizeof(JqTask) + (c == JQ_ALLOC_HEADER_CLASS ? 0u : (256u << c)));
 }
 #include "jq_task_retire.h"
 
-static void jq_free_task(JqTask* t)
+static void jq_free_task_worker(JqTask* t, unsigned worker)
 {
     if (!t) return;
     if (t->owned_descriptor) {
@@ -460,6 +620,15 @@ static void jq_free_task(JqTask* t)
     }
     JqImage* image = t->image;
     const int recycle = jq_recycle_enabled();
+    if (recycle && !image && worker < JQ_WORKER_MAX && jq_worker_mailbox_enabled() &&
+        !atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire)) {
+        const unsigned c = jq_alloc_class(t->binary_size);
+        if (c < JQ_MAILBOX_CLASSES) {
+            JqTask* empty = NULL;
+            if (atomic_compare_exchange_strong_explicit(&s_worker_mailbox[worker][c],
+                    &empty, t, memory_order_release, memory_order_relaxed)) return;
+        }
+    }
     if (!image && !recycle) {
         free(t);
         return;
@@ -467,18 +636,22 @@ static void jq_free_task(JqTask* t)
     /* Shared-image headers have their own size class. Release the image
      * reference and recycle the private task in one pool-lock acquisition. */
     const unsigned c = recycle ? jq_alloc_class(image ? 0u : t->binary_size) : 0u;
-    jq_lock();
+    jq_resources_lock();
     const unsigned retired = jq_retire_locked(t, c, recycle,
         image && jq_persist_images(),
         atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
-    jq_unlock();
+    jq_resources_unlock();
     /* No access to a recycled task after unlocking. Free only objects
      * whose ownership was returned by the retirement operation. */
     if (retired & JQ_RETIRE_FREE_IMAGE) free(image);
     if (!(retired & JQ_RETIRE_RECYCLED)) free(t);
 }
+static void jq_free_task(JqTask* t) { jq_free_task_worker(t, JQ_WORKER_MAX); }
 static void jq_release_recycled_locked(void)
 {
+    for (unsigned w = 0; w < JQ_WORKER_MAX; ++w)
+        for (unsigned c = 0; c < JQ_MAILBOX_CLASSES; ++c)
+            free(atomic_exchange_explicit(&s_worker_mailbox[w][c], NULL, memory_order_acq_rel));
     for (unsigned c = 0; c < JQ_ALLOC_CLASSES; ++c) {
         while (s_alloc_free[c]) {
             JqTask* t = s_alloc_free[c];
@@ -544,11 +717,23 @@ static int jq_heads_enabled(void)
     return cached;
 }
 
+static int jq_ready_enabled(void)
+{
+    static int mode=-1;
+    if(mode<0){const char* e=getenv("SPURS_JQ_READY_HEADS");mode=e && !strcmp(e,"1");}
+    return mode && jq_heads_enabled();
+}
+static void jq_ready_refresh_locked(unsigned q)
+{
+    if(jq_ready_enabled())jq_heads_refresh(&s_dispatch_heads,q);
+}
+
 static void jq_enqueue_locked(JqTask* t)
 {
     ++s_waiting_tasks;
     if (jq_heads_enabled()) {
         jq_heads_enqueue(&s_dispatch_heads, t);
+        jq_ready_refresh_locked(t->queue_slot);
     } else {
         t->next = NULL;
         if (s_task_tail) s_task_tail->next = t;
@@ -557,10 +742,40 @@ static void jq_enqueue_locked(JqTask* t)
     }
 }
 
+/* Only already eligible queue heads that satisfy a concrete registered
+ * completion dependency can bypass the global oldest head. Force at least
+ * one oldest dispatch between preference dispatches. No inferred dependency,
+ * no barrier relaxation; cross-queue dependency graphs remain unknown. */
+static JqTask* jq_take_wait_preferred(void)
+{
+    static int mode=-1;
+    static unsigned prefer_next=1;
+    if(mode<0) { const char* e=ps3_opt_env("SPURS_JQ_WAIT_PRIORITY");
+        mode=e && !strcmp(e,"1"); }
+    if(!mode || !jq_targeted_wake_enabled())
+        return jq_heads_take_ready(&s_dispatch_heads);
+    uint32_t mask=0;
+    if(prefer_next) {
+        for(unsigned slot=0;slot<CELL_SPURS_JQ_MAX_QUEUES;++slot) {
+            if(!(s_dispatch_heads.ready&(1u<<slot)))continue;
+            JqTask* t=s_dispatch_heads.head[slot];
+            if(!t || !jq_task_runnable(t))continue;
+            for(JqCompletionWaiter* w=s_jq_targeted_waiters[slot];w;w=w->next) {
+                if(w->generation!=s_jq_queue_generation[slot])continue;
+                if(w->id ? w->id==t->id :
+                   ((w->mask&(1u<<t->tag)) && t->tag_serial<=w->target[t->tag])) {
+                    mask|=1u<<slot; break;
+                }
+            }
+        }
+    }
+    return jq_heads_take_preferred(&s_dispatch_heads,mask,&prefer_next);
+}
+
 static JqTask* jq_take_runnable(void)
 {
     if (jq_heads_enabled()) {
-        JqTask* t = jq_heads_take(&s_dispatch_heads);
+        JqTask* t = jq_ready_enabled()?jq_take_wait_preferred():jq_heads_take(&s_dispatch_heads);
         if (t) { assert(s_waiting_tasks); --s_waiting_tasks; }
         return t;
     }
@@ -589,16 +804,21 @@ static void* jq_worker_main(void* arg)
         jq_lock();
         JqTask* t=NULL;
         while (((worker_no == 0 && s_jq_spu0_busy) || !(t=jq_take_runnable())) &&
-               !s_pool_stopping) jq_await_worker();
+               !s_pool_stopping) jq_await_worker(worker_no);
         if (!t) { jq_unlock(); break; }
         if (worker_no == 0) s_jq_spu0_busy = 1;
+#ifdef _WIN32
+        /* Baton-pass on a successful take: one enqueue/retirement may make
+         * several jobs runnable, even if no new producer arrives. */
+        if (jq_worker_wake_enabled() && s_waiting_tasks) jq_notify_workers();
+#endif
         jq_unlock();
         s32 result = jq_execute(t);
         jq_lock();
         if (worker_no == 0) s_jq_spu0_busy = 0;
         jq_finish_locked(t, result);
         jq_unlock();
-        jq_free_task(t);
+        jq_free_task_worker(t, worker_no);
     }
     spu_workload_job_cache_thread_cleanup();
 #ifdef _WIN32
@@ -871,7 +1091,7 @@ s32 cellSpursDestroyJobQueue(CellSpursJobQueue* jq)
         jq_unlock(); return (s32)CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT;
     }
     q->accepting = 0;
-    jq_notify_producers();
+    jq_notify_producers(slot);
     while (q->jobCount) jq_await();
     q->in_use = 0;
     jq_completion_generation_advance(slot);
@@ -918,7 +1138,7 @@ s32 cellSpursShutdownJobQueue(void)
     jq_wait_for_dispatches();
     jq_lock();
     s_pool_stopping = 1;
-    jq_notify();
+    jq_notify(CELL_SPURS_JQ_MAX_QUEUES);
     int n = s_pool_workers;
     jq_unlock();
     for (int i = 0; i < n; ++i) {
@@ -933,10 +1153,13 @@ s32 cellSpursShutdownJobQueue(void)
     jq_lock();
     s_pool_workers = 0;
     s_pool_stopping = 0;
+    const int split_resources=jq_split_resources();
+    if(split_resources)jq_resources_lock();
     jq_release_recycled_locked();
     if (jq_persist_images())
         for (unsigned i = 0; i < JQ_IMAGE_SLOTS; ++i)
             free(jq_directory_detach(s_jq_images, i));
+    if(split_resources)jq_resources_unlock();
     const JqRejectProfile rejected = s_jq_reject_profile;
     const int report_rejected = s_jq_reject_profile_enabled == 1;
     memset(&s_jq_reject_profile, 0, sizeof(s_jq_reject_profile));
@@ -1080,7 +1303,7 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
             jq_note_rejected_locked(t, flags, result);
             jq_unlock();jq_free_task(t);return result;
         }
-        jq_await_producer();
+        jq_await_producer(slot);
     }
     if (!q->in_use || !q->accepting ||
         atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire)) {
@@ -1134,7 +1357,7 @@ static s32 jq_push_slot_mode_flags(u32 slot, u32 job_ea, u32 jobSize,
     jq_lock();
     s_jq_spu0_busy = 0;
     jq_finish_locked(t, result);
-    q->copy_sync_active = 0; jq_notify_producers();
+    q->copy_sync_active = 0; jq_notify_producers(slot);
     jq_unlock();
     jq_free_task(t);
     return result;

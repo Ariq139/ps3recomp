@@ -1275,9 +1275,52 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
 
 /* Signal the per-SPU wait CV so a blocked spu_rdch re-checks its predicate.
  * MUST be called by every producer AFTER it makes a read predicate true. */
+
+#ifdef _WIN32
+typedef BOOL (WINAPI *spu_wait_address_fn)(volatile VOID*,PVOID,SIZE_T,DWORD);
+typedef VOID (WINAPI *spu_wake_address_fn)(PVOID);
+static spu_wait_address_fn s_spu_wait_address;
+static spu_wake_address_fn s_spu_wake_address;
+static INIT_ONCE s_spu_address_once=INIT_ONCE_STATIC_INIT;
+static int s_spu_address_mode;
+static BOOL CALLBACK spu_address_init(PINIT_ONCE once,PVOID arg,PVOID* unused)
+{
+    (void)once;(void)arg;(void)unused;
+    const char* e=getenv("SPU_CHANNEL_ADDRESS_WAIT");
+    if(e && !strcmp(e,"1")) {
+        HMODULE kernel=GetModuleHandleW(L"kernel32.dll");
+        if(kernel) {
+            s_spu_wait_address=(spu_wait_address_fn)GetProcAddress(kernel,"WaitOnAddress");
+            s_spu_wake_address=(spu_wake_address_fn)GetProcAddress(kernel,"WakeByAddressAll");
+        }
+    }
+    __atomic_store_n(&s_spu_address_mode,
+        s_spu_wait_address && s_spu_wake_address?2:1,__ATOMIC_RELEASE);
+    return TRUE;
+}
+static int spu_address_wait_enabled(void)
+{
+    int mode=__atomic_load_n(&s_spu_address_mode,__ATOMIC_ACQUIRE);
+    if(!mode){InitOnceExecuteOnce(&s_spu_address_once,spu_address_init,NULL,NULL);
+        mode=__atomic_load_n(&s_spu_address_mode,__ATOMIC_ACQUIRE);}
+    return mode==2;
+}
+#endif
+
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+#ifdef _WIN32
+    if(spu_address_wait_enabled()) {
+        /* Predicate publication precedes the generation increment. A waiter
+         * registers before sampling the generation; either the producer sees
+         * it, or it observes the new generation before testing readiness. */
+        __atomic_fetch_add(&ctx->ch_wait_generation,1u,__ATOMIC_SEQ_CST);
+        if(__atomic_load_n(&ctx->ch_address_waiters,__ATOMIC_SEQ_CST))
+            s_spu_wake_address(&ctx->ch_wait_generation);
+        return;
+    }
+#endif
     /* Pass through the waiter's lock first. spu_ch_wait tests its predicate and
      * goes to sleep under ch_wait_lock, but a producer makes the predicate true
      * outside it. A wake issued between the waiter's test and its sleep found
@@ -1353,17 +1396,30 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
                 yz_lockstep_block_end(ctx);
                 spu_honour_stop_request(ctx);
             }
-            AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-            if (!spu_ch_ready(ctx, channel)) {
-                const BOOL signaled = SleepConditionVariableSRW(
-                    (CONDITION_VARIABLE*)&ctx->ch_wait_cv,
-                    (SRWLOCK*)&ctx->ch_wait_lock, poll_ms, 0);
-                if (poll_diag) {
-                    ++wait_calls;
-                    if (!signaled) ++wait_unsignaled;
+#ifdef _WIN32
+            if(spu_address_wait_enabled()) {
+                __atomic_fetch_add(&ctx->ch_address_waiters,1u,__ATOMIC_SEQ_CST);
+                uint32_t generation=__atomic_load_n(&ctx->ch_wait_generation,__ATOMIC_SEQ_CST);
+                if(!spu_ch_ready(ctx,channel) && !ctx->stop_request) {
+                    BOOL signaled=s_spu_wait_address(&ctx->ch_wait_generation,&generation,sizeof(generation),poll_ms);
+                    if(poll_diag){++wait_calls;if(!signaled)++wait_unsignaled;}
                 }
+                __atomic_fetch_sub(&ctx->ch_address_waiters,1u,__ATOMIC_SEQ_CST);
+            } else
+#endif
+            {
+                AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+                if (!spu_ch_ready(ctx, channel)) {
+                    const BOOL signaled = SleepConditionVariableSRW(
+                        (CONDITION_VARIABLE*)&ctx->ch_wait_cv,
+                        (SRWLOCK*)&ctx->ch_wait_lock, poll_ms, 0);
+                    if (poll_diag) {
+                        ++wait_calls;
+                        if (!signaled) ++wait_unsignaled;
+                    }
+                }
+                ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             }
-            ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             unsigned long long waited = GetTickCount64() - start;
             if (waited >= next_hb) {
                 fprintf(stderr, "[ch-wait] spu=%X pc=0x%05X ch=%u waited=%llums evstat=0x%X evmask=0x%X resv[valid=%d ea=0x%08X]\n",
@@ -2209,15 +2265,23 @@ static int spu_ovl_sig_index_enabled(void)
 #define SPU_OVL_EA_SET 512u
 static uint32_t s_ovl_ea_set[SPU_OVL_EA_SET];
 static uint8_t s_ovl_ea_used[SPU_OVL_EA_SET];
+/* One bit per registration, published before the source-count release. */
+static uint64_t s_ovl_ea_candidates[SPU_OVL_EA_SET][2];
 static unsigned spu_ovl_ea_slot(uint32_t ea) { return (ea * 0x9E3779B1u) >> 23; }
-static void spu_ovl_ea_add(uint32_t ea)
+static void spu_ovl_ea_add(uint32_t ea,unsigned registration)
 {
     for (unsigned i = spu_ovl_ea_slot(ea), n = 0; n < SPU_OVL_EA_SET; ++n, i = (i + 1) & (SPU_OVL_EA_SET - 1)) {
         if (__atomic_load_n(&s_ovl_ea_used[i], __ATOMIC_ACQUIRE)) {
-            if (s_ovl_ea_set[i] == ea) return;
+            if (s_ovl_ea_set[i] == ea) {
+                __atomic_fetch_or(&s_ovl_ea_candidates[i][registration>>6],
+                                  UINT64_C(1)<<(registration&63u),__ATOMIC_RELEASE);
+                return;
+            }
             continue;
         }
         s_ovl_ea_set[i] = ea;
+        __atomic_fetch_or(&s_ovl_ea_candidates[i][registration>>6],
+                          UINT64_C(1)<<(registration&63u),__ATOMIC_RELEASE);
         __atomic_store_n(&s_ovl_ea_used[i], 1, __ATOMIC_RELEASE);
         return;
     }
@@ -2231,10 +2295,43 @@ static int spu_ovl_ea_known(uint32_t ea)
     return 1;   /* full (cannot happen): never filter */
 }
 
+
+static int spu_ovl_ea_candidates_enabled(void)
+{
+    static atomic_int mode=ATOMIC_VAR_INIT(-1);
+    int v=atomic_load_explicit(&mode,memory_order_relaxed);
+    if(v<0){const char* e=ps3_opt_env("SPU_OVERLAY_EA_INDEX");
+        v=e && !strcmp(e,"1");atomic_store_explicit(&mode,v,memory_order_relaxed);}
+    return v;
+}
+static int spu_ovl_ea_mask(uint32_t ea,uint64_t bits[2])
+{
+    bits[0]=bits[1]=0;
+    for(unsigned i=spu_ovl_ea_slot(ea),n=0;n<SPU_OVL_EA_SET;++n,i=(i+1)&(SPU_OVL_EA_SET-1)) {
+        if(!__atomic_load_n(&s_ovl_ea_used[i],__ATOMIC_ACQUIRE))return 1;
+        if(s_ovl_ea_set[i]==ea) {
+            bits[0]=__atomic_load_n(&s_ovl_ea_candidates[i][0],__ATOMIC_ACQUIRE);
+            bits[1]=__atomic_load_n(&s_ovl_ea_candidates[i][1],__ATOMIC_ACQUIRE);
+            return 1;
+        }
+    }
+    return 0;
+}
+static int spu_ovl_candidate_next(uint64_t bits[2],int limit)
+{
+    for(unsigned w=0;w<2;++w)if(bits[w]) {
+        unsigned bit=(unsigned)__builtin_ctzll(bits[w]);
+        bits[w]&=bits[w]-1;
+        unsigned i=64u*w+bit;
+        return i<(unsigned)limit?(int)i:limit;
+    }
+    return limit;
+}
+
 void spu_overlay_register_source(uint32_t content_ea, int image_id)
 {
     if (s_ovl_src_count < SPU_OVL_SRC_MAX) {
-        spu_ovl_ea_add(content_ea);
+        spu_ovl_ea_add(content_ea,(unsigned)s_ovl_src_count);
         s_ovl_src[s_ovl_src_count].src_ea = content_ea;
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         s_ovl_src[s_ovl_src_count].has_sig = 0;
@@ -2519,7 +2616,20 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
     if ((size < 512 || !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)) &&
         !spu_ovl_ea_known(ea)) return;
     int first = 0;
-    if (size >= 512 && spu_ovl_sig_index_enabled() && spu_ovl_ea_known(ea) == 0) {
+    uint64_t candidates[2]={0,0};
+    int indexed=0;
+    if(spu_ovl_ea_candidates_enabled()) {
+        const int sig_possible=size>=512 && atomic_load_explicit(&s_ovl_has_sig,memory_order_acquire);
+        if((!sig_possible || spu_ovl_sig_index_enabled()) && spu_ovl_ea_mask(ea,candidates)) {
+            indexed=1;
+            if(sig_possible) {
+                const int sig=spu_ovl_sig_find(&s_ovl_sig_index,ls,(unsigned)nsrc);
+                if(sig>=0 && sig<nsrc)candidates[(unsigned)sig>>6]|=UINT64_C(1)<<((unsigned)sig&63u);
+            }
+            first=spu_ovl_candidate_next(candidates,nsrc);
+        }
+    }
+    if (!indexed && size >= 512 && spu_ovl_sig_index_enabled() && spu_ovl_ea_known(ea) == 0) {
         /* No exact-EA registration can compete. Signature registrations have
          * no region metadata, so the first exact indexed hit is sufficient.
          * Known EA hits retain the entire original ordered matcher (including
@@ -2528,7 +2638,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
         if (first < 0) return;
         nsrc = first + 1;
     }
-    for (int i = first; i < nsrc; i++) {
+    for (int i = first; i < nsrc; i=indexed?spu_ovl_candidate_next(candidates,nsrc):i+1) {
         const spu_ovl_src* o = &s_ovl_src[i];
         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
                              : (o->src_ea == ea);

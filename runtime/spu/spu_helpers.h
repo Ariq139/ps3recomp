@@ -1982,6 +1982,9 @@ SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
     const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
     return spu__xe_st(spu__xe_cxflt(d, _mm_setzero_si128(), nz, i8));
 }
+#elif defined(SPU_SSE_ESTIMATES) && SPU_SSE_ESTIMATES && !defined(SPU_SCALAR_HELPERS) && \
+    !defined(__ARM_NEON) && !defined(_M_ARM64EC) && (defined(__SSE2__) || defined(_M_X64))
+#include "spu_sse_estimates.h"
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
 #include <arm_neon.h>
 /* fi and cflts four lanes at a time on ARM64 (the others keep their references).
@@ -2496,10 +2499,53 @@ static inline u128 spu_ah(u128 a, u128 b) {
 static inline u128 spu_sfh(u128 a, u128 b) {
     return spu__xs(_mm_sub_epi16(spu__xl(b), spu__xl(a)));
 }
+#if defined(SPU_WIDE_HALFWORD_SHIFTS) && SPU_WIDE_HALFWORD_SHIFTS && defined(__AVX512BW__) && defined(__AVX512VL__)
+static inline u128 spu_shlh(u128 a, u128 b) {
+    return spu__xs(_mm_sllv_epi16(spu__xl(a),_mm_and_si128(spu__xl(b),_mm_set1_epi16(31))));
+}
+static inline u128 spu_roth(u128 a, u128 b) {
+    const __m128i x=spu__xl(a), n=_mm_and_si128(spu__xl(b),_mm_set1_epi16(15));
+    return spu__xs(_mm_or_si128(_mm_sllv_epi16(x,n),_mm_srlv_epi16(x,_mm_sub_epi16(_mm_set1_epi16(16),n))));
+}
+static inline u128 spu_rothm(u128 a, u128 b) {
+    const __m128i n=_mm_and_si128(_mm_sub_epi16(_mm_setzero_si128(),spu__xl(b)),_mm_set1_epi16(31));
+    return spu__xs(_mm_srlv_epi16(spu__xl(a),n));
+}
+static inline u128 spu_rothma(u128 a, u128 b) {
+    const __m128i n=_mm_and_si128(_mm_sub_epi16(_mm_setzero_si128(),spu__xl(b)),_mm_set1_epi16(31));
+    return spu__xs(_mm_srav_epi16(spu__xl(a),n));
+}
+#elif defined(SPU_WIDE_HALFWORD_SHIFTS) && SPU_WIDE_HALFWORD_SHIFTS && defined(__AVX2__)
+/* AVX2 widening: pack low 16 bits of each 32-bit lane, not saturation.
+ * Counts >=16 naturally zero the low 16 bits or replicate the sign. */
+static inline u128 spu__half_pack(__m256i x) {
+    x=_mm256_and_si256(x,_mm256_set1_epi32(65535));
+    return spu__xs(_mm_packus_epi32(_mm256_castsi256_si128(x),_mm256_extracti128_si256(x,1)));
+}
+static inline u128 spu_shlh(u128 a,u128 b) {
+    const __m256i n=_mm256_and_si256(_mm256_cvtepu16_epi32(spu__xl(b)),_mm256_set1_epi32(31));
+    return spu__half_pack(_mm256_sllv_epi32(_mm256_cvtepu16_epi32(spu__xl(a)),n));
+}
+static inline u128 spu_roth(u128 a,u128 b) {
+    const __m256i x=_mm256_cvtepu16_epi32(spu__xl(a));
+    const __m256i n=_mm256_and_si256(_mm256_cvtepu16_epi32(spu__xl(b)),_mm256_set1_epi32(15));
+    return spu__half_pack(_mm256_or_si256(_mm256_sllv_epi32(x,n),
+        _mm256_srlv_epi32(x,_mm256_sub_epi32(_mm256_set1_epi32(16),n))));
+}
+static inline u128 spu_rothm(u128 a,u128 b) {
+    const __m256i n=_mm256_and_si256(_mm256_sub_epi32(_mm256_setzero_si256(),_mm256_cvtepu16_epi32(spu__xl(b))),_mm256_set1_epi32(31));
+    return spu__half_pack(_mm256_srlv_epi32(_mm256_cvtepu16_epi32(spu__xl(a)),n));
+}
+static inline u128 spu_rothma(u128 a,u128 b) {
+    const __m256i n=_mm256_and_si256(_mm256_sub_epi32(_mm256_setzero_si256(),_mm256_cvtepu16_epi32(spu__xl(b))),_mm256_set1_epi32(31));
+    return spu__half_pack(_mm256_srav_epi32(_mm256_cvtepi16_epi32(spu__xl(a)),n));
+}
+#else
 static inline u128 spu_shlh(u128 a, u128 b) { return spu_shlh_ref(a, b); }
 static inline u128 spu_roth(u128 a, u128 b) { return spu_roth_ref(a, b); }
 static inline u128 spu_rothm(u128 a, u128 b) { return spu_rothm_ref(a, b); }
 static inline u128 spu_rothma(u128 a, u128 b) { return spu_rothma_ref(a, b); }
+#endif
 #if defined(__AVX2__)
 static inline u128 spu_shl(u128 a, u128 b) {
     return spu__xs(_mm_sllv_epi32(spu__xl(a), _mm_and_si128(spu__xl(b), _mm_set1_epi32(0x3F))));

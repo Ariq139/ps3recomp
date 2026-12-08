@@ -34,6 +34,17 @@ class Regions(unittest.TestCase):
         first=tagged("ctx->gpr[1] = spu_ls_read128(ctx, ctx->gpr[1]._u32[0] + 16);",0,"lqd")
         second=tagged("ctx->gpr[7] = spu_ls_read128(ctx, ctx->gpr[1]._u32[0] + 16);",4,"lqd")
         self.assertEqual(optimize_spu_regions([first,second],ls=True),[first,second])
+    def test_multi_address_ls_region(self):
+        def load(reg,base,off,pc):
+            return tagged(f"ctx->gpr[{reg}] = spu_ls_read128(ctx, ctx->gpr[{base}]._u32[0] + {off});",pc,"lqd")
+        seq=[load(3,1,16,0),load(4,1,32,4),load(5,1,16,8),load(6,1,32,12)]
+        text="\n".join(optimize_spu_regions(seq,ls_region=True))
+        self.assertIn("ctx->gpr[5] = _ls_region_0;",text)
+        self.assertIn("ctx->gpr[6] = _ls_region_1;",text)
+        store=tagged("spu_ls_write128(ctx, ctx->gpr[2]._u32[0] + 0, ctx->gpr[7]);",8,"stqd")
+        broken=seq[:2]+[store,load(6,1,16,12),load(8,1,32,16)]
+        self.assertEqual(optimize_spu_regions(broken,ls_region=True),broken)
+        self.assertEqual(optimize_spu_regions(list(map(str,seq)),ls_region=True),list(map(str,seq)))
     def test_pair(self):
         a=tagged("ctx->gpr[1] = spu_fma(ctx->gpr[2], ctx->gpr[3], ctx->gpr[4]);",0,"fma")
         b=tagged("ctx->gpr[5] = spu_fma(ctx->gpr[6], ctx->gpr[7], ctx->gpr[8]);",4,"fma")

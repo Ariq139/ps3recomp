@@ -43,6 +43,7 @@
 #include "spu_job_reset_plan.h"
 #include "spu_job_reset_tail.h"
 #include "spu_stage_copy_plan.h"
+#include "spu_job_plan_cache.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -258,9 +259,16 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         e = ps3_opt_env("SPU_JOB_RESET_TAIL");
         reset_tail_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
+    static SPURS_JOB_TLS int plan_cache_mode;
+    static SPURS_JOB_TLS spu_job_plan_cache plan_cache;
+    if (!plan_cache_mode) {
+        const char* e = getenv("SPU_JOB_PLAN_CACHE");
+        plan_cache_mode = e && !strcmp(e, "1") ? 2 : 1;
+    }
+    spu_job_plan_cache* plans = plan_cache_mode == 2 ? &plan_cache : NULL;
     spu_job_reset_plan reset_plan;
     int planned = reset_mode == 2 && image_copy && desc_copy &&
-        spu_job_reset_make(&reset_plan, desc_copy, job_desc_size, size_bin,
+        spu_job_reset_cached(plans, &reset_plan, desc_copy, job_desc_size, size_bin,
                           size_io, size_out, size_stk, size_scr, n_dma, n_cache);
     if (reset_tail_mode == 2 && image_copy && desc_copy) {
         if (!planned) {
@@ -271,7 +279,15 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
             (void)spu_job_reset_add_tail(&reset_plan, job_desc_size);
         }
     }
-    if (planned) {
+    const int watched_reset=job_context_clear_watched_ls(ctx,ctx->ls_store,sizeof(ctx->ls_store));
+    if (watched_reset) {
+        const size_t ls_offset=offsetof(spu_context,ls_store);
+        const size_t ls_end=ls_offset+sizeof(ctx->ls_store);
+        memset(ctx,0,ls_offset);
+        memset((uint8_t*)ctx+ls_end,0,sizeof(*ctx)-ls_end);
+        spu_context_init_defaults(ctx,0);
+        job_context_reset_watch(ctx);
+    } else if (planned) {
         const size_t ls_offset = offsetof(spu_context, ls_store);
         const size_t ls_end = ls_offset + sizeof(ctx->ls_store);
         memset(ctx, 0, ls_offset);
@@ -331,7 +347,7 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     }
     spu_stage_plan copies;
     if (coalesce_mode == 2 && image_copy && desc_copy &&
-        spu_stage_make(&copies, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p)) {
+        spu_stage_cached(plans, &copies, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p)) {
         spu_stage_execute(&copies, ls, vm_base);
         memcpy(cache_ls, copies.cache_ls, sizeof(cache_ls));
         p = copies.cache_end;

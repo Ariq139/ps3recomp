@@ -68,6 +68,7 @@ typedef struct sys_mutex_info {
 #ifdef _WIN32
     CRITICAL_SECTION cs;
     HANDLE           wait_handle;  /* for timed waits */
+    uint32_t unlock_generation;
 #else
     pthread_mutex_t  mtx;
 #endif
@@ -81,6 +82,9 @@ extern sys_mutex_info g_sys_mutexes[SYS_MUTEX_MAX];
  * acquisition and release. Each live condition retains a pin. */
 sys_mutex_info* sys_mutex_pin(uint32_t id);
 void sys_mutex_unpin(sys_mutex_info* m);
+#ifdef _WIN32
+void sys_mutex_notify_unlocked(sys_mutex_info* m);
+#endif
 static inline uint64_t sys_mutex_owner(const sys_mutex_info* m) { return __atomic_load_n(&m->owner_tid, __ATOMIC_ACQUIRE); }
 static inline int sys_mutex_depth(const sys_mutex_info* m) { return __atomic_load_n(&m->lock_count, __ATOMIC_ACQUIRE); }
 typedef struct { uint64_t tid; int depth; } sys_mutex_ownership;

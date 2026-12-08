@@ -12,6 +12,7 @@
 #include "cellSpurs.h"
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ps3_log.h"
+#include "ps3emu/ps3_env_once.h"
 #include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
 #include "spu_coherency.h"  /* spu_coh_watch: the request-line store wake */
 #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
@@ -3078,6 +3079,48 @@ static struct {
     int active;
 } s_jobguards[MAX_JOBGUARDS];
 
+/* Optional event-driven JobGuard synchronization. All accesses to the table
+ * use one lock in this mode. The legacy polling path remains available.
+ * Waiters test the credit predicate while holding the same lock as notify;
+ * no notification is consumed merely by waking a waiter. */
+#ifdef _WIN32
+static SRWLOCK s_jg_lock=SRWLOCK_INIT;
+static CONDITION_VARIABLE s_jg_cv=CONDITION_VARIABLE_INIT;
+#else
+static pthread_mutex_t s_jg_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_jg_cv=PTHREAD_COND_INITIALIZER;
+#endif
+static int jg_event_mode(void)
+{
+    const char* e=ps3_env_once("SPURS_JOBGUARD_EVENT");
+    return e && !strcmp(e,"1");
+}
+static void jg_lock(int on) {
+    if(!on)return;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_jg_lock);
+#else
+    pthread_mutex_lock(&s_jg_lock);
+#endif
+}
+static void jg_unlock(int on) {
+    if(!on)return;
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_jg_lock);
+#else
+    pthread_mutex_unlock(&s_jg_lock);
+#endif
+}
+static void jg_wake(int on) {
+    if(!on)return;
+#ifdef _WIN32
+    WakeAllConditionVariable(&s_jg_cv);
+#else
+    pthread_cond_broadcast(&s_jg_cv);
+#endif
+}
+
+
 static int jg_find(u32 ea)
 {
     for (int i = 0; i < MAX_JOBGUARDS; i++)
@@ -3098,10 +3141,11 @@ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
     u32 ea = (u32)guard_ea;
     if (!ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
+    const int event=jg_event_mode();jg_lock(event);
     int i = jg_find(ea);
     if (i < 0)
         for (i = 0; i < MAX_JOBGUARDS; i++) if (!s_jobguards[i].active) break;
-    if (i >= MAX_JOBGUARDS) return CELL_SPURS_TASK_ERROR_AGAIN;
+    if (i >= MAX_JOBGUARDS) {jg_unlock(event);return CELL_SPURS_TASK_ERROR_AGAIN;}
 
     s_jobguards[i].ea         = ea;
     s_jobguards[i].count      = notify_count;
@@ -3114,6 +3158,7 @@ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
      * hardware; keeping the two consistent costs nothing and makes a guest-side
      * peek meaningful. */
     vm_write32(ea, notify_count);
+    jg_wake(event);jg_unlock(event);
 
     printf("[cellSpurs] JobGuardInitialize(guard=0x%08X chain=0x%08X notify=%u "
            "autoReset=%u)\n", ea, (u32)jc_ea, notify_count, auto_reset);
@@ -3124,8 +3169,10 @@ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
 s32 cellSpursJobGuardNotify(u64 guard_ea)
 {
     u32 ea = (u32)guard_ea;
+    const int event=jg_event_mode();jg_lock(event);
     int i = jg_find(ea);
     if (i < 0) {
+        jg_unlock(event);
         printf("[cellSpurs] JobGuardNotify(0x%08X) -- unknown guard\n", ea);
         return CELL_SPURS_TASK_ERROR_INVAL;
     }
@@ -3143,6 +3190,7 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
       if (PS3_LOG_FIRST(_n, 8))
           printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
                  ea, s_jobguards[i].count); }
+    jg_wake(event);jg_unlock(event);
     return CELL_OK;
 }
 
@@ -3150,10 +3198,12 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
 s32 cellSpursJobGuardReset(u64 guard_ea)
 {
     u32 ea = (u32)guard_ea;
+    const int event=jg_event_mode();jg_lock(event);
     int i = jg_find(ea);
-    if (i < 0) return CELL_SPURS_TASK_ERROR_INVAL;
+    if (i < 0) {jg_unlock(event);return CELL_SPURS_TASK_ERROR_INVAL;}
     s_jobguards[i].count = s_jobguards[i].reset;
     vm_write32(ea, s_jobguards[i].count);
+    jg_wake(event);jg_unlock(event);
     return CELL_OK;
 }
 
@@ -3163,6 +3213,37 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
  * we never saw initialised must not deadlock the walker. */
 static int jg_wait(u32 ea)
 {
+    if(jg_event_mode()) {
+        jg_lock(1);
+        int i=jg_find(ea);
+        if(i<0){jg_unlock(1);return 1;}
+#ifdef _WIN32
+        const ULONGLONG deadline=GetTickCount64()+20000u;
+#else
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME,&deadline);
+        deadline.tv_sec+=20;
+#endif
+        while(s_jobguards[i].pending<s_jobguards[i].reset) {
+#ifdef _WIN32
+            const ULONGLONG now=GetTickCount64();
+            if(now>=deadline)break;
+            if(!SleepConditionVariableSRW(&s_jg_cv,&s_jg_lock,(DWORD)(deadline-now),0))break;
+#else
+            if(pthread_cond_timedwait(&s_jg_cv,&s_jg_lock,&deadline)!=0)break;
+#endif
+        }
+        if(s_jobguards[i].pending>=s_jobguards[i].reset) {
+            s_jobguards[i].pending-=s_jobguards[i].reset;
+            if(!s_jobguards[i].auto_reset)s_jobguards[i].reset=0;
+            s_jobguards[i].count=s_jobguards[i].reset;
+            vm_write32(ea,s_jobguards[i].count);
+            jg_wake(1);jg_unlock(1);return 1;
+        }
+        jg_unlock(1);
+        printf("[cellSpurs] guard 0x%08X still closed after 20 s -- chain gives up\n",ea);
+        return 0;
+    }
     int i = jg_find(ea);
     if (i < 0) return 1;
     for (int spin = 0; spin < 20000; spin++) {     /* ~20 s at 1 ms */

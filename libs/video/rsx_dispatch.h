@@ -135,6 +135,8 @@ struct rsx_dispatch {
     u32 vp[RSX_DSP_VP_WORDS];         /* transform (vertex) program words   */
     rsx_vp_generation vp_generation; /* opt-in on the sole-writer draw engine */
     u32 constants[RSX_DSP_NUM_CONSTANTS][4]; /* vec4 f32 bit patterns       */
+    u32 constants_dirty; /* 32 chunks of 16 vec4s, sole-consumer opt-in */
+    int constants_track;
 
     rsx_dispatch_sink sink;
 
@@ -183,6 +185,8 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
 
 /* Dispatch one register write. */
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
+/* Pure incrementing shader upload window; no mutation on rejection. */
+int rsx_dispatch_vp_run(rsx_dispatch* rsx, u32 method, const u8* src, u32 count);
 
 /* ---- decoded state getters -------------------------------------------- */
 

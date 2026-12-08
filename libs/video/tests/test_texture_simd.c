@@ -57,6 +57,22 @@ int main(void)
                 if(i==0 || (i>=9 && i<19) || i>=27) check(output[i]==0xCD);
         }
     }
+#if RSX_TEXTURE_AVX2
+    uint8_t tile[34],wide_top[18],wide_bottom[18],ref_top[18],ref_bottom[18];
+    for(unsigned trial=0;trial<65536;++trial) {
+        for(unsigned i=0;i<sizeof(tile);++i){rng=rng*1664525u+1013904223u;tile[i]=(uint8_t)(rng>>24);}
+        for(int rgba=0;rgba<2;++rgba)for(int opaque=0;opaque<2;++opaque) {
+            memset(wide_top,0xcd,sizeof(wide_top));memset(wide_bottom,0xcd,sizeof(wide_bottom));
+            memset(ref_top,0xcd,sizeof(ref_top));memset(ref_bottom,0xcd,sizeof(ref_bottom));
+            rsx_decode_argb_tile4x2_avx2(wide_top+1,wide_bottom+1,tile+1,rgba,opaque);
+            rsx_decode_argb_tile2x2(ref_top+1,ref_bottom+1,tile+1,rgba,opaque);
+            rsx_decode_argb_tile2x2(ref_top+9,ref_bottom+9,tile+17,rgba,opaque);
+            check(!memcmp(wide_top,ref_top,sizeof(ref_top)) &&
+                  !memcmp(wide_bottom,ref_bottom,sizeof(ref_bottom)));
+        }
+    }
+    puts("PASS: 262144 wide Morton tiles vs two SSE2 tiles, all byte/padding checks");
+#endif
     puts("PASS: 327680 packed texels and 262144 Morton tiles; exact scalar bytes and padding");
     return 0;
 }

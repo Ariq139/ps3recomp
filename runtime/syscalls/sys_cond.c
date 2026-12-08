@@ -188,6 +188,9 @@ int64_t sys_cond_wait(ppu_context* ctx)
     int depth = ownership.depth;
     sys_mutex_publish_owner(m, 0, 0);
     for (int i = 0; i < depth; ++i) guest_unlock(m);
+#ifdef _WIN32
+    sys_mutex_notify_unlocked(m);
+#endif
 
     int32_t result = CELL_OK;
 #ifdef _WIN32

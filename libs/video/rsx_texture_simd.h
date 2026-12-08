@@ -4,6 +4,12 @@
 #if !defined(RSX_TEXTURE_FORCE_SCALAR) && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
 #define RSX_TEXTURE_SSE2 1
 #include <emmintrin.h>
+#if defined(__AVX2__) && !defined(RSX_TEXTURE_FORCE_SCALAR)
+#include <immintrin.h>
+#define RSX_TEXTURE_AVX2 1
+#else
+#define RSX_TEXTURE_AVX2 0
+#endif
 
 /* Exact floors, not bit replication: 255/31 = 8 + 7/31,
  * 255/63 = 4 + 3/63. The rounded-up Q16 factors are exact
@@ -67,7 +73,20 @@ static inline void rsx_decode_argb_tile2x2(uint8_t* top, uint8_t* bottom,
     _mm_storel_epi64((__m128i*)top, v);
     _mm_storel_epi64((__m128i*)bottom, _mm_srli_si128(v, 8));
 }
+#if RSX_TEXTURE_AVX2
+static inline void rsx_decode_argb_tile4x2_avx2(uint8_t* top,uint8_t* bottom,
+    const uint8_t* src,int already_rgba,int opaque)
+{
+    __m256i v=_mm256_loadu_si256((const __m256i*)src);
+    if(!already_rgba)v=_mm256_or_si256(_mm256_srli_epi32(v,8),_mm256_slli_epi32(v,24));
+    if(opaque)v=_mm256_or_si256(v,_mm256_set1_epi32((int)0xff000000u));
+    v=_mm256_permutevar8x32_epi32(v,_mm256_setr_epi32(0,1,4,5,2,3,6,7));
+    _mm_storeu_si128((__m128i*)top,_mm256_castsi256_si128(v));
+    _mm_storeu_si128((__m128i*)bottom,_mm256_extracti128_si256(v,1));
+}
+#endif
 #else
 #define RSX_TEXTURE_SSE2 0
+#define RSX_TEXTURE_AVX2 0
 #endif
 #endif

@@ -33,6 +33,9 @@ static u32 s_gcm_context_ea = 0;
 #include <stdlib.h>
 #include "../../include/ps3emu/ps3_opt_env.h"
 #include <stdint.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "ps3emu/log_first.h"
 #include "../../runtime/ps3_log.h"   /* ps3_log_verbose: the per-call tile/zcull lines */
 
@@ -1675,6 +1678,111 @@ static u8* gcm_rows(u32 bytes)
     return rows;
 }
 
+/* Coordinates are computed once for a clipped, staged 32-bit source row.
+ * The AVX2 gather only reads four-byte pixels inside the existing row
+ * buffer. No new direct guest-memory access or write ordering is introduced. */
+static int nv3089_simd_enabled(void)
+{
+#if defined(__AVX2__)
+    static int mode=-1;
+    if(mode<0){const char* e=getenv("GCM_NV3089_SIMD_SCALE");mode=e && !strcmp(e,"1");}
+    return mode;
+#else
+    return 0;
+#endif
+}
+static u32* nv3089_scale_indices(u32 xa,u32 xb,u32 in_w,u32 u0)
+{
+    static u32* indices;
+    static u32 cap;
+    if(!nv3089_simd_enabled() || !in_w || xb<=xa || xb-xa<8u)return NULL;
+    if(cap<xb-xa) {
+        u32* next=(u32*)realloc(indices,(size_t)(xb-xa)*sizeof(u32));
+        if(!next)return NULL;
+        indices=next;cap=xb-xa;
+    }
+    for(u32 x=xa;x<xb;++x) {
+        const u32 sx=(u32)((nv3089_origin(u0)+(u64)x*s_nv3089.ds_dx)>>20);
+        indices[x-xa]=sx<in_w?sx:in_w-1u;
+    }
+    return indices;
+}
+static void nv3089_scale_row32(u8* dst,const u8* src,const u32* indices,u32 n)
+{
+    u32 i=0;
+#if defined(__AVX2__)
+    for(;n-i>=8u;i+=8u) {
+        const __m256i ix=_mm256_loadu_si256((const __m256i*)(indices+i));
+        const __m256i pixels=_mm256_i32gather_epi32((const int*)src,ix,4);
+        _mm256_storeu_si256((__m256i*)(dst+(size_t)i*4u),pixels);
+    }
+#endif
+    for(;i<n;++i)memcpy(dst+(size_t)i*4u,src+(size_t)indices[i]*4u,4u);
+}
+
+/* Linear local-to-local scaling. Read only the exact requested pixels
+ * from a disjoint, bounded source rectangle, and retain the original
+ * vm_write32 publication (PPU/SPU reservations and inline write watches).
+ * The source must be stable for this FIFO operation, as for the staged
+ * tiled path. Overlap, wrap, clipped invalid coordinates and MAIN-memory
+ * mappings retain the original scalar path. */
+/* The row-copy experiment is only for the already-proven disjoint LOCAL
+ * scaling route. Keep per-word publication if any reservation or inline
+ * write diagnostic is active. The guest must not sample partially written
+ * LOCAL surfaces during a FIFO transfer (same contract as ROWCOPY). */
+static int nv3089_bulk_row(u32 dst,const u8* row,u32 bytes)
+{
+    static int enabled=-1;
+    if(enabled<0) { const char* e=getenv("GCM_NV3089_BULK_ROW");
+        enabled=e && !strcmp(e,"1"); }
+    if(!enabled || !bytes || g_ww_lo<g_ww_hi || g_resv_store_active>0 ||
+       vm_block_reserved(dst,bytes))return 0;
+    vm_memcpy_to(dst,row,bytes);
+    return 1;
+}
+
+static int nv3089_linear_scale32(u32 src,u32 dst,u32 in_pitch,u32 dst_pitch,
+    u32 in_w,u32 in_h,u32 out_x,u32 out_y,u32 out_w,u32 out_h,
+    u32 u0,u32 v0,u32 cx0,u32 cy0,u32 cx1,u32 cy1)
+{
+    if(!nv3089_simd_enabled() || !vm_base || !in_w || !in_h ||
+       (src&3u) || (dst&3u) || (in_pitch&3u) || (dst_pitch&3u) ||
+       (u64)in_w*4u>in_pitch)return 0;
+    u32 xa=out_x<cx0?cx0-out_x:0,ya=out_y<cy0?cy0-out_y:0;
+    u32 xb=out_w,yb=out_h;
+    if((u64)out_x+xb>cx1)xb=cx1>out_x?cx1-out_x:0;
+    if((u64)out_y+yb>cy1)yb=cy1>out_y?cy1-out_y:0;
+    if(xa>=xb || ya>=yb || xb-xa<8u || ((u64)out_x+xb)*4u>dst_pitch)return 0;
+    const u64 sxmax=(nv3089_origin(u0)+(u64)(xb-1u)*s_nv3089.ds_dx)>>20;
+    const u64 symin=(nv3089_origin(v0)+(u64)ya*s_nv3089.dt_dy)>>20;
+    const u64 symax=(nv3089_origin(v0)+(u64)(yb-1u)*s_nv3089.dt_dy)>>20;
+    if(sxmax>=in_w || symax>=in_h)return 0;
+    const u64 sfirst=(u64)src+symin*in_pitch;
+    const u64 send=(u64)src+symax*in_pitch+(u64)in_w*4u;
+    const u64 dfirst=(u64)dst+((u64)out_y+ya)*dst_pitch+((u64)out_x+xa)*4u;
+    const u64 dend=(u64)dst+((u64)out_y+yb-1u)*dst_pitch+((u64)out_x+xb)*4u;
+    const u64 local_end=(u64)s_config.localAddress+s_config.localSize;
+    if(!s_config.localAddress || src<s_config.localAddress || dst<s_config.localAddress ||
+       send>local_end || dend>local_end || send>0x100000000ull || dend>0x100000000ull ||
+       (ppu_vm_size && (send>ppu_vm_size || dend>ppu_vm_size)) ||
+       (sfirst<dend && dfirst<send))return 0;
+    const u32* indices=nv3089_scale_indices(xa,xb,in_w,u0);
+    u8* row=gcm_rows((xb-xa)*4u);
+    if(!indices || !row)return 0;
+    for(u32 y=ya;y<yb;++y) {
+        const u32 sy=(u32)((nv3089_origin(v0)+(u64)y*s_nv3089.dt_dy)>>20);
+        const u8* src_row=vm_base+(u64)src+(u64)sy*in_pitch;
+        nv3089_scale_row32(row,src_row,indices,xb-xa);
+        const u32 de=(u32)((u64)dst+((u64)out_y+y)*dst_pitch+((u64)out_x+xa)*4u);
+        if(nv3089_bulk_row(de,row,(xb-xa)*4u))continue;
+        for(u32 i=0;i<xb-xa;++i) {
+            u32 raw;memcpy(&raw,row+(size_t)i*4u,4u);
+            vm_write32(de+i*4u,ps3_bswap32(raw));
+        }
+    }
+    return 1;
+}
+
 static void nv3089_blit(void)
 {
     u32 out_w = s_nv3089.out_sz & 0xFFFF, out_h = s_nv3089.out_sz >> 16;
@@ -1892,12 +2000,14 @@ static void nv3089_blit(void)
         u32 xa = 0, xb = out_w;
         if (out_x < cx0) xa = cx0 - out_x;
         if ((u64)out_x + xb > cx1) xb = cx1 > out_x ? cx1 - out_x : 0;
+        const u32* scale_indices=bpp==4u?nv3089_scale_indices(xa,xb,in_w,u0):NULL;
         for (u32 y = 0; y < out_h && xa < xb; y++) {
             const u32 dy = out_y + y;
             if (dy < cy0 || dy >= cy1) continue;
             const u32 sy = (u32)((nv3089_origin(v0) + (u64)y * s_nv3089.dt_dy) >> 20);
             rsx_tiled_read(&s_gcm_mem, sloc, s_nv3089.in_off + sy * in_pitch, srow, in_w * bpp);
-            for (u32 x = xa; x < xb; x++) {
+            if(scale_indices)nv3089_scale_row32(drow+(size_t)xa*4u,srow,scale_indices,xb-xa);
+            else for (u32 x = xa; x < xb; x++) {
                 u32 sx = (u32)((nv3089_origin(u0) + (u64)x * s_nv3089.ds_dx) >> 20);
                 if (sx >= in_w) sx = in_w - 1u;
                 memcpy(drow + x * bpp, srow + sx * bpp, bpp);
@@ -1923,6 +2033,10 @@ static void nv3089_blit(void)
                 gcm_row_copy((u32)da, (u32)sa, n);
             }
         }
+    } else if(rowcopy && bpp==4u && src_local && dst_local &&
+        nv3089_linear_scale32(src,dst,in_pitch,dst_pitch,in_w,s_nv3089.in_sz>>16,
+                             out_x,out_y,out_w,out_h,u0,v0,cx0,cy0,cx1,cy1)) {
+        /* Exact scaled source gather; every destination word was published. */
     } else
     for (u32 y = 0; y < out_h; y++) {
         u32 dy = out_y + y;
@@ -2971,6 +3085,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * its VP writes. Other states and fixtures retain exact comparison. */
         rsx_vp_generation_init(&s_state.vp_generation,1);
 #endif
+        /* Only the process-lifetime FIFO state has an audited writer set. */
+        { const char* e=getenv("RSX_D3D12_VP_CONSTANT_GENERATION");
+          if(e && !strcmp(e,"1")) {
+              rsx_vp_generation_init(&s_state.vp_constant_generation,1);
+              s_state.vp_constant_owner=&s_state;
+          } }
         s_inited = 1;
     }
     const int wdiag = gcm_word_diag();
@@ -2989,6 +3109,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
     if (pair_enabled < 0) {
         const char* e = ps3_opt_env("RSX_RAW_COALESCE_PAIR");
         pair_enabled = e && !strcmp(e, "1") && !getenv("TCONST_FIFO");
+    }
+    static int shader_runs = -1;
+    if (shader_runs < 0) {
+        const char* e = getenv("GCM_SHADER_RUNS");
+        shader_runs = e && !strcmp(e,"1") && !getenv("TCONST_FIFO") &&
+            !getenv("RSX_VERTEX_STATE_TRACE");
     }
     const int live_draw = rsx_live_draw_enabled();
     const int draw_engine = rsx_draw_engine_enabled();
@@ -3504,6 +3630,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                 const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
                 if (dea) {
+                    /* Only fully published incrementing subchannel-0 shader
+                     * uploads. Restrict to exactly one register-file engine so
+                     * rejection never leaves a partially dispatched packet.
+                     * The legacy mirror still receives every applicable word. */
+                    if (shader_runs && !s_rsx_trace && !history && !PS3_FT_ON() &&
+                        type == 0 && subch == 0 && count >= 2 &&
+                        (live_draw != draw_engine) && s_fifo_getoff < put &&
+                        (u64)s_fifo_getoff + 4u + (u64)count*4u <= put &&
+                        (u64)dea + (u64)count*4u <= 0x100000000ull &&
+                        (live_draw ? rsx_live_draw_vp_run(method, vm_base + dea, count)
+                                   : rsx_draw_engine_vp_run(method, vm_base + dea, count))) {
+                        if (legacy_state_live &&
+                            !rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {
+                            for (u32 i=0;i<count;++i)
+                                gcm_3d_method(&s_state,method+i*4u,vm_read32(dea+i*4u),
+                                    legacy_state_live,s_fifo_getoff+4u+(i+1u)*4u);
+                        }
+                        s_fifo_getoff += 4 + count * 4;
+                        continue;
+                    }
                     if (!live_draw && !draw_engine && type == 0 &&
                         rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {
                         s_fifo_getoff += 4 + count * 4;

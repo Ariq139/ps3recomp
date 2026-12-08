@@ -25,6 +25,10 @@ CPU = ["PS3RECOMP_SPU_DRAIN_FAST_RETURN", "PS3RECOMP_SPU_LOOKUP_CACHE_HASH_MIX",
        "PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE", "PS3RECOMP_PPU_VMX_SSE2",
        "PS3RECOMP_PPU_VMX_NATIVE_PERMUTE", "PS3RECOMP_AUDIO_SSE2_MIX",
        "PS3RECOMP_SPU_LOCKLINE_SRW", "PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK"]
+XRD = ["PS3RECOMP_XRD664_WIDE_VMX", "PS3RECOMP_XRD664_SPU_HALFWORD",
+       "PS3RECOMP_XRD664_SMALL_DMA", "PS3RECOMP_XRD664_LOCK_SHARDS",
+       "PS3RECOMP_XRD664_SSE_ESTIMATES"]
+SDK = CPU + XRD + ["PS3RECOMP_D3D12_GPU_UPLOAD", "PS3RECOMP_D3D12_FRAME_COUNT"]
 
 
 class OptimizationOptions(unittest.TestCase):
@@ -48,7 +52,7 @@ class OptimizationOptions(unittest.TestCase):
             'ps3recomp_lifted_ls_probes(lift.c)\n'
             'file(WRITE "${CMAKE_BINARY_DIR}/port.txt" '
             '"${P5_SPU_SIMD_MODE};${P5_SPU_AVX2};${P5_SPU_TRUNC_BITS}")\n')
-        names = CPU + ["PS3RECOMP_D3D12_GPU_UPLOAD"]
+        names = SDK
         (self.d / "sdk/CMakeLists.txt").write_text(
             f'include("{(ROOT / "cmake/PS3RecompOptimization.cmake").as_posix()}")\n'
             'set(WIN32 "${TEST_WIN}")\nps3recomp_resolve_runtime_optimizations()\n'
@@ -66,7 +70,7 @@ class OptimizationOptions(unittest.TestCase):
             self.assertIn(failure, r.stdout + r.stderr)
             return
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.sdk = dict(zip(CPU + ["PS3RECOMP_D3D12_GPU_UPLOAD"],
+        self.sdk = dict(zip(SDK,
                             (self.d / "build/sdk.txt").read_text().split(';')))
         self.port = (self.d / "build/port.txt").read_text().split(';')
         self.cache = (self.d / "build/CMakeCache.txt").read_text()
@@ -77,6 +81,8 @@ class OptimizationOptions(unittest.TestCase):
         self.configure("-DTEST_AUTO=ON")
         self.assertTrue(all(self.sdk[k] == "OFF" for k in CPU))
         self.assertEqual(self.sdk["PS3RECOMP_D3D12_GPU_UPLOAD"], "ON")
+        self.assertTrue(all(self.sdk[k] == "OFF" for k in XRD))
+        self.assertEqual(self.sdk["PS3RECOMP_D3D12_FRAME_COUNT"], "2")
         self.assertEqual(self.port, ["LEGACY", "OFF", "OFF"])
         self.assertEqual(self.hot, ["DEFAULT", "OFF", "OFF", "OFF"])
         for k in CPU + ["P5_SPU_AVX2", "P5_SPU_TRUNC_BITS", "PS3RECOMP_D3D12_GPU_UPLOAD"]:
@@ -94,6 +100,36 @@ class OptimizationOptions(unittest.TestCase):
         self.assertEqual(self.sdk["PS3RECOMP_SPU_LOOKUP_VICTIM_CACHE"], "ON")
         self.assertEqual(self.hot, ["DEFAULT", "OFF", "OFF", "OFF"])
         self.assertTrue(all(self.sdk[k] == "OFF" for k in CPU if not k.endswith("VICTIM_CACHE")))
+
+    def test_xrd_profile_reconfigure_and_overrides(self):
+        self.configure("-DTEST_WIN=ON", "-DPS3RECOMP_XRD_OPTIMIZE=ON")
+        self.assertTrue(all(self.sdk[k] == "ON" for k in XRD))
+        self.assertTrue(all(self.sdk[k] == ("OFF" if k.endswith("DEFER_CLOCK") else "ON") for k in CPU))
+        self.assertEqual(self.sdk["PS3RECOMP_D3D12_FRAME_COUNT"], "3")
+        self.assertEqual(self.port, ["LEGACY", "OFF", "ON"])
+        self.assertEqual(self.hot, ["O3", "OFF", "OFF", "ON"])
+        for k in XRD + ["PS3RECOMP_D3D12_FRAME_COUNT"]:
+            self.assertNotIn(k + ":", self.cache)
+        self.configure("-DPS3RECOMP_XRD664_WIDE_VMX:BOOL=OFF",
+                       "-DPS3RECOMP_XRD664_LOCK_SHARDS:BOOL=OFF",
+                       "-DPS3RECOMP_D3D12_FRAME_COUNT:STRING=2")
+        self.assertEqual(self.sdk[XRD[0]], "OFF")
+        self.assertEqual(self.sdk[XRD[3]], "OFF")
+        self.assertEqual(self.sdk["PS3RECOMP_D3D12_FRAME_COUNT"], "2")
+        self.configure("-UPS3RECOMP_XRD664_WIDE_VMX",
+                       "-UPS3RECOMP_XRD664_LOCK_SHARDS",
+                       "-UPS3RECOMP_D3D12_FRAME_COUNT", "-DTEST_WIN=OFF")
+        self.assertTrue(all(self.sdk[k] == "ON" for k in XRD if k != "PS3RECOMP_XRD664_LOCK_SHARDS"))
+        self.assertEqual(self.sdk[XRD[3]], "OFF")
+        self.assertEqual(self.sdk["PS3RECOMP_D3D12_FRAME_COUNT"], "2")
+        self.configure("-DPS3RECOMP_XRD_OPTIMIZE=OFF")
+        self.assertTrue(all(self.sdk[k] == "OFF" for k in XRD + CPU))
+        self.assertEqual(self.port, ["LEGACY", "OFF", "OFF"])
+        self.configure("-DPS3RECOMP_OPTIMIZE=ON")
+        self.assertTrue(all(self.sdk[k] == "OFF" for k in XRD))
+        self.assertEqual(self.port, ["LEGACY", "OFF", "ON"])
+        self.configure("-DPS3RECOMP_D3D12_FRAME_COUNT=4",
+                       failure="PS3RECOMP_D3D12_FRAME_COUNT must be 2 or 3")
 
     def test_legacy_overrides_and_isa(self):
         self.configure("-DPS3RECOMP_OPTIMIZE=ON", "-DTEST_AUTO=ON",

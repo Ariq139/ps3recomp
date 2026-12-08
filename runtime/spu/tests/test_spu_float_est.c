@@ -62,8 +62,12 @@ static void report(const char* op, int imm, u128 a, u128 b, u128 got, u128 want)
 
 int main(void)
 {
-#if !(defined(__AVX2__) && !defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS))
-    puts("test_spu_float_est: no AVX2, nothing to compare");
+#if defined(SPU_REQUIRE_SSE_ESTIMATES) && !defined(PS3RECOMP_SPU_SSE_ESTIMATES_H)
+#error "SSE-estimate fixture must exercise the native SSE2 path"
+#endif
+#if !(defined(__AVX2__) && !defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)) && \
+    !defined(PS3RECOMP_SPU_SSE_ESTIMATES_H)
+    puts("test_spu_float_est: no enabled x86 vector implementation");
     return 0;
 #else
     const long N = 2000000;
