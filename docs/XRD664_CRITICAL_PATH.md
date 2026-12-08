@@ -96,3 +96,33 @@ wall-time attribution distinct. 14 FPS corresponds to about 71.4 ms/frame;
 against that budget rather than assume them.
 
 Keep this PR draft pending integration and same-scene gameplay validation.
+
+## Second optimization batch
+
+The following work is also included in PR #57 (rather than a separate PR).
+The original generation and runtime fallback paths remain available.
+
+| Setting or existing option | Follow-up |
+| --- | --- |
+| Relift with `PS3RECOMP_SPU_LS_REGION=1` and `--forward-private-ls` | Keep remembered LS values across stores only when the stable base and nonzero, 16-byte-aligned modular displacement difference prove disjoint quadwords. Different bases, uncertain alignment, wrap aliases, base writes and existing private-LS gates stay conservative. |
+| Relift with `PS3RECOMP_PPU_ICALL_SITES=1`; launch with `PPU_ICALL_SITE_CACHE=1` in an optimized build | Two registered targets per hashed call-site bucket, exact site/CTR and registry generation; preserve diagnostic, OPD and unresolved-target fallback plus the existing execution wrapper, recursion depth and trampoline handling. This is a guarded native-function-pointer dispatch, not a profile-guided direct-call inliner. |
+| Relift with existing `PS3RECOMP_PPU_ADJACENT_MEMORY=1` | Extend the span-checked scalar runs to lfs/lfd/stfs/stfd with original conversion, order and per-store hooks; for adjacent VMX instructions sharing the exact indexed EA, reuse only that address after a context-alias check. Keep each original vector accessor; no widening, update forms, different indexed addresses, or guest-memory value forwarding. |
+| Existing loop discovery / capture / verified-native replay | Admit canonical natural head-entry loops in addition to the earlier skipped-entry form, with the same pure-body validator, single backedge requirement and verified-capture gate. No XRD664 native kernel is installed and no arbitrary CFG or new arithmetic reassociation is permitted. |
+| `SPU_DMA_BATCH_RESERVATION_NOTIFY=1` | On the fresh post-copy scan, batch newly found marked-line notifications under one global lock instead of locking per line. Ascending order, fresh bitmap checks and no duplicate guest writes. This may extend lock hold time and requires concurrency/latency testing. |
+| `GCM_NV3089_SCALE_OFFSETS=1` with the existing row-copy route | Precompute unclamped horizontal byte offsets and specialize width per row for remaining linear MAIN/LOCAL 8/16/32-bit scaled cases. Retain the original per-pixel memory accessor order and values, including overlapping copies; this is not a direct guest-memory SIMD gather. |
+| Existing `RSX_D3D12_PSO_RECENT_KEYS=1` | Improve the already-present eight-slot recent cache with move-to-front on hits, unique slot promotion and insertion on newly created pipelines. Continue exact current-entry key checks, not cached COM pointers. |
+| Sampler heap base handles; optional `RSX_D3D12_SAMPLER_CHUNK_HASH=1` | Capture CPU/GPU descriptor base handles when each heap is created, and optionally hash 64-bit chunks on table misses. Exact byte comparison remains authoritative, including hash collisions. No change to persisted shader cache keys. |
+| `AUDIO_MIX_SNAPSHOT=1` + `AUDIO_MIX_SNAPSHOT_RAMP=1` (8-channel support additionally needs `AUDIO_SURROUND_SIMD=1`) | Advance/clamp the exact gain sequence while holding the audio lock, then mix copied PCM and gains outside the lock. Preserve port order, ring consumption and diagnostic fallback. Cache the surround environment option once. |
+
+### Follow-up validation
+
+- Sampler table index/header (`f4e0519ed322fbb722bc0927a376870b55027f1a`) and fixture (`6ad376195dc915aaba80c1402bdca08209d9e576`): exact Git blob hashes verified. GCC and Clang each passed 262,144 lookup comparisons with forced hash collisions, plus chunk-hash alignment and byte-tail checks, with UBSan (same flags as above).
+- PPU memory transform (`3fb28f5125ad236f16759150c0ac95f375a04caf`) and test (`9e22a926d5b6dc3d55565e906aee59909cf0c0c1`): exact Git blob hashes verified. Five Python emission tests passed using the extracted original PureGprLine class. This does not execute an actual lifted title.
+- `tools/test_xrd664_followup_helpers.py` (`d01b48d72dda9af46e49b3c3cfdfbe5298f325e4`): exact fixture blob matched. With copied source excerpts for the four helpers, GCC and Clang each passed 1,024 scaled-blit access-order/overlap comparisons and 512 stereo/surround PCM comparisons, using `-std=c11 -O2 -UNDEBUG -ffp-contract=off`. This tests helper arithmetic and simulated guest memory, not the actual FIFO, audio lock, gain-state integration or GPU.
+- Added SPU LS disjoint/alias and head-entry discovery tests, plus site-cache alternation, registration replacement and lifter-emission fixtures. Those integration fixtures were not run here.
+
+Full checkout remains blocked by GitHub DNS in the local execution container.
+Retain the draft merge gate. A real relift, complete Windows/Linux build,
+coherency/registry stress, graphics readback, audio continuity and matched
+XRD664 frame-time run are still required. Do not enable the entire
+experimental set at once when diagnosing a regression.

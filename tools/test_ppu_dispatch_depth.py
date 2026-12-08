@@ -28,20 +28,26 @@ def main():
         (tmp / 'ppu_recomp.h').write_text(stub_header())
         binary = tmp / 'test'
         flags = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-ldl']
-        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-w',
-                        '-ffunction-sections', '-fdata-sections', '-DPS3RECOMP_OPTIMIZE=1',
-                        '-I' + str(tmp), '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime/platform'),
-                        str(ROOT / 'runtime/ppu/ppu_loader.cpp'),
-                        str(ROOT / 'runtime/ppu/tests/test_ppu_dispatch_depth.cpp'),
-                        *flags, '-o', str(binary)], check=True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith(('PPU_', 'PS3_', 'PS3RECOMP_', 'SPU_'))}
-        for mode in ('0','1'):
-            r = subprocess.run([str(binary)], env=dict(env, PPU_ICALL_SITE_CACHE=mode),
-                               capture_output=True, text=True, timeout=60)
-            print(r.stdout, end='')
-            if r.returncode:
-                sys.stderr.write(r.stderr[-2000:])
-                raise SystemExit('FAIL: indirect-call depth/site cache regression (mode '+mode+')')
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('PPU_', 'PS3_', 'PS3RECOMP_', 'SPU_', 'SPURS_'))
+               and k not in ('BCTRL_RING', 'FLOW_FORCE_RTCFG')}
+        # Retain the original unoptimized regression as well as the actual
+        # optimized site-cache path. No diagnostic should force a slow path.
+        for optimize in (0,1):
+            subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-w',
+                            '-ffunction-sections', '-fdata-sections',
+                            '-DPS3RECOMP_OPTIMIZE='+str(optimize),
+                            '-I' + str(tmp), '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime/platform'),
+                            str(ROOT / 'runtime/ppu/ppu_loader.cpp'),
+                            str(ROOT / 'runtime/ppu/tests/test_ppu_dispatch_depth.cpp'),
+                            *flags, '-o', str(binary)], check=True)
+            for mode in (('0','1') if optimize else ('0',)):
+                r = subprocess.run([str(binary)], env=dict(env, PPU_ICALL_SITE_CACHE=mode),
+                                   capture_output=True, text=True, timeout=60)
+                print(r.stdout, end='')
+                if r.returncode:
+                    sys.stderr.write(r.stderr[-2000:])
+                    raise SystemExit('FAIL: indirect-call depth/site cache regression (mode '+mode+')')
         print('PASS: indirect-call depth is kept per coroutine')
 
 
