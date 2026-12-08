@@ -15,7 +15,7 @@
 
 typedef struct {
     uint8_t* storage;
-    size_t capacity, key_bytes, input_bytes, plan_bytes;
+    size_t capacity, key_bytes, input_bytes, plan_bytes, ids_offset;
     uint32_t count, dense_count;
     int prepared;
 } rsx_raw_plan_cache_entry;
@@ -30,9 +30,17 @@ static inline void rsx_raw_plan_cache_destroy(rsx_raw_plan_cache* c)
     memset(c, 0, sizeof(*c));
 }
 
-static inline int rsx_raw_plan_cache_lookup(const rsx_raw_plan_cache* c,
+/* A view borrows aligned immutable arrays only until the next cache
+ * mutation. The renderer consumes them synchronously before any store. */
+typedef struct {
+    const uint32_t* ids;
+    const uint32_t* dense;
+    uint32_t dense_count;
+} rsx_raw_plan_view;
+
+static inline int rsx_raw_plan_cache_lookup_view(const rsx_raw_plan_cache* c,
     const void* key, size_t key_bytes, const void* input, size_t input_bytes,
-    void* plan, size_t plan_bytes, uint32_t* ids, uint32_t* dense, uint32_t count)
+    void* plan, size_t plan_bytes, rsx_raw_plan_view* view, uint32_t count)
 {
     if (!count || count > RSX_RAW_PLAN_CACHE_MAX_IDS) return 0;
     for (unsigned i = 0; i < RSX_RAW_PLAN_CACHE_SLOTS; ++i) {
@@ -42,12 +50,26 @@ static inline int rsx_raw_plan_cache_lookup(const rsx_raw_plan_cache* c,
         const uint8_t* p = e->storage;
         if (memcmp(p, key, key_bytes) || (input_bytes && memcmp(p+key_bytes, input, input_bytes))) continue;
         p += key_bytes + input_bytes;
-        memcpy(plan, p, plan_bytes); p += plan_bytes;
-        memcpy(ids, p, (size_t)count * sizeof(*ids)); p += (size_t)count * sizeof(*ids);
-        if (e->dense_count) memcpy(dense, p, (size_t)e->dense_count * sizeof(*dense));
+        memcpy(plan, p, plan_bytes);
+        view->ids = (const uint32_t*)(e->storage + e->ids_offset);
+        view->dense = e->dense_count ? view->ids + count : NULL;
+        view->dense_count = e->dense_count;
         return e->prepared;
     }
     return 0;
+}
+
+static inline int rsx_raw_plan_cache_lookup(const rsx_raw_plan_cache* c,
+    const void* key, size_t key_bytes, const void* input, size_t input_bytes,
+    void* plan, size_t plan_bytes, uint32_t* ids, uint32_t* dense, uint32_t count)
+{
+    rsx_raw_plan_view view;
+    const int prepared = rsx_raw_plan_cache_lookup_view(c, key, key_bytes, input,
+        input_bytes, plan, plan_bytes, &view, count);
+    if (!prepared) return 0;
+    memcpy(ids, view.ids, (size_t)count * sizeof(*ids));
+    if (view.dense_count) memcpy(dense, view.dense, (size_t)view.dense_count * sizeof(*dense));
+    return prepared;
 }
 
 static inline int rsx_raw_plan_cache_store(rsx_raw_plan_cache* c,
@@ -59,8 +81,8 @@ static inline int rsx_raw_plan_cache_store(rsx_raw_plan_cache* c,
     if (!count || count > RSX_RAW_PLAN_CACHE_MAX_IDS || dense_count > count ||
         (prepared != 1 && prepared != 2) || (prepared == 2) != (dense_count != 0) ||
         key_bytes > limit || input_bytes > limit || plan_bytes > limit) return 0;
-    const size_t bytes = key_bytes + input_bytes + plan_bytes +
-                         ((size_t)count + dense_count) * sizeof(uint32_t);
+    const size_t ids_offset = (key_bytes + input_bytes + plan_bytes + 3u) & ~(size_t)3u;
+    const size_t bytes = ids_offset + ((size_t)count + dense_count) * sizeof(uint32_t);
     if (bytes > limit) return 0;
     rsx_raw_plan_cache_entry* e = &c->entries[c->next % RSX_RAW_PLAN_CACHE_SLOTS];
     if (bytes > e->capacity) {
@@ -72,10 +94,12 @@ static inline int rsx_raw_plan_cache_store(rsx_raw_plan_cache* c,
     memcpy(p, key, key_bytes); p += key_bytes;
     if (input_bytes) memcpy(p, input, input_bytes);
     p += input_bytes;
-    memcpy(p, plan, plan_bytes); p += plan_bytes;
+    memcpy(p, plan, plan_bytes);
+    p = e->storage + ids_offset;
     memcpy(p, ids, (size_t)count * sizeof(*ids)); p += (size_t)count * sizeof(*ids);
     if (dense_count) memcpy(p, dense, (size_t)dense_count * sizeof(*dense));
     e->key_bytes = key_bytes; e->input_bytes = input_bytes; e->plan_bytes = plan_bytes;
+    e->ids_offset = ids_offset;
     e->count = count; e->dense_count = dense_count; e->prepared = prepared;
     c->next = (c->next + 1u) % RSX_RAW_PLAN_CACHE_SLOTS;
     return 1;

@@ -363,6 +363,47 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
             return;
         }
     }
+    /* Complete power-of-two Morton tiles for the remaining lossless
+     * component formats. Unlike packed16, these preserve component bits. */
+    if (wide && tl->swizzled && w>=4u && h>=2u &&
+        !(w&(w-1u)) && !(h&(h-1u)) && sbpp==dbpp &&
+        (size_t)w*dbpp<=dst_pitch && (uint64_t)w*h*sbpp<=tl->face_bytes) {
+        unsigned component=0;
+        int supported=0,depth24=0;
+        switch(tl->fmt) {
+        case RSX_TEXFMT_R8: case RSX_TEXFMT_R8G8:
+            supported=sbpp==1u || sbpp==2u;break;
+        case RSX_TEXFMT_R16: case RSX_TEXFMT_R16G16:
+        case RSX_TEXFMT_R16G16F: case RSX_TEXFMT_R16G16B16A16F:
+            component=2u;supported=sbpp==2u || sbpp==4u || sbpp==8u;break;
+        case RSX_TEXFMT_R32F: case RSX_TEXFMT_R32G32B32A32F:
+            component=4u;supported=sbpp==4u || sbpp==16u;break;
+        default:break;
+        }
+        if(tl->base_format==0x90u) {
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+            supported=depth24=sbpp==4u;
+#else
+            supported=0;
+#endif
+        }
+        if(supported) {
+            const u32 mask=rsx_swizzle_offset(w-1u,0,l2w,l2h)&~5u;
+            for(u32 y=0;y<h;y+=2u) {
+                const u32 yoff=rsx_swizzle_offset(0,y,l2w,l2h);
+                u8* top=d+(size_t)y*dst_pitch;
+                u32 xoff=0;
+                for(u32 x=0;x<w;x+=4u) {
+                    const u8* tile=src+(size_t)(xoff|yoff)*sbpp;
+                    u8* row=top+(size_t)x*dbpp;
+                    if(depth24)rsx_decode_depth24_tile4x2(row,row+dst_pitch,tile);
+                    else rsx_decode_component_tile4x2(row,row+dst_pitch,tile,sbpp,component);
+                    xoff=(xoff-mask)&mask;
+                }
+            }
+            return;
+        }
+    }
     if (wide && tl->swizzled && w >= 4u && h >= 2u &&
         !(w & (w-1u)) && !(h & (h-1u)) && sbpp == 2u && dbpp == 4u &&
         (size_t)w * 4u <= dst_pitch &&

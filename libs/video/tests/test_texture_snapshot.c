@@ -47,6 +47,19 @@ int main(void)
     assert(!rsx_tex_snapshot_matches(&a, src, 10, 32, 6));
     rsx_tex_snapshot_release(&a, &total);
     rsx_tex_snapshot_release(&b, &total);
+    assert(rsx_tex_snapshot_capture_mode(&a,&total,8192,src,4096,4096,1,1));
+    uint8_t* backing=a.bytes;
+    rsx_tex_snapshot_invalidate(&a);
+    assert(total==4096 && a.capacity==4096 && !a.size);
+    assert(!rsx_tex_snapshot_matches(&a,src,4096,4096,1));
+    src[0]^=1;
+    assert(rsx_tex_snapshot_capture_mode(&a,&total,8192,src,4096,4096,1,1));
+    assert(a.bytes==backing && total==4096 && a.size==4096);
+    assert(rsx_tex_snapshot_matches(&a,src,4096,4096,1));
+    assert(rsx_tex_snapshot_capture_mode(&a,&total,8192,src,3000,3000,1,1));
+    assert(a.bytes==backing && total==4096 && a.size==3000);
+    assert(!rsx_tex_snapshot_capture_mode(&a,&total,8192,NULL,3000,3000,1,1));
+    assert(!a.bytes && !a.size && !total);
     puts("texture snapshot regression passed");
     return 0;
 }

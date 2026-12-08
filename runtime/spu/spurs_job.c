@@ -44,6 +44,7 @@
 #include "spu_job_reset_tail.h"
 #include "spu_stage_copy_plan.h"
 #include "spu_job_plan_cache.h"
+#include "spu_mfc_engine.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -524,6 +525,21 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     /* ---- enter the job -------------------------------------------------- */
     ctx->image_id = image_id;
     ctx->spurs_job_services = 1;
+    /* Only this synchronous, unpublished host-job scope owns the engine.
+     * Retain the registry path for PC-sampling, which enumerates its slots. */
+    static SPURS_JOB_TLS int private_mfc_mode;
+    if (!private_mfc_mode) {
+        const char* e = getenv("SPU_MFC_PRIVATE_ENGINE");
+        private_mfc_mode = e && !strcmp(e, "1") && !getenv("SPU_PCSAMPLE") ? 2 : 1;
+    }
+    mfc_engine private_mfc;
+    const int private_mfc_active = private_mfc_mode == 2 && spu_private_job_ls(ctx);
+    if (private_mfc_active) {
+        mfc_engine_init(&private_mfc);
+        ctx->mfc_owner_identity = ctx;
+        ctx->mfc_owner_engine = &private_mfc;
+        ctx->mfc_owner_generation = 0;
+    }
     /* SPU stack grows down. A function saves its link register in its
      * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
      * above $sp. The cache buffers start right at stack_top: with $sp at
@@ -696,7 +712,12 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     }
 
     spu_coh_unregister(ctx);   /* remove callbacks before releasing owned state */
-    spu_mfc_release(ctx);
+    if (private_mfc_active) {
+        ctx->mfc_owner_identity = NULL;
+        ctx->mfc_owner_engine = NULL;
+    } else {
+        spu_mfc_release(ctx);
+    }
     job_context_put(ctx);
     if (ft_phase) {
         const uint64_t now = ps3_ft_now();

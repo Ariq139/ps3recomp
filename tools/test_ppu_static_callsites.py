@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify exact callsite and fallback emission without title assets."""
+import os
 from types import SimpleNamespace
 from ppu_lifter import PPULifter, LiftedFunction
 
@@ -19,6 +20,16 @@ def main():
     weak=PPULifter(weak_emit=True)
     weak.hle_stub_nids=strong.hle_stub_nids
     assert "PPU_HLE_DIRECT_AT" not in weak._translate_op(bl,f)
+    indirect=SimpleNamespace(addr=0x1030,mnemonic="bctrl",operands="",raw=0x4e800421)
+    saved=os.environ.get("PS3RECOMP_PPU_ICALL_SITES")
+    try:
+        os.environ["PS3RECOMP_PPU_ICALL_SITES"]="1"
+        assert "ps3_indirect_call_site(ctx, 0x00001030u)" in strong._translate_op(indirect,f)
+        os.environ["PS3RECOMP_PPU_ICALL_SITES"]="0"
+        assert "ps3_indirect_call(ctx)" in strong._translate_op(indirect,f)
+    finally:
+        if saved is None: os.environ.pop("PS3RECOMP_PPU_ICALL_SITES",None)
+        else: os.environ["PS3RECOMP_PPU_ICALL_SITES"]=saved
     print("PPU static callsites and indirect/weak fallback passed")
 if __name__=="__main__":
     main()

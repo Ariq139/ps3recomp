@@ -3160,6 +3160,53 @@ static bool ppu_icall_fast_enabled()
 }
 #endif
 
+/* Two target ways per call-site bucket. Only registered targets qualify;
+ * every hit is tagged by the registry generation and exact guest CTR.
+ * Store no guest OPD or unresolved target, and never bypass the execution
+ * wrapper (depth cap, vcall stack, trampoline drain). */
+extern "C" void ps3_indirect_call_site(ppu_context* ctx, uint32_t site)
+{
+#if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
+    static const bool enabled=[] {
+        const char* e=getenv("PPU_ICALL_SITE_CACHE");
+        return e && !strcmp(e,"1") && !getenv("PPU_CSCHECK") &&
+            !getenv("PS3_ICALL_GATE") && ppu_icall_fast_enabled();
+    }();
+    if (enabled && !g_icall_target_set) {
+        struct Way { uint32_t site,target,gen; ppu_fn fn; };
+        struct Bucket { Way ways[2]; unsigned next; };
+        static PPU_THREAD_LOCAL Bucket cache[256];
+        const uint32_t target=(uint32_t)ctx->ctr;
+        if (target) {
+            const uint32_t gen=__atomic_load_n(&g_fn_gen,__ATOMIC_ACQUIRE);
+            Bucket& bucket=cache[((site>>2)^(site>>10))&255u];
+            ppu_fn fn=nullptr;
+            for (unsigned i=0;i<2;++i) {
+                const Way& w=bucket.ways[i];
+                if (w.fn && w.site==site && w.target==target && w.gen==gen) {
+                    fn=w.fn;bucket.next=i^1u;break;
+                }
+            }
+            if (!fn) {
+                fn=ppu_lookup_icall(target);
+                if (fn) {
+                    bucket.ways[bucket.next]=Way{site,target,gen,fn};
+                    bucket.next^=1u;
+                }
+            }
+            if (fn) {
+                g_active_ctx=ctx;
+                ppu_execute_registered(ctx,target,fn);
+                return;
+            }
+        }
+    }
+#else
+    (void)site;
+#endif
+    ps3_indirect_call(ctx);
+}
+
 static void ps3_indirect_call_impl(ppu_context* ctx)
 {
     g_active_ctx = ctx;

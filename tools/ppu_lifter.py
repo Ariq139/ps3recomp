@@ -643,6 +643,9 @@ extern "C" uint8_t* vm_base;
  * Looks up the guest address in CTR via a hash table and calls the
  * corresponding host function. Handles OPD resolution. */
 extern "C" void ps3_indirect_call(ppu_context* ctx);
+/* Site-aware dispatch is opt-in at relift and launch. Runtime fallback
+ * preserves the original indirect call / OPD / diagnostic path. */
+extern "C" void ps3_indirect_call_site(ppu_context* ctx, uint32_t site);
 /* Indirect call to an explicit target, CTR untouched (b<cond>lrl). */
 extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target);
 
@@ -2390,7 +2393,10 @@ class PPULifter:
             # Indirect call through CTR register. The CTR value is a GUEST
             # address (or OPD pointer). We dispatch through a hash table
             # that maps guest addresses to host function pointers.
-            return f"ctx->lr = 0x{insn.addr + 4:08X}; ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);"
+            call = (f"ps3_indirect_call_site(ctx, 0x{insn.addr:08X}u)"
+                    if os.environ.get("PS3RECOMP_PPU_ICALL_SITES") == "1" and not self.insn_patches
+                    else "ps3_indirect_call(ctx)")
+            return f"ctx->lr = 0x{insn.addr + 4:08X}; {call}; DRAIN_TRAMPOLINE(ctx);"
 
         # ------- SPR -------
         if mn == "mflr":

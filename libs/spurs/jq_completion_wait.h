@@ -30,6 +30,9 @@ typedef struct JqCompletionWaiter {
 
 static JqCompletionWaiter* s_jq_targeted_waiters[CELL_SPURS_JQ_MAX_QUEUES];
 static uint64_t s_jq_queue_generation[CELL_SPURS_JQ_MAX_QUEUES];
+/* Queue presence only: stale generations still need unlinking. All updates
+ * share the scheduler lock and actual waiter matching remains authoritative. */
+static uint32_t s_jq_waiter_slots;
 
 static int jq_targeted_wake_enabled(void)
 {
@@ -101,6 +104,7 @@ static int jq_wait_completion_locked(uint32_t slot, uint32_t mask,
     if (usable) {
         w.next = s_jq_targeted_waiters[slot];
         s_jq_targeted_waiters[slot] = &w;
+        s_jq_waiter_slots |= 1u << slot;
         while (generation == s_jq_queue_generation[slot] &&
                jq_completion_pending(slot, mask, target, id)) {
 #ifdef _WIN32
@@ -112,6 +116,7 @@ static int jq_wait_completion_locked(uint32_t slot, uint32_t mask,
         JqCompletionWaiter** link = &s_jq_targeted_waiters[slot];
         while (*link != &w) { assert(*link); link = &(*link)->next; }
         *link = w.next;
+        if (!s_jq_targeted_waiters[slot]) s_jq_waiter_slots &= ~(1u << slot);
 #ifndef _WIN32
         pthread_cond_destroy(&w.cond);
 #endif

@@ -584,6 +584,12 @@ static mfc_engine* mfc_for(spu_context* ctx)
  * A reset, copied context, or release/range-cleanup generation retires a hit. */
 static inline mfc_engine* mfc_for_owner(spu_context* ctx)
 {
+    /* Generation zero is reserved for explicitly scoped private host jobs.
+     * The owner token rejects copied contexts; no registry slot was created.
+     * The caller retains the engine until after all guest execution returns. */
+    if (ctx->mfc_owner_identity == ctx && ctx->mfc_owner_engine &&
+        ctx->mfc_owner_generation == 0)
+        return (mfc_engine*)ctx->mfc_owner_engine;
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
     if (spu_private_job_ls(ctx)) {
         const uint64_t gen=atomic_load_explicit(&s_mfc_cache_generation,memory_order_acquire);

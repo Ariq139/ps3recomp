@@ -62,9 +62,9 @@ def discover(data, samples):
             begin = positions[0]
             prefix = [x for x in lines[:begin] if x]
             entry_match = ENTRY.fullmatch(prefix[-1]) if prefix else None
-            if not entry_match:
-                continue
-            entry = int(entry_match[1], 16)
+            # The outliner validates both canonical skipped-entry and
+            # natural head-entry loops, including every external edge.
+            entry = int(entry_match[1], 16) if entry_match else start
             pc = start
             for instruction in lines[begin:i+1]:
                 if not instruction:
@@ -77,7 +77,7 @@ def discover(data, samples):
                     pc += 4
             else:
                 exit_pc = pc
-                if not start < entry < exit_pc <= 0x40000:
+                if not start <= entry < exit_pc <= 0x40000:
                     continue
                 weight = sum(samples.get(p, 0) for p in range(start, exit_pc, 4))
                 if not weight:

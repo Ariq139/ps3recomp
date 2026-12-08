@@ -70,6 +70,13 @@ static void cache_join(struct cache_request* request)
     CHECK(pthread_create(&thread, NULL, cache_worker, request) == 0);
     CHECK(pthread_join(thread, NULL) == 0);
 }
+static void direct_stage_probe(spu_context* ctx)
+{
+    CHECK(ctx->ls==ctx->ls_store && ctx->image_id==91);
+    CHECK(ctx->gpr[3]._u32[0]==0x12345678u);
+    CHECK(ctx->ls[0x100]==0x5a && ctx->ls[SPU_LS_SIZE-1]==0x39);
+    ctx->ls[0x101]=0xe7;
+}
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -154,6 +161,38 @@ int main(void)
     spu_mfc_release(owner); free(owner);
     CHECK(s_mfc_slots==NULL);
 #endif
+    /* Scoped private engines are independent of unrelated retirement and
+     * cannot be borrowed by a copied context. */
+    spu_context* scoped=calloc(1,sizeof *scoped); CHECK(scoped!=NULL);
+    spu_context_init(scoped,0);scoped->spurs_job_services=1;
+    mfc_engine local;
+    mfc_engine_init(&local);
+    scoped->mfc_owner_identity=scoped;scoped->mfc_owner_engine=&local;
+    scoped->mfc_owner_generation=0;
+    local.tag_completed=0x1234u;
+    CHECK(mfc_for_owner(scoped)==&local && !s_mfc_slots);
+    spu_context* unrelated=calloc(1,sizeof *unrelated);CHECK(unrelated!=NULL);
+    (void)mfc_for(unrelated);spu_mfc_release(unrelated);free(unrelated);
+    atomic_store(&cache_fixture_reads,0);
+    for(unsigned i=0;i<10000;++i) CHECK(mfc_for_owner(scoped)==&local);
+    CHECK(!atomic_load(&cache_fixture_reads) && local.tag_completed==0x1234u);
+    spu_context* other=malloc(sizeof *other);CHECK(other!=NULL);
+    memcpy(other,scoped,sizeof *other);other->ls=other->ls_store;
+    CHECK(mfc_for_owner(other)!=&local);
+    spu_mfc_release(other);free(other);
+    scoped->mfc_owner_identity=NULL;scoped->mfc_owner_engine=NULL;
+    free(scoped);CHECK(s_mfc_slots==NULL);
+    /* Direct staging uses the same identity and ABI as the copying path. */
+    spu_context* stage=calloc(1,sizeof *stage);CHECK(stage!=NULL);
+    uint8_t* copy_ls=calloc(1,SPU_LS_SIZE);CHECK(copy_ls!=NULL);
+    stage->ls_store[0x100]=copy_ls[0x100]=0x5a;
+    stage->ls_store[SPU_LS_SIZE-1]=copy_ls[SPU_LS_SIZE-1]=0x39;
+    CHECK(!spu_run_lifted_job_img(direct_stage_probe,copy_ls,0x12345678u,91));
+    CHECK(!spu_run_lifted_job_abi_context(stage,direct_stage_probe,stage->ls_store,
+        0x12345678u,91,0,0,0));
+    CHECK(!memcmp(copy_ls,stage->ls_store,SPU_LS_SIZE));
+    free(copy_ls);free(stage);CHECK(!s_mfc_slots);
+
     /* Saturation must never wrap into a generation that can bless stale TLS.
      * Once saturated, even repeated live-owner hits take the locked path. */
     atomic_store(&s_mfc_cache_generation, UINT64_MAX - 1);

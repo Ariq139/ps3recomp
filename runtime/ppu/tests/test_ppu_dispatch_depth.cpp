@@ -45,6 +45,7 @@ const uint64_t function_table_count = 0;
 uint32_t ps3_hle_count(void) { return 0; }
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void ps3_indirect_call(ppu_context* ctx);
+void ps3_indirect_call_site(ppu_context* ctx, uint32_t site);
 // The coroutine hook this test exercises. Weak, so the same test also builds
 // against a loader without it and shows what happens there.
 __attribute__((weak)) int* ps3_ppu_dispatch_depth_slot(void);
@@ -99,6 +100,21 @@ static unsigned test_hash_dispatch()
     ctx.ctr = base;
     ps3_indirect_call(&ctx);
     fails += ctx.gpr[3] != 0x5678u;
+    // Alternating registered targets at one site, including generation
+    // invalidation after replacement and a distinct colliding call site.
+    for(unsigned i=0;i<512;++i) {
+        ctx.ctr=base+((i&1u)?2u:1u)*stride;
+        ctx.gpr[3]=0;
+        ps3_indirect_call_site(&ctx,0x1010u);
+        fails+=ctx.gpr[3]!=((i&1u)?0x1234u:0x5678u);
+    }
+    ppu_register_function(base+stride,hash_even);
+    ctx.ctr=base+stride;
+    ps3_indirect_call_site(&ctx,0x1010u);
+    fails+=ctx.gpr[3]!=0x1234u;
+    ctx.ctr=base;
+    ps3_indirect_call_site(&ctx,0x2010u);
+    fails+=ctx.gpr[3]!=0x5678u;
     std::printf("[%s] aligned address dispatch and cache invalidation (%u failures)\n",
                 fails ? "FAIL" : "PASS", fails);
     return fails;

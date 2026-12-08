@@ -103,9 +103,21 @@ def _ls(lines,i):
         j+=1
     return None
 
+def _ls_disjoint(a,b):
+    """Prove distinct aligned 16-byte LS blocks, including modulo-256K wrap.
+
+    Only identical stable bases (or two absolute addresses) qualify.
+    A multiple-of-16 displacement difference has the same alignment for
+    every possible base. Different bases and unaligned differences may alias.
+    """
+    if a[0] != b[0]:
+        return False
+    delta = (a[1] - b[1]) & 0x3ffff
+    return bool(delta and not (delta & 15))
+
 def _ls_region(lines,i):
     """Bounded straight-line multi-address LS forwarding. Preserve every
-    store and first read; invalidate ALL facts on any store (aliasing),
+    store and first read; retain only facts proven disjoint from a store,
     and invalidate base-relative facts whenever their base is written."""
     if not _tag(lines[i],("lqd","lqa","lqr","stqd","stqa","stqr")): return None
     facts={}
@@ -121,7 +133,7 @@ def _ls_region(lines,i):
             if not m or int(m[2])>=128: break
             addr=_address(m[1])
             if addr is None: break
-            facts.clear()
+            facts={a:v for a,v in facts.items() if _ls_disjoint(a,addr)}
             fast.append(str(line).strip())
             name=f"_ls_region_{j-i}"
             fast.append(f"const u128 {name} = ctx->gpr[{m[2]}];")

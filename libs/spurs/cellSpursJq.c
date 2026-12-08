@@ -494,10 +494,23 @@ static void jq_image_release(JqImage* image)
     jq_resources_unlock();
     if (destroy) free(image);
 }
+static unsigned jq_image_ways(void)
+{
+    static atomic_int mode;
+    int n=atomic_load_explicit(&mode,memory_order_relaxed);
+    if(!n) {
+        const char* e=ps3_opt_env("SPURS_JQ_IMAGE_ASSOC");
+        n=e && !strcmp(e,"1")?4:1;
+        atomic_store_explicit(&mode,n,memory_order_relaxed);
+    }
+    return (unsigned)n;
+}
 static JqImage* jq_image_capture(u32 ea, u32 size)
 {
-    const u32 slot = ((ea >> 4) ^ (ea >> 16) ^ (size >> 4)) & (JQ_IMAGE_SLOTS - 1u);
+    const u32 hash = ((ea >> 4) ^ (ea >> 16) ^ (size >> 4)) & (JQ_IMAGE_SLOTS - 1u);
+    const unsigned ways=jq_image_ways();
     jq_resources_lock();
+    const u32 slot=jq_directory_choose(s_jq_images,hash,ways,ea,size);
     JqImage* old = s_jq_images[slot];
     if (old && old->ea == ea && old->size == size && old->refs != UINT32_MAX)
         ++old->refs;
@@ -538,6 +551,9 @@ static JqImage* jq_image_capture(u32 ea, u32 size)
     memcpy(image->bytes, vm_base + ea, size);
     if(!vm_watch_stamp_clean(ea,size,image->watch_epoch)) image->watch_epoch=0;
     jq_resources_lock();
+    /* A competing publisher may have occupied the original slot while
+     * bytes were copied. Select again in the same set under the lock. */
+    image->slot=jq_directory_choose(s_jq_images,hash,ways,ea,size);
     JqImage* evicted = jq_directory_publish(s_jq_images, image,
         jq_persist_images() && atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
     jq_resources_unlock();
@@ -756,8 +772,10 @@ static JqTask* jq_take_wait_preferred(void)
         return jq_heads_take_ready(&s_dispatch_heads);
     uint32_t mask=0;
     if(prefer_next) {
-        for(unsigned slot=0;slot<CELL_SPURS_JQ_MAX_QUEUES;++slot) {
-            if(!(s_dispatch_heads.ready&(1u<<slot)))continue;
+        uint32_t candidates = s_dispatch_heads.ready & s_jq_waiter_slots;
+        while (candidates) {
+            const unsigned slot = (unsigned)__builtin_ctz(candidates);
+            candidates &= candidates - 1u;
             JqTask* t=s_dispatch_heads.head[slot];
             if(!t || !jq_task_runnable(t))continue;
             for(JqCompletionWaiter* w=s_jq_targeted_waiters[slot];w;w=w->next) {

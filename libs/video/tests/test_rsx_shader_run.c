@@ -33,5 +33,21 @@ int main(void){
         assert(!rsx_dispatch_vp_run(&b,0xFFFFFFFCu,bytes,1));
         assert(!memcmp(&a,&b,sizeof(a)));
     }
+    /* Overlap the destination register window: the packet must be fully
+     * snapshotted before the first register store overwrites its next word. */
+    for(unsigned k=0;k<2;++k){
+        const u32 base=k?RSX_VP_UPLOAD_CONST:RSX_VP_UPLOAD_INST;
+        u8* source=(u8*)&b.regs[(base>>2)-1];
+        for(unsigned i=0;i<16;++i)source[i]=(u8)rnd();
+        memcpy(&a,&b,sizeof(a));
+        u8 bytes[16];memcpy(bytes,source,sizeof(bytes));
+        for(u32 i=0;i<4;++i){
+            const u8* p=bytes+4*i;
+            const u32 value=((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3];
+            scalar_upload(&a,base+4*i,value);
+        }
+        assert(rsx_dispatch_vp_run(&b,base,source,4));
+        assert(!memcmp(&a,&b,sizeof(a)));
+    }
     puts("PASS bulk shader dispatch");
 }

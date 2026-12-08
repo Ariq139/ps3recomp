@@ -4,6 +4,30 @@
 #include <stdint.h>
 #include <string.h>
 
+/* In-memory sampler table identity is always checked with memcmp.
+ * Hash full 64-bit chunks via memcpy (no alignment/aliasing assumption),
+ * with length and exact byte tail. Not a persisted cache format. */
+static inline uint64_t rsx_sampler_table_hash(const void* key, size_t bytes)
+{
+    const uint8_t* p=(const uint8_t*)key;
+    uint64_t h=UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)bytes;
+    while (bytes>=8u) {
+        uint64_t word;
+        memcpy(&word,p,sizeof(word));
+        h ^= word;
+        h *= UINT64_C(0x9e3779b185ebca87);
+        h ^= h >> 29;
+        p+=8;bytes-=8;
+    }
+    while (bytes--) {
+        h ^= *p++;
+        h *= UINT64_C(0x100000001b3);
+    }
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    return h ^ (h >> 33);
+}
+
 /* Append-only within a submission. Entries refer to immutable descriptor
  * tables, not resource pointers. A hash hit always requires exact bytes. */
 #define RSX_SAMPLER_INDEX_BUCKETS 256u

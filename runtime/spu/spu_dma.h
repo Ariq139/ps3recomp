@@ -80,7 +80,7 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
 }
 
 /* MFC queue depth */
-#define MFC_QUEUE_DEPTH     16
+#include "spu_mfc_engine.h"
 
 /* Maximum DMA transfer size per element */
 #define MFC_MAX_DMA_SIZE    (16 * 1024)
@@ -88,17 +88,6 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
 /* ---------------------------------------------------------------------------
  * MFC command entry
  * -----------------------------------------------------------------------*/
-typedef struct mfc_cmd {
-    uint32_t lsa;       /* Local store address */
-    uint64_t ea;        /* Effective (main memory) address: EAH << 32 | EAL */
-    uint32_t size;      /* Transfer size in bytes */
-    uint32_t tag;       /* Tag group ID (0-31) */
-    uint32_t cmd;       /* Command opcode (MFC_PUT_CMD, MFC_GET_CMD, etc.) */
-
-    /* Status */
-    int      active;    /* 1 = pending, 0 = completed/free */
-} mfc_cmd;
-
 /* DMA list element (used by PUTL/GETL) */
 typedef struct mfc_list_element {
     /* In PS3 memory these are big-endian:
@@ -114,14 +103,6 @@ typedef struct mfc_list_element {
 /* ---------------------------------------------------------------------------
  * MFC DMA engine state
  * -----------------------------------------------------------------------*/
-typedef struct mfc_engine {
-    mfc_cmd     queue[MFC_QUEUE_DEPTH];
-    uint32_t    queue_count;
-
-    /* Per-tag completion tracking (bitmask: bit N = tag N completed) */
-    uint32_t    tag_completed;
-} mfc_engine;
-
 /* External: pointer to host mapping of PS3 main memory.
  * Must be set by the VM manager before any DMA. */
 extern uint8_t* vm_base;
@@ -129,12 +110,6 @@ extern uint8_t* vm_base;
 /* ---------------------------------------------------------------------------
  * Initialization
  * -----------------------------------------------------------------------*/
-static inline void mfc_engine_init(mfc_engine* mfc)
-{
-    memset(mfc, 0, sizeof(*mfc));
-    mfc->tag_completed = 0xFFFFFFFF; /* all tags idle = completed */
-}
-
 /* ---------------------------------------------------------------------------
  * Core DMA transfer (synchronous for recompiled code)
  *
@@ -562,12 +537,26 @@ static inline void mfc_copy_put(spu_context* spu,uint32_t ea,uint8_t* ea_ptr,
          * Resume after each notification rather than carrying a bitmap
          * byte snapshot across the lock/unlock boundary. */
         uint32_t a = spu_coh_next_reserved(a0, a1);
-        while (a != UINT32_MAX) {
-            spu_lockline_lock();
-            spu_coh_notify_write_except(a, spu);
-            spu_lockline_unlock();
-            if (a == a1) break; /* also avoids wrap at 0xffffff80 */
-            a = spu_coh_next_reserved(a + 128u, a1);
+        /* Only pay for the experiment when the fresh scan actually finds
+         * a mark. Keep the same ascending notifications, never recopy a
+         * line, and re-read the bitmap after every callback. */
+        if (a != UINT32_MAX) {
+            static int batch_mode = -1;
+            int batch = __atomic_load_n(&batch_mode,__ATOMIC_RELAXED);
+            if (batch < 0) {
+                const char* e=getenv("SPU_DMA_BATCH_RESERVATION_NOTIFY");
+                batch=e && !strcmp(e,"1");
+                __atomic_store_n(&batch_mode,batch,__ATOMIC_RELAXED);
+            }
+            if (batch) spu_lockline_lock();
+            while (a != UINT32_MAX) {
+                if (!batch) spu_lockline_lock();
+                spu_coh_notify_write_except(a, spu);
+                if (!batch) spu_lockline_unlock();
+                if (a == a1) break; /* also avoids wrap at 0xffffff80 */
+                a = spu_coh_next_reserved(a + 128u, a1);
+            }
+            if (batch) spu_lockline_unlock();
         }
     }
 }
@@ -1173,10 +1162,9 @@ static inline unsigned mfc_try_list_get_run(spu_context* spu, uint32_t el,
         uint32_t remaining, uint32_t dest_lsa, uint64_t ea_base,
         uint32_t base_cmd, uint32_t* next_lsa)
 {
-    if (!mfc_list_runs_enabled() || base_cmd != MFC_GET_CMD || (ea_base >> 32) ||
-        mfc_fast_image() != spu->image_id || spu->image_id < 0x5000 ||
-        !spu->spurs_job_services || spu->policy_mode || spu->spu_group_id ||
-        spu->ls != spu->ls_store) return 0;
+    /* The sole caller has checked the immutable mode and private image.
+     * Keep address validation and mfc_fast_eligible's dynamic checks. */
+    if (base_cmd != MFC_GET_CMD || (ea_base >> 32)) return 0;
     spu_dma_list_run run;
     unsigned count = spu_dma_plan_get_run(spu->ls, SPU_LS_SIZE, el,
                                           remaining, dest_lsa, &run);
@@ -1235,7 +1223,8 @@ static inline unsigned mfc_try_list_put_run(spu_context* spu,uint32_t el,
         uint32_t remaining,uint32_t src_lsa,uint64_t ea_base,uint32_t* next_lsa)
 {
     extern void (*g_spu_put_hook)(uint32_t,uint32_t);
-    if(!mfc_put_list_runs_enabled() || g_spu_put_hook || (ea_base>>32))return 0;
+    /* The sole caller checks the launch-time list mode and image. */
+    if(g_spu_put_hook || (ea_base>>32))return 0;
     spu_dma_list_run run;
     unsigned count=spu_dma_plan_get_run(spu->ls,SPU_LS_SIZE,el,remaining,src_lsa,&run);
     if(!count || !mfc_fast_eligible(spu,run.lsa,run.ea,run.bytes,MFC_PUT_CMD))return 0;
@@ -1250,10 +1239,14 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
-    const int runs = base_cmd == MFC_GET_CMD && mfc_list_runs_enabled() &&
-                     mfc_fast_image() == spu->image_id;
-    const int put_runs=base_cmd==MFC_PUT_CMD && mfc_put_list_runs_enabled() &&
-                       mfc_fast_image()==spu->image_id;
+    const int get_mode = base_cmd == MFC_GET_CMD && mfc_list_runs_enabled();
+    const int put_mode = base_cmd == MFC_PUT_CMD && mfc_put_list_runs_enabled();
+    const int fast_image = (get_mode || put_mode) ? mfc_fast_image() : -1;
+    const int private_image = fast_image >= 0 && spu->image_id == fast_image &&
+        spu->spurs_job_services && !spu->policy_mode && !spu->spu_group_id &&
+        spu->ls == spu->ls_store;
+    const int runs = get_mode && private_image;
+    const int put_runs = put_mode && private_image;
     for (uint32_t i = 0; i < num_left; i++) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
         if (runs && num_left - i >= 2u) {
@@ -1482,21 +1475,31 @@ static inline int mfc_submit_fast_enabled(void)
     return on;
 }
 
-static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+/* Launch-time diagnostic presence. Leave the repeat watchdog and actual
+ * command/transfer state machine in the hot function. The title-specific
+ * CRI repair and WWS accounting retain their original ordering. */
+#define MFC_SUBMIT_DEBUG_PRE  1u
+#define MFC_SUBMIT_DEBUG_TRACE 2u
+static inline unsigned mfc_submit_debug_flags(void)
 {
-    const unsigned diag = mfc_diag_mask();
-    if (diag & MFC_DIAG_SUBMIT_PRE) mfc_diag_submit_pre(spu, cmd);
-    uint32_t lsa  = spu->mfc_lsa;
-    uint64_t ea   = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
-    uint32_t size = spu->mfc_size;
-    uint32_t tag  = spu->mfc_tag & 0x1F;
-    int rc = 0;
-    const int fast_submit=mfc_submit_fast_enabled() && mfc_fast_image()>=0 &&
-        spu->image_id==mfc_fast_image() && spu->spurs_job_services &&
-        !spu->policy_mode && !spu->spu_group_id && spu->ls==spu->ls_store &&
-        (cmd==MFC_GET_CMD || cmd==MFC_PUT_CMD) &&
-        ea>=0x10000u && ea<0x10000000ull;
-    if(!fast_submit) {
+    static int flags=-1;
+    int value=__atomic_load_n(&flags,__ATOMIC_RELAXED);
+    if(value<0) {
+        value=0;
+        if(getenv("SPU_WATCHEA") || getenv("SPU_WATCHLSA") ||
+           getenv("SPU_ROWCOV") || getenv("SPU_VRAMPC") ||
+           getenv("SPU_H2LSRC") || getenv("YDKJ_CRI_CHAIN"))
+            value|=MFC_SUBMIT_DEBUG_PRE;
+        if(getenv("SPU_DMATRACE") || getenv("SPU_DMATRACE_ALL") ||
+           getenv("SPU_DMATRACE_RAW"))
+            value|=MFC_SUBMIT_DEBUG_TRACE;
+        __atomic_store_n(&flags,value,__ATOMIC_RELAXED);
+    }
+    return (unsigned)value;
+}
+static MFC_DIAG_COLD void mfc_submit_debug_pre(spu_context* spu,uint32_t lsa,
+    uint64_t ea,uint32_t size,uint32_t cmd,unsigned diag)
+{
     /* SPU_WATCHEA=<hex guest addr>: report every DMA whose destination range
      * covers one word, with the SPU id, its pc and the value the word holds
      * after the transfer.
@@ -1740,107 +1743,10 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
         }
     }
 
-    } /* full submit diagnostics and title-specific repair */
-
-    /* A job re-issuing the SAME transfer forever is wedged, not slow: nothing
-     * about its state can change if the DMA is all it is doing. This used to
-     * count only REJECTED transfers, so once the EA check started committing
-     * pages on demand the counter never advanced and a spinning job simply hung
-     * the chain walker instead. Count repeats whether or not the transfer
-     * succeeds, and halt at a known pc rather than hanging silently.
-     * The count alone is not enough: polling a value another agent writes is
-     * also the same transfer over and over. God of War: Ascension's EDGE
-     * geometry jobs wait for ring space by re-reading an RSX label until the
-     * GPU catches up, and 256 reads take well under a millisecond, so a
-     * count-only rule halted a healthy job and wedged the frame. Halt only once
-     * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
-     * time. Below that, back off 1 ms per repeat rather than spinning. */
-    /* One thread-local object: every Darwin TLV access is a call, and this
-     * runs on every MFC command. */
-    { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
-#define s_last_ea  t_rep.last_ea
-#define s_last_lsa t_rep.last_lsa
-#define s_rep      t_rep.rep
-#define s_since    t_rep.since
-      static uint32_t s_limit = 0; static unsigned long long s_secs, s_backoff_ms;
-      extern unsigned long long ps3_ms_now(void);
-      if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
-                      s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
-                      e = getenv("SPU_DMA_REPEAT_SECS");
-                      s_secs = e ? strtoull(e, 0, 0) : 30u;
-                      e = getenv("SPU_DMA_REPEAT_BACKOFF_MS");
-                      s_backoff_ms = e ? strtoull(e, 0, 0) : 2u; }
-      /* SPU_DMA_REPEAT_LOG=<n>: report the first n repeat episodes per
-       * thread as they end (image, pc, transfer, repeats, duration), and a
-       * per-image total every 4096 episodes. Says what a job is polling and
-       * how long it waits -- the watchdog's back-off is on the critical path
-       * only when such episodes are. Unset: no cost beyond the existing test. */
-      static int64_t s_log = -1;
-      if (s_log < 0) { const char* e = getenv("SPU_DMA_REPEAT_LOG"); s_log = e ? atoll(e) : 0; }
-      if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa) {
-          if (++s_rep >= s_limit) {
-              unsigned long long now = ps3_ms_now();
-              if (!s_since) {
-                  s_since = now;
-                  if (s_log) spu_dma_repeat_log_start(spu);
-              }
-              if (now - s_since >= s_secs * 1000u) {
-                  s_rep = 0; s_since = 0;   /* re-arm: the chain may run this job again */
-                  extern void spu_halt(spu_context*);
-                  fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
-                          "transfers to ea=0x%08X -- halting the SPU\n",
-                          spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, s_limit,
-                          (uint32_t)ea);
-                  fflush(stderr);
-                  spu_halt(spu);
-              }
-              /* A job re-reading a word another agent writes (an RSX label, a
-               * ring-space counter, a peer job's completion flag) is bound by
-               * that write, and a 1 ms sleep per poll lands it up to a
-               * millisecond late -- on the frame's critical path when the
-               * poller is the frame's longest job. Yield for the first
-               * SPU_DMA_REPEAT_BACKOFF_MS (default 2) of an episode, where a
-               * healthy wait ends, and back off 1 ms per repeat after that. */
-              else if (now - s_since < s_backoff_ms) SwitchToThread();
-              else {
-                  static int wake=-1;
-                  int enabled=__atomic_load_n(&wake,__ATOMIC_RELAXED);
-                  if (enabled<0) {
-                      const char* e=getenv("SPU_DMA_POLL_WAKE");
-                      enabled=e && !strcmp(e,"1");
-                      __atomic_store_n(&wake,enabled,__ATOMIC_RELAXED);
-                  }
-                  if (enabled && spu_dma_poll_range(ea,lsa,size,cmd))
-                      (void)spu_dma_poll_wait_hint((uint32_t)ea);
-                  else Sleep(1);
-              }
-          }
-      } else {
-          if (s_log && s_rep >= s_limit) spu_dma_repeat_log_end(spu, s_last_ea, s_last_lsa, s_rep, s_log);
-          s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; s_since = 0;
-      }
-#undef s_last_ea
-#undef s_last_lsa
-#undef s_rep
-#undef s_since
-    }
-
-    /* Mark tag as in-progress */
-    mfc->tag_completed &= ~(1u << tag);
-
-    /* Handle sync/barrier commands */
-    if (cmd == MFC_BARRIER_CMD || cmd == MFC_EIEIO_CMD || cmd == MFC_SYNC_CMD) {
-        /* For synchronous emulation these are no-ops; all prior DMAs
-         * have already completed. */
-        mfc->tag_completed |= (1u << tag);
-        return 0;
-    }
-
-    if(fast_submit && mfc_try_fast_transfer(spu,lsa,ea,size,cmd)) {
-        if(!(spu->list_stall_mask & (1u<<tag)))mfc->tag_completed|=1u<<tag;
-        return 0;
-    }
-
+}
+static MFC_DIAG_COLD void mfc_submit_debug_trace(spu_context* spu,uint32_t lsa,
+    uint64_t ea,uint32_t size,uint32_t cmd,uint32_t tag)
+{
     /* DMA trace for the cri task (image 22): log each transfer's LS/EA/size so we
      * can see the work-fetch GET (func_000040F0) that precedes the branch-to-0 and
      * whether its source EA holds valid work-queue data. Env SPU_DMATRACE_ALL. */
@@ -2019,27 +1925,10 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
         }
     }
 
-    /* Execute the transfer.
-     * List commands (GETL/PUTL...): per CBEA the LIST's local-store address is
-     * carried in MFC_EAL (the PM writes EAL=list, LSA=dest) and each element
-     * supplies the low-32 EA; only EAH carries through. Passing `lsa` as the
-     * list address read list elements from the transfer DESTINATION. */
-    if (mfc_is_list(cmd)) {
-        /* List DMAs are rare, and they skip the per-element trace above, so
-         * they are easy to miss entirely while diagnosing a pipeline that
-         * never fills. Always report the issue: the DESTINATION lsa is the
-         * value the whole transfer hangs on. */
-        { static int _l = 0; if (PS3_LOG_FIRST(_l, 32))
-            fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
-                    "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
-                    spu->image_id, cmd, lsa, (uint32_t)ea & SPU_LS_MASK,
-                    size, size / 8, tag); }
-        rc = mfc_do_list_transfer(spu, (uint32_t)ea & SPU_LS_MASK,
-                                  ea & 0xFFFFFFFF00000000ull, size, cmd);
-    } else {
-        rc = mfc_do_transfer(spu, lsa, ea, size, cmd);
-    }
-
+}
+static MFC_DIAG_COLD void mfc_submit_debug_post(spu_context* spu,uint32_t lsa,
+    uint64_t ea,uint32_t size,uint32_t cmd,int rc)
+{
     /* wwsjob batch-fetch probe: the claim path GETs the batch's command data
      * to LS 0xC00; if this arrives empty/garbage the interrupt handler has
      * nothing to stage and the pipeline idles forever. Dump the first words. */
@@ -2093,6 +1982,156 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
             }
         }
     }
+
+}
+
+static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+{
+    const unsigned diag = mfc_diag_mask();
+    if (diag & MFC_DIAG_SUBMIT_PRE) mfc_diag_submit_pre(spu, cmd);
+    uint32_t lsa  = spu->mfc_lsa;
+    uint64_t ea   = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
+    uint32_t size = spu->mfc_size;
+    uint32_t tag  = spu->mfc_tag & 0x1F;
+    int rc = 0;
+    const int fast_image = mfc_submit_fast_enabled() ? mfc_fast_image() : -1;
+    const int fast_submit=fast_image>=0 &&
+        spu->image_id==fast_image && spu->spurs_job_services &&
+        !spu->policy_mode && !spu->spu_group_id && spu->ls==spu->ls_store &&
+        (cmd==MFC_GET_CMD || cmd==MFC_PUT_CMD) &&
+        ea>=0x10000u && ea<0x10000000ull;
+    const unsigned debug_flags=mfc_submit_debug_flags();
+    if(!fast_submit && ((debug_flags & MFC_SUBMIT_DEBUG_PRE) ||
+                       (diag & MFC_DIAG_SUBMIT_HIST)))
+        mfc_submit_debug_pre(spu,lsa,ea,size,cmd,diag);
+
+
+    /* A job re-issuing the SAME transfer forever is wedged, not slow: nothing
+     * about its state can change if the DMA is all it is doing. This used to
+     * count only REJECTED transfers, so once the EA check started committing
+     * pages on demand the counter never advanced and a spinning job simply hung
+     * the chain walker instead. Count repeats whether or not the transfer
+     * succeeds, and halt at a known pc rather than hanging silently.
+     * The count alone is not enough: polling a value another agent writes is
+     * also the same transfer over and over. God of War: Ascension's EDGE
+     * geometry jobs wait for ring space by re-reading an RSX label until the
+     * GPU catches up, and 256 reads take well under a millisecond, so a
+     * count-only rule halted a healthy job and wedged the frame. Halt only once
+     * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
+     * time. Below that, back off 1 ms per repeat rather than spinning. */
+    /* One thread-local object: every Darwin TLV access is a call, and this
+     * runs on every MFC command. */
+    { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
+#define s_last_ea  t_rep.last_ea
+#define s_last_lsa t_rep.last_lsa
+#define s_rep      t_rep.rep
+#define s_since    t_rep.since
+      static uint32_t s_limit = 0; static unsigned long long s_secs, s_backoff_ms;
+      extern unsigned long long ps3_ms_now(void);
+      if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
+                      s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
+                      e = getenv("SPU_DMA_REPEAT_SECS");
+                      s_secs = e ? strtoull(e, 0, 0) : 30u;
+                      e = getenv("SPU_DMA_REPEAT_BACKOFF_MS");
+                      s_backoff_ms = e ? strtoull(e, 0, 0) : 2u; }
+      /* SPU_DMA_REPEAT_LOG=<n>: report the first n repeat episodes per
+       * thread as they end (image, pc, transfer, repeats, duration), and a
+       * per-image total every 4096 episodes. Says what a job is polling and
+       * how long it waits -- the watchdog's back-off is on the critical path
+       * only when such episodes are. Unset: no cost beyond the existing test. */
+      static int64_t s_log = -1;
+      if (s_log < 0) { const char* e = getenv("SPU_DMA_REPEAT_LOG"); s_log = e ? atoll(e) : 0; }
+      if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa) {
+          if (++s_rep >= s_limit) {
+              unsigned long long now = ps3_ms_now();
+              if (!s_since) {
+                  s_since = now;
+                  if (s_log) spu_dma_repeat_log_start(spu);
+              }
+              if (now - s_since >= s_secs * 1000u) {
+                  s_rep = 0; s_since = 0;   /* re-arm: the chain may run this job again */
+                  extern void spu_halt(spu_context*);
+                  fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
+                          "transfers to ea=0x%08X -- halting the SPU\n",
+                          spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, s_limit,
+                          (uint32_t)ea);
+                  fflush(stderr);
+                  spu_halt(spu);
+              }
+              /* A job re-reading a word another agent writes (an RSX label, a
+               * ring-space counter, a peer job's completion flag) is bound by
+               * that write, and a 1 ms sleep per poll lands it up to a
+               * millisecond late -- on the frame's critical path when the
+               * poller is the frame's longest job. Yield for the first
+               * SPU_DMA_REPEAT_BACKOFF_MS (default 2) of an episode, where a
+               * healthy wait ends, and back off 1 ms per repeat after that. */
+              else if (now - s_since < s_backoff_ms) SwitchToThread();
+              else {
+                  static int wake=-1;
+                  int enabled=__atomic_load_n(&wake,__ATOMIC_RELAXED);
+                  if (enabled<0) {
+                      const char* e=getenv("SPU_DMA_POLL_WAKE");
+                      enabled=e && !strcmp(e,"1");
+                      __atomic_store_n(&wake,enabled,__ATOMIC_RELAXED);
+                  }
+                  if (enabled && spu_dma_poll_range(ea,lsa,size,cmd))
+                      (void)spu_dma_poll_wait_hint((uint32_t)ea);
+                  else Sleep(1);
+              }
+          }
+      } else {
+          if (s_log && s_rep >= s_limit) spu_dma_repeat_log_end(spu, s_last_ea, s_last_lsa, s_rep, s_log);
+          s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; s_since = 0;
+      }
+#undef s_last_ea
+#undef s_last_lsa
+#undef s_rep
+#undef s_since
+    }
+
+    /* Mark tag as in-progress */
+    mfc->tag_completed &= ~(1u << tag);
+
+    /* Handle sync/barrier commands */
+    if (cmd == MFC_BARRIER_CMD || cmd == MFC_EIEIO_CMD || cmd == MFC_SYNC_CMD) {
+        /* For synchronous emulation these are no-ops; all prior DMAs
+         * have already completed. */
+        mfc->tag_completed |= (1u << tag);
+        return 0;
+    }
+
+    if(fast_submit && mfc_try_fast_transfer(spu,lsa,ea,size,cmd)) {
+        if(!(spu->list_stall_mask & (1u<<tag)))mfc->tag_completed|=1u<<tag;
+        return 0;
+    }
+
+    if ((debug_flags & MFC_SUBMIT_DEBUG_TRACE) || spu->policy_mode)
+        mfc_submit_debug_trace(spu,lsa,ea,size,cmd,tag);
+
+    /* Execute the transfer.
+     * List commands (GETL/PUTL...): per CBEA the LIST's local-store address is
+     * carried in MFC_EAL (the PM writes EAL=list, LSA=dest) and each element
+     * supplies the low-32 EA; only EAH carries through. Passing `lsa` as the
+     * list address read list elements from the transfer DESTINATION. */
+    if (mfc_is_list(cmd)) {
+        /* List DMAs are rare, and they skip the per-element trace above, so
+         * they are easy to miss entirely while diagnosing a pipeline that
+         * never fills. Always report the issue: the DESTINATION lsa is the
+         * value the whole transfer hangs on. */
+        { static int _l = 0; if (PS3_LOG_FIRST(_l, 32))
+            fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
+                    "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
+                    spu->image_id, cmd, lsa, (uint32_t)ea & SPU_LS_MASK,
+                    size, size / 8, tag); }
+        rc = mfc_do_list_transfer(spu, (uint32_t)ea & SPU_LS_MASK,
+                                  ea & 0xFFFFFFFF00000000ull, size, cmd);
+    } else {
+        rc = mfc_do_transfer(spu, lsa, ea, size, cmd);
+    }
+
+    if ((debug_flags & MFC_SUBMIT_DEBUG_TRACE) ||
+        (spu->image_id==2 && lsa==0xC00u && cmd==0x40u && rc==0))
+        mfc_submit_debug_post(spu,lsa,ea,size,cmd,rc);
 
     /* Mark tag as completed -- EXCEPT a list parked at a stall-and-notify
      * element: its tag group stays incomplete until MFC_WrListStallAck resumes

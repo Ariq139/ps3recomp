@@ -13,6 +13,8 @@ typedef struct {
     rsx_raw_vertex_plan plan;
     u8* snapshot;
     u32 capacity, offset, index_count;
+    const u8* guest_identity;
+    u64 watch_epoch[16];
     int valid;
 } rsx_raw_upload_entry;
 typedef struct {
@@ -20,6 +22,12 @@ typedef struct {
     u8 next[RSX_RAW_UPLOAD_CACHE_MAX_SLOTS / 2u];
     u64 secondary_hits;
     u32 slots;
+    /* Optional exact page-generation contract. A shared failure latch
+     * disables trust across every submission slot for this backend. */
+    u64 (*watch_arm)(const u8*,u32);
+    int (*watch_clean)(const u8*,u32,u64);
+    int* watch_failed;
+    u64 watch_checks, watch_hits, watch_audits;
 } rsx_raw_upload_cache;
 
 static inline u32 rsx_raw_upload_slots(const rsx_raw_upload_cache* cache)
@@ -75,7 +83,8 @@ static inline void rsx_raw_upload_write_packet(const rsx_raw_vertex_plan* plan,
                bytes - plan->bytes - index_count * 4u);
 }
 
-static inline int rsx_raw_upload_match(const rsx_raw_upload_entry* entry,
+static inline int rsx_raw_upload_match_tracked(rsx_raw_upload_cache* cache,
+    const rsx_raw_upload_entry* entry,
     const rsx_raw_vertex_plan* plan, const u32* vertices, const u32* indices,
     u32 index_count, const u8* guest)
 {
@@ -84,27 +93,58 @@ static inline int rsx_raw_upload_match(const rsx_raw_upload_entry* entry,
         memcmp(entry->snapshot + RSX_RAW_VERTEX_HEADER_BYTES, vertices, plan->header[1] * 4u) ||
         (index_count && memcmp(entry->snapshot + plan->bytes, indices, index_count * 4u)))
         return 0;
+    const int tracking = cache && cache->watch_clean && cache->watch_failed &&
+        !*cache->watch_failed && entry->guest_identity == guest;
     for (u32 i = 0; i < plan->range_count; ++i) {
         const rsx_raw_vertex_range* r = &plan->ranges[i];
-        if (memcmp(entry->snapshot + r->destination, guest + r->source, r->size)) return 0;
+        const u8* source = guest + r->source;
+        const int clean = tracking && entry->watch_epoch[i] &&
+            cache->watch_clean(source, r->size, entry->watch_epoch[i]);
+        if (clean) {
+            if ((cache->watch_checks++ & 15u) != 0) {
+                ++cache->watch_hits;
+                continue;
+            }
+            ++cache->watch_audits;
+        }
+        if (memcmp(entry->snapshot + r->destination, source, r->size)) {
+            if (clean && cache->watch_clean(source, r->size, entry->watch_epoch[i]))
+                *cache->watch_failed = 1;
+            return 0;
+        }
     }
     return 1;
+}
+
+static inline int rsx_raw_upload_match(const rsx_raw_upload_entry* entry,
+    const rsx_raw_vertex_plan* plan, const u32* vertices, const u32* indices,
+    u32 index_count, const u8* guest)
+{
+    return rsx_raw_upload_match_tracked(NULL,entry,plan,vertices,indices,index_count,guest);
 }
 
 /* A prior packet may be retained only at the current monotonic allocation
  * cursor: earlier writes cannot overlap it and the caller will reserve its
  * entire range just as for a fresh upload. No gaps, new GPU buffers or reads
  * from write-combined upload memory. Current hits consume no new space. */
-static inline int rsx_raw_upload_try_hit(rsx_raw_upload_entry* e,
+static inline int rsx_raw_upload_try_hit_tracked(rsx_raw_upload_cache* cache,
+    rsx_raw_upload_entry* e,
     const rsx_raw_vertex_plan* plan, const u32* vertices, const u32* indices,
     u32 index_count, const u8* guest, u32 offset, u32* reused_offset)
 {
     if (e->valid == RSX_RAW_UPLOAD_PRIOR && e->offset != offset) return 0;
-    if (!rsx_raw_upload_match(e, plan, vertices, indices, index_count, guest)) return 0;
+    if (!rsx_raw_upload_match_tracked(cache, e, plan, vertices, indices, index_count, guest)) return 0;
     const int hit = e->valid;
     e->valid = RSX_RAW_UPLOAD_CURRENT;
     *reused_offset = e->offset;
     return hit;
+}
+
+static inline int rsx_raw_upload_try_hit(rsx_raw_upload_entry* e,
+    const rsx_raw_vertex_plan* plan, const u32* vertices, const u32* indices,
+    u32 index_count, const u8* guest, u32 offset, u32* reused_offset)
+{
+    return rsx_raw_upload_try_hit_tracked(NULL,e,plan,vertices,indices,index_count,guest,offset,reused_offset);
 }
 
 static inline u32 rsx_raw_upload_hash(const rsx_raw_vertex_plan* plan, u32 index_count)
@@ -152,10 +192,10 @@ static inline int rsx_raw_upload_reuse_mode(rsx_raw_upload_cache* cache,
         set = rsx_raw_upload_set_count(hash, slots);
         const u32 lru = set * 2u + cache->next[set];
         const u32 mru = lru ^ 1u;
-        int hit = rsx_raw_upload_try_hit(&cache->entries[mru], plan, vertices, indices,
+        int hit = rsx_raw_upload_try_hit_tracked(cache, &cache->entries[mru], plan, vertices, indices,
             index_count, guest, offset, reused_offset);
         if (hit) return hit;
-        hit = rsx_raw_upload_try_hit(&cache->entries[lru], plan, vertices, indices,
+        hit = rsx_raw_upload_try_hit_tracked(cache, &cache->entries[lru], plan, vertices, indices,
             index_count, guest, offset, reused_offset);
         if (hit) {
             cache->next[set] ^= 1u;
@@ -164,7 +204,7 @@ static inline int rsx_raw_upload_reuse_mode(rsx_raw_upload_cache* cache,
         }
         slot = !cache->entries[mru].valid ? mru : lru;
     } else {
-        const int hit = rsx_raw_upload_try_hit(&cache->entries[slot], plan, vertices, indices,
+        const int hit = rsx_raw_upload_try_hit_tracked(cache, &cache->entries[slot], plan, vertices, indices,
             index_count, guest, offset, reused_offset);
         if (hit) return hit;
     }
@@ -180,7 +220,26 @@ static inline int rsx_raw_upload_reuse_mode(rsx_raw_upload_cache* cache,
         }
         entry->snapshot = snapshot; entry->capacity = bytes;
     }
+    const int watching = cache->watch_arm && cache->watch_clean &&
+        cache->watch_failed && !*cache->watch_failed;
+    entry->guest_identity = watching ? guest : NULL;
+    if (watching) {
+        memset(entry->watch_epoch,0,sizeof(entry->watch_epoch));
+        for (u32 i=0;i<plan->range_count;++i) {
+            const rsx_raw_vertex_range* r=&plan->ranges[i];
+            if (r->size>=4096u)
+                entry->watch_epoch[i]=cache->watch_arm(guest+r->source,r->size);
+        }
+    }
     rsx_raw_upload_write_packet(plan, vertices, indices, index_count, guest, entry->snapshot, bytes);
+    if (watching) {
+        for (u32 i=0;i<plan->range_count;++i) {
+            const rsx_raw_vertex_range* r=&plan->ranges[i];
+            if (entry->watch_epoch[i] &&
+                !cache->watch_clean(guest+r->source,r->size,entry->watch_epoch[i]))
+                entry->watch_epoch[i]=0;
+        }
+    }
     memcpy(destination, entry->snapshot, bytes);
     entry->plan = *plan; entry->offset = offset;
     entry->index_count = index_count; entry->valid = RSX_RAW_UPLOAD_CURRENT;

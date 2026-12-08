@@ -494,27 +494,54 @@ static inline void audio_mix_stereo_constant(float* dst, const float* src,
 
 
 #if AUDIO_MIX_SSE2
-/* Only stable-gain blocks whose existing mixer has a SIMD path. Copy and
- * consume in the original port order under the mutex, then mix private
- * snapshots in the same order without holding a port pointer or lifetime.
- * Unsupported/ramping/diagnostic ports retain the original locked path. */
+/* Ramping snapshot arithmetic mirrors the scalar mixer: no reassociation,
+ * no changed port accumulation order, and no access to a released port. */
+static void audio_mix_snapshot_ramp(float* dst,const float* src,const float* gains,u32 nch)
+{
+    for (u32 i=0;i<CELL_AUDIO_BLOCK_SAMPLES;++i) {
+        const float level=gains[i];
+        float left=ld_be_f32(&src[i*nch])*level;
+        float right=ld_be_f32(&src[i*nch+1])*level;
+        if (nch==8) {
+            float center=ld_be_f32(&src[i*8+2])*level*0.707f;
+            float lfe=ld_be_f32(&src[i*8+3])*level*0.5f;
+            float rl=ld_be_f32(&src[i*8+4])*level*0.5f;
+            float rr=ld_be_f32(&src[i*8+5])*level*0.5f;
+            float sl=ld_be_f32(&src[i*8+6])*level*0.3f;
+            float sr=ld_be_f32(&src[i*8+7])*level*0.3f;
+            left+=center+lfe+rl+sl;
+            right+=center+lfe+rr+sr;
+        }
+        dst[i*2]+=left;dst[i*2+1]+=right;
+    }
+}
+/* Copy and consume in the original port order under the mutex, then mix
+ * private snapshots in the same order without retaining port pointers.
+ * Ramp progression stays under the lock. Unsupported/diagnostic ports
+ * retain the original locked mixer. */
 static int audio_mix_snapshot_locked(void)
 {
-    static int mode=-1;
-    if(mode<0){const char* e=getenv("AUDIO_MIX_SNAPSHOT");
-        mode=e && !strcmp(e,"1") && !getenv("AUDIO_RATE") && !getenv("AUDIO_PEAK");}
+    static int mode=-1,surround,ramp;
+    if(mode<0){
+        const char* e=getenv("AUDIO_MIX_SNAPSHOT");
+        mode=e && !strcmp(e,"1") && !getenv("AUDIO_RATE") && !getenv("AUDIO_PEAK");
+        e=getenv("AUDIO_SURROUND_SIMD");
+        surround=e && !strcmp(e,"1");
+        e=getenv("AUDIO_MIX_SNAPSHOT_RAMP");
+        ramp=e && !strcmp(e,"1");
+    }
     if(!mode)return 0;
-    const char* surround_env=getenv("AUDIO_SURROUND_SIMD");
-    const int surround=surround_env && !strcmp(surround_env,"1");
     for(unsigned p=0;p<CELL_AUDIO_PORT_MAX;++p) {
         const AudioPortSlot* port=&s_ports[p];
         if(!port->in_use || !port->buffer)continue;
-        if(!port->running || port->level_remaining || !port->param.nBlock ||
+        if(!port->running || (port->level_remaining && !ramp) || !port->param.nBlock ||
             (port->param.nChannel!=2 && !(surround && port->param.nChannel==8)))return 0;
     }
     /* Mixer thread is the sole owner; producers never see these copies. */
     static float blocks[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES*8];
+    static float ramp_gains[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES];
     u32 channels[CELL_AUDIO_PORT_MAX]={0};
+    u8 ramped[CELL_AUDIO_PORT_MAX]={0};
     float gains[CELL_AUDIO_PORT_MAX];
     for(unsigned p=0;p<CELL_AUDIO_PORT_MAX;++p) {
         AudioPortSlot* port=&s_ports[p];
@@ -525,13 +552,27 @@ static int audio_mix_snapshot_locked(void)
         const size_t bytes=CELL_AUDIO_BLOCK_SAMPLES*nch*sizeof(float);
         memcpy(blocks[p],src,bytes);
         channels[p]=nch;gains[p]=port->level_current;
+        if (port->level_remaining) {
+            ramped[p]=1;
+            for (u32 i=0;i<CELL_AUDIO_BLOCK_SAMPLES;++i) {
+                if (port->level_remaining) {
+                    port->level_current+=port->level_step;
+                    if (--port->level_remaining==0)port->level_current=port->param.level;
+                }
+                float level=port->level_current;
+                if (!isfinite(level) || level<0.0f)level=0.0f;
+                if (level>1.0f)level=1.0f;
+                ramp_gains[p][i]=level;
+            }
+        }
         memset(src,0,bytes);
         ++port->read_index;
         if(port->read_idx_addr)vm_write64((u32)port->read_idx_addr,port->read_index%nblock);
     }
     mutex_unlock(&s_audio_mutex);
     for(unsigned p=0;p<CELL_AUDIO_PORT_MAX;++p) {
-        if(channels[p]==2)audio_mix_stereo_constant(s_mix_buffer,blocks[p],CELL_AUDIO_BLOCK_SAMPLES,gains[p]);
+        if(ramped[p])audio_mix_snapshot_ramp(s_mix_buffer,blocks[p],ramp_gains[p],channels[p]);
+        else if(channels[p]==2)audio_mix_stereo_constant(s_mix_buffer,blocks[p],CELL_AUDIO_BLOCK_SAMPLES,gains[p]);
         else if(channels[p]==8)audio_mix_surround_constant(s_mix_buffer,blocks[p],CELL_AUDIO_BLOCK_SAMPLES,gains[p]);
     }
     return 1;
