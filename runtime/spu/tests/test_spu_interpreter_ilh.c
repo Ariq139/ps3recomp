@@ -42,7 +42,25 @@ static int run(const char* name, uint32_t opcode, uint32_t want, u128 lifted) {
            ctx.gpr[80]._u32[3], want, ok ? "PASS" : "FAIL");
     return !ok;
 }
+/* Long pure blocks exercise cached decoding, the 64-instruction scheduler
+ * boundary, and revalidation when a live instruction changes. */
+static void test_pure_blocks(void)
+{
+    for(unsigned trial=0;trial<3;++trial){
+        spu_context_init(&ctx,0);
+        ctx.image_id=-1;ctx.spurs_job_services=1;
+        const uint32_t initial=5u+trial;
+        be32(ctx.ls+0x100,0x40800002u|(initial<<7)); /* il r2,initial */
+        for(unsigned i=0;i<70;++i)
+            be32(ctx.ls+0x104+4*i,0x1c004102u); /* ai r2,r2,1 */
+        be32(ctx.ls+0x104+4*70,0);
+        spu_interp_run(&ctx,0x100);
+        assert(ctx.status==SPU_STATUS_STOPPED_BY_STOP && ctx.pc==0x100+72u*4u);
+        for(unsigned i=0;i<4;++i) assert(ctx.gpr[2]._u32[i]==initial+70u);
+    }
+}
 int main(void) {
+    test_pure_blocks();
     static const struct { uint16_t imm; uint32_t ilh, il, ilhu; } cases[] = {
         {0x0000, 0x00000000, 0x00000000, 0x00000000},
         {0x0001, 0x00010001, 0x00000001, 0x00010000},

@@ -20,3 +20,8 @@ with tempfile.TemporaryDirectory(prefix='spu-ilh-') as tmp:
                         str(spu/'tests'/f'{name}.c'), str(spu/'spu_interp.c'),
                         '-lm', '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=5, env=env, cwd=tmp)
+        if name == 'test_spu_interpreter_ilh':
+            for pure in ('0', '1'):
+                block_env = dict(env, SPU_INTERP_BLOCK_CACHE='1',
+                                 SPU_INTERP_PURE_BLOCKS=pure, SPU_INTERP_SPARSE_PC='1')
+                subprocess.run([str(binary)], check=True, timeout=5, env=block_env, cwd=tmp)

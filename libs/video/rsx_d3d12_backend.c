@@ -922,6 +922,7 @@ static u64    s_perf_nverts = 0;
 static u64    s_perf_vtx_pool_items = 0, s_perf_vtx_expanded_primitives = 0;
 static rsx_raw_upload_cache s_raw_upload_cache[FRAME_COUNT];
 static int s_raw_upload_persistent;
+static int s_raw_watch_failed;
 static u64 s_perf_raw_prior_hits;
 static rsx_raw_upload_cache* d3d12_raw_cache(void)
 {
@@ -10733,11 +10734,14 @@ static void render_frame(void)
         fprintf(stderr, "[PERF-GPUFETCH] %u draws | %llu raw bytes | %llu upload bytes saved\n",
                 s_perf_raw_draws, (unsigned long long)s_perf_raw_bytes,
                 (unsigned long long)s_perf_raw_saved);
-        u64 secondary_hits = 0, snapshot_bytes = 0;
+        u64 secondary_hits = 0, snapshot_bytes = 0, raw_watch_hits = 0, raw_watch_audits = 0;
         for (u32 i = 0; i < FRAME_COUNT; ++i) {
             secondary_hits += s_raw_upload_cache[i].secondary_hits;
             s_raw_upload_cache[i].secondary_hits = 0;
             snapshot_bytes += rsx_raw_upload_snapshot_bytes(&s_raw_upload_cache[i]);
+            raw_watch_hits += s_raw_upload_cache[i].watch_hits;
+            raw_watch_audits += s_raw_upload_cache[i].watch_audits;
+            s_raw_upload_cache[i].watch_hits = s_raw_upload_cache[i].watch_audits = 0;
         }
         fprintf(stderr, "[PERF-RAWREUSE] %u reused packets | %u indexed draws | %llu second-way hits\n",
                 s_perf_raw_reused, s_perf_raw_indexed, (unsigned long long)secondary_hits);
@@ -10746,6 +10750,8 @@ static void render_frame(void)
         fprintf(stderr, "[PERF-RAW-PERSISTENT] %llu prior-submission hits | enabled %d\n",
                 (unsigned long long)s_perf_raw_prior_hits, s_raw_upload_persistent);
         s_perf_raw_prior_hits = 0;
+        fprintf(stderr, "[PERF-RAWWATCH] %llu skipped range comparisons | %llu audits | failed %d\n",
+            (unsigned long long)raw_watch_hits, (unsigned long long)raw_watch_audits, s_raw_watch_failed);
         fprintf(stderr, "[PERF-RAWPLAN] %llu hits / %llu eligible attempts\n",
                 (unsigned long long)s_perf_raw_plan_hits,
                 (unsigned long long)s_perf_raw_plan_attempts);
@@ -13685,6 +13691,19 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     for (u32 i = 1; i < FRAME_COUNT; ++i) {
         if (s_raw_upload_persistent) rsx_raw_upload_configure(&s_raw_upload_cache[i], raw_slots);
         else rsx_raw_upload_destroy(&s_raw_upload_cache[i]);
+    }
+    const char* raw_watch = getenv("RSX_RAW_UPLOAD_WATCH");
+    const char* vm_watch = getenv("PS3RECOMP_VM_WRITE_WATCH");
+    s_raw_watch_failed=0;
+    const int raw_watch_on = raw_watch && !strcmp(raw_watch,"1") &&
+        vm_watch && !strcmp(vm_watch,"1") && !getenv("VP_TESTTRI") && vm_watch_enable();
+    for (u32 i=0;i<FRAME_COUNT;++i) {
+        const int on=raw_watch_on && (!i || s_raw_upload_persistent);
+        s_raw_upload_cache[i].watch_arm=on?d3d12_fp_watch_arm:NULL;
+        s_raw_upload_cache[i].watch_clean=on?d3d12_fp_watch_clean:NULL;
+        s_raw_upload_cache[i].watch_failed=on?&s_raw_watch_failed:NULL;
+        s_raw_upload_cache[i].watch_checks=0;
+        s_raw_upload_cache[i].watch_hits=s_raw_upload_cache[i].watch_audits=0;
     }
     const char* srv_sparse_reset = ps3_opt_env("RSX_D3D12_SRV_SPARSE_RESET");
     const char* srv_table_index = ps3_opt_env("RSX_D3D12_SRV_TABLE_INDEX");

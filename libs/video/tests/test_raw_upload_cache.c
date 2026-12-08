@@ -2,8 +2,39 @@
 #include <assert.h>
 #include <stdio.h>
 static u32 resolve(int local, u32 offset) { (void)local; return offset; }
+static u64 epoch=1;
+static u64 arm(const u8* p,u32 bytes){(void)p;(void)bytes;return epoch;}
+static int clean(const u8* p,u32 bytes,u64 e){(void)p;(void)bytes;return e==epoch;}
+static void test_watch(void)
+{
+    static rsx_raw_upload_cache c;
+    static u8 guest[8192], out[8192];
+    u32 ids[1]={0}, offset=0;
+    rsx_raw_vertex_plan p={0};
+    p.header[1]=1;
+    p.range_count=1;
+    p.ranges[0]=(rsx_raw_vertex_range){0,4096,RSX_RAW_VERTEX_HEADER_BYTES+4};
+    p.bytes=p.ranges[0].destination+p.ranges[0].size;
+    int failed=0;
+    c.watch_arm=arm;c.watch_clean=clean;c.watch_failed=&failed;
+    assert(!rsx_raw_upload_reuse(&c,&p,ids,NULL,0,guest,0,out,&offset));
+    for(unsigned i=0;i<16;++i) assert(rsx_raw_upload_reuse(&c,&p,ids,NULL,0,guest,32,out,&offset));
+    assert(c.watch_audits==1 && c.watch_hits==15 && !failed);
+    ++epoch;guest[0]=77;
+    assert(!rsx_raw_upload_reuse(&c,&p,ids,NULL,0,guest,64,out,&offset));
+    assert(out[p.ranges[0].destination]==77 && !failed);
+    /* Deliberately lying watch on the next periodic audit must latch off. */
+    guest[0]=88;c.watch_checks=16;
+    assert(!rsx_raw_upload_reuse(&c,&p,ids,NULL,0,guest,128,out,&offset));
+    assert(failed && out[p.ranges[0].destination]==88);
+    guest[0]=99;
+    assert(!rsx_raw_upload_reuse(&c,&p,ids,NULL,0,guest,256,out,&offset));
+    assert(out[p.ranges[0].destination]==99);
+    rsx_raw_upload_destroy(&c);
+}
 int main(void)
 {
+    test_watch();
     rsx_raw_upload_cache cache = {0};
     rsx_state state = {0};
     u8 guest[16384], output[16384], expected[16384];
