@@ -140,21 +140,24 @@ static BOOL CALLBACK ps3_host_balance_init(PINIT_ONCE once,PVOID param,PVOID* co
     if(budget&&!strcmp(budget,"0"))s->budget_enabled=1;
     else if(ps3_host_parse_positive(budget,64,&cap))s->budget_enabled=1;
     s->cap=(unsigned)cap;
+    DWORD_PTR process=0,system=0;
+    typedef BOOL (WINAPI *cpu_sets_fn)(PSYSTEM_CPU_SET_INFORMATION,ULONG,PULONG,HANDLE,ULONG);
+    cpu_sets_fn query=NULL;
+    ULONG bytes=0,got=0;
+    unsigned char* raw=NULL;
+    unsigned off=0;
     if(!s->mode&&!automatic)return TRUE;
     if(GetActiveProcessorGroupCount()!=1)goto unavailable;
-    DWORD_PTR process=0,system=0;
     if(!GetProcessAffinityMask(GetCurrentProcess(),&process,&system))goto unavailable;
     /* Load dynamically so older Windows builds retain the OS path. */
-    typedef BOOL (WINAPI *cpu_sets_fn)(PSYSTEM_CPU_SET_INFORMATION,ULONG,PULONG,HANDLE,ULONG);
-    cpu_sets_fn query=(cpu_sets_fn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"GetSystemCpuSetInformation");
+    query=(cpu_sets_fn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"GetSystemCpuSetInformation");
     if(!query)goto unavailable;
-    ULONG bytes=0;query(NULL,0,&bytes,GetCurrentProcess(),0);
+    query(NULL,0,&bytes,GetCurrentProcess(),0);
     if(!bytes||bytes>1024u*1024u)goto unavailable;
-    unsigned char* raw=(unsigned char*)malloc(bytes);
+    raw=(unsigned char*)malloc(bytes);
     if(!raw)goto unavailable;
-    ULONG got=bytes;
+    got=bytes;
     if(!query((PSYSTEM_CPU_SET_INFORMATION)raw,bytes,&got,GetCurrentProcess(),0)||got>bytes){free(raw);goto unavailable;}
-    unsigned off=0;
     while(off<got){
         PSYSTEM_CPU_SET_INFORMATION v=(PSYSTEM_CPU_SET_INFORMATION)(raw+off);
         if(got-off<8||v->Size<8||v->Size>got-off){s->count=0;break;}
@@ -228,6 +231,12 @@ static inline void ps3_host_balance_place(const char* name)
 }
 /* Try only: caller must be able to execute serially or defer speculative
  * work. Mandatory JQ jobs and persistent SPU/PPU tasks are never gated. */
+static inline unsigned ps3_host_budget_limit(unsigned requested)
+{
+    ps3_host_balance_ensure();
+    const ps3_host_balance_state* s=&g_ps3_host_balance;
+    return s->budget_enabled&&s->cap<requested?s->cap:requested;
+}
 static inline unsigned ps3_host_budget_take(unsigned requested)
 {
     ps3_host_balance_state* s=&g_ps3_host_balance;
@@ -253,6 +262,7 @@ static inline void ps3_host_budget_release(unsigned count)
 #else
 static inline void ps3_host_balance_ensure(void){}
 static inline void ps3_host_balance_place(const char* role){(void)role;}
+static inline unsigned ps3_host_budget_limit(unsigned n){return n;}
 static inline unsigned ps3_host_budget_take(unsigned n){return n;}
 static inline void ps3_host_budget_release(unsigned n){(void)n;}
 #endif

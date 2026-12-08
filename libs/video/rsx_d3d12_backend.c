@@ -83,6 +83,7 @@ static const GUID s_iid_d3d12_pipeline_library =
 #include "rsx_d3d12_device.h"
 #include "rsx_d3d12_shadow_border.h"
 #include "ps3emu/ps3_ftrace.h"
+#include "ps3emu/ps3_host_sched.h"
 
 /* Link libraries */
 #pragma comment(lib, "d3d12.lib")
@@ -2753,6 +2754,7 @@ static void d3d12_base_pso_one(d3d12_base_pso_batch* b,unsigned i)
 }
 static DWORD WINAPI d3d12_base_pso_worker(LPVOID arg)
 {
+    ps3_host_sched_apply("SHADER",-1);
     d3d12_base_pso_batch* b=(d3d12_base_pso_batch*)arg;
     d3d12_base_pso_one(b,1);d3d12_base_pso_one(b,3);return 0;
 }
@@ -2768,11 +2770,13 @@ static HRESULT d3d12_build_base_variants(const D3D12_GRAPHICS_PIPELINE_STATE_DES
         b.desc[i].NumRenderTargets=(i&2u)?0:1;
     }
     HANDLE thread=NULL;
-    if(d3d12_parallel_compile_enabled())thread=CreateThread(NULL,0,d3d12_base_pso_worker,&b,0,NULL);
+    unsigned token=d3d12_parallel_compile_enabled()?ps3_host_budget_take(1):0;
+    if(token)thread=CreateThread(NULL,0,d3d12_base_pso_worker,&b,0,NULL);
     if(thread){
         d3d12_base_pso_one(&b,0);d3d12_base_pso_one(&b,2);
         WaitForSingleObject(thread,INFINITE);CloseHandle(thread);
     }else for(unsigned i=0;i<4;++i)d3d12_base_pso_one(&b,i);
+    ps3_host_budget_release(token);
     *main=b.out[0];*z16=b.out[1];*no_rt=b.out[2];*no_rt_z16=b.out[3];
     return b.result[0];
 }
@@ -4720,6 +4724,11 @@ static DWORD WINAPI d3d12_compile_worker(LPVOID opaque)
     r->hr=D3DCompile(r->source,r->size,r->name,NULL,NULL,"main",r->target,0,0,&r->blob,&r->errors);
     return 0;
 }
+static DWORD WINAPI d3d12_compile_helper(LPVOID opaque)
+{
+    ps3_host_sched_apply("SHADER",-1);
+    return d3d12_compile_worker(opaque);
+}
 static void d3d12_compile_pair(d3d12_compile_request* a,d3d12_compile_request* b)
 {
     d3d12_compile_request* req[2]={a,b};
@@ -4731,12 +4740,14 @@ static void d3d12_compile_pair(d3d12_compile_request* a,d3d12_compile_request* b
         else {++s_perf_disk_shader_misses;r->miss=1;}
     }
     HANDLE thread=NULL;
-    if(a->miss && b->miss)thread=CreateThread(NULL,0,d3d12_compile_worker,b,0,NULL);
+    unsigned token=(a->miss&&b->miss)?ps3_host_budget_take(1):0;
+    if(token)thread=CreateThread(NULL,0,d3d12_compile_helper,b,0,NULL);
     if(a->miss)d3d12_compile_worker(a);
     if(b->miss) {
         if(thread){WaitForSingleObject(thread,INFINITE);CloseHandle(thread);}
         else d3d12_compile_worker(b);
     }
+    ps3_host_budget_release(token);
     for(unsigned i=0;i<2;++i) {
         d3d12_compile_request* r=req[i];
         if(r->miss && SUCCEEDED(r->hr) && r->blob)
@@ -5024,9 +5035,73 @@ static u64 d3d12_fp_ps_source_hash(const char* source, u32 size)
 static d3d12_compile_request s_fp_warm[D3D12_FP_WARM_LIMIT];
 static unsigned s_fp_warm_count,s_fp_warm_skip;
 static int s_fp_warm_collect;
-
+/* Immutable per-batch source packets. Only the renderer reads/publishes
+ * cache entries. A speculative helper claims each packet once; the owner
+ * can claim an unstarted demanded packet itself rather than wait in FIFO
+ * order. The only unavoidable join is for a compiler already executing. */
+static HANDLE s_fp_async_worker;
+static volatile LONG s_fp_async_state[D3D12_FP_WARM_LIMIT];
+enum { FP_ASYNC_QUEUED=1,FP_ASYNC_RUNNING=2,FP_ASYNC_DONE=3,FP_ASYNC_CANCELLED=4 };
+static int d3d12_fp_async_enabled(void)
+{
+    static int mode=-1;
+    if(mode<0){const char* e=getenv("RSX_D3D12_FP_ASYNC_PREWARM");mode=e&&!strcmp(e,"1");}
+    return mode;
+}
+static void d3d12_fp_async_one(unsigned i)
+{
+    d3d12_compile_worker(&s_fp_warm[i]);
+    InterlockedExchange(&s_fp_async_state[i],FP_ASYNC_DONE);
+    WakeByAddressAll((void*)&s_fp_async_state[i]);
+}
+static DWORD WINAPI d3d12_fp_async_main(LPVOID unused)
+{
+    (void)unused;
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+    ps3_host_sched_apply("SHADER",-1);
+    for(unsigned i=0;i<s_fp_warm_count;i++)
+        if(InterlockedCompareExchange(&s_fp_async_state[i],FP_ASYNC_RUNNING,FP_ASYNC_QUEUED)==FP_ASYNC_QUEUED)
+            d3d12_fp_async_one(i);
+    ps3_host_budget_release(1);
+    return 0;
+}
+static void d3d12_fp_async_join(void)
+{
+    if(!s_fp_async_worker)return;
+    for(unsigned i=0;i<s_fp_warm_count;i++)
+        InterlockedCompareExchange(&s_fp_async_state[i],FP_ASYNC_CANCELLED,FP_ASYNC_QUEUED);
+    WaitForSingleObject(s_fp_async_worker,INFINITE);
+    CloseHandle(s_fp_async_worker);s_fp_async_worker=NULL;
+}
+static int d3d12_fp_async_start(void)
+{
+    if(!d3d12_fp_async_enabled()||!s_fp_warm_count||!ps3_host_budget_take(1))return 0;
+    unsigned pending=0;
+    for(unsigned i=0;i<s_fp_warm_count;i++){
+        d3d12_compile_request* w=&s_fp_warm[i];
+        w->hr=S_OK;w->blob=w->errors=NULL;w->miss=0;
+        if(d3d12_shader_cache_read(w->source,w->size,w->name,"main",w->target,0,0,&w->blob)){
+            ++s_perf_disk_shader_hits;++s_perf_fp_warm_ready;
+            s_fp_async_state[i]=FP_ASYNC_DONE;
+        }else{
+            ++s_perf_disk_shader_misses;w->miss=1;
+            s_fp_async_state[i]=FP_ASYNC_QUEUED;++pending;
+        }
+    }
+    if(!pending){ps3_host_budget_release(1);return 1;}
+    s_fp_async_worker=CreateThread(NULL,0,d3d12_fp_async_main,NULL,0,NULL);
+    if(!s_fp_async_worker){
+        ps3_host_budget_release(1);
+        /* Demanded misses use the ordinary on-demand compiler. No published
+         * source or object is lost if the speculative thread cannot start. */
+        for(unsigned i=0;i<s_fp_warm_count;i++)if(s_fp_async_state[i]==FP_ASYNC_QUEUED)
+            s_fp_async_state[i]=FP_ASYNC_CANCELLED;
+    }
+    return 1;
+}
 static void d3d12_fp_warm_clear(void)
 {
+    d3d12_fp_async_join();
     for(unsigned i=0;i<s_fp_warm_count;++i) {
         d3d12_compile_request* w=&s_fp_warm[i];
         if(w->blob) {
@@ -5037,6 +5112,7 @@ static void d3d12_fp_warm_clear(void)
         free((void*)w->source);
         memset(w,0,sizeof(*w));
     }
+    memset((void*)s_fp_async_state,0,sizeof(s_fp_async_state));
     s_fp_warm_count=0;s_fp_warm_collect=0;
 }
 static void d3d12_fp_warm_capture(const char* source)
@@ -5062,8 +5138,21 @@ static ID3DBlob* d3d12_fp_warm_take(const char* source,size_t size)
 {
     for(unsigned i=0;i<s_fp_warm_count;++i) {
         d3d12_compile_request* w=&s_fp_warm[i];
-        if(w->blob && SUCCEEDED(w->hr) && w->size==size &&
-           !memcmp(w->source,source,size)) {
+        if(w->size!=size||memcmp(w->source,source,size))continue;
+        if(s_fp_async_worker){
+            LONG state=InterlockedCompareExchange(&s_fp_async_state[i],FP_ASYNC_RUNNING,FP_ASYNC_QUEUED);
+            if(state==FP_ASYNC_QUEUED)d3d12_fp_async_one(i);
+            else if(state==FP_ASYNC_RUNNING){
+                LONG expected=FP_ASYNC_RUNNING;
+                while(InterlockedCompareExchange(&s_fp_async_state[i],0,0)==expected)
+                    WaitOnAddress(&s_fp_async_state[i],&expected,sizeof(expected),INFINITE);
+            }
+        }
+        if(w->blob && SUCCEEDED(w->hr)) {
+            if(s_fp_async_worker&&w->miss){
+                d3d12_shader_cache_write(w->source,w->size,w->name,"main",w->target,0,0,w->blob);
+                w->miss=0;++s_perf_fp_warm_ready;
+            }
             ID3DBlob* b=w->blob;w->blob=NULL;++s_perf_fp_warm_used;return b;
         }
     }
@@ -5073,6 +5162,7 @@ static void d3d12_fp_warm_compile(void)
 {
     /* The normal renderer remains the sole cache/PSO publisher. Workers
      * receive only immutable HLSL strings through the existing compiler pair. */
+    if(d3d12_fp_async_start())return;
     if(s_fp_warm_count<2u) {
         s_fp_warm_skip=s_fp_warm_count?8u:30u;
         d3d12_fp_warm_clear();return;
@@ -8206,7 +8296,7 @@ static void d3d12_fp_warm_prepass(void)
     static int mode=-1;
     if(mode<0) {
         const char* e=ps3_opt_env("RSX_D3D12_FP_PARALLEL_PREWARM");
-        mode=e && !strcmp(e,"1") && fp_buffered_constants() &&
+        mode=((e && !strcmp(e,"1"))||d3d12_fp_async_enabled()) && fp_buffered_constants() &&
             !getenv("FP_DUMP") && !getenv("FP_PICK") && !getenv("FP_ONE") &&
             !getenv("FP_KILL") && !getenv("FP_SHOW") && !getenv("FP_TEX") &&
             !getenv("FP_FORCE") && !getenv("FP_IDCOLOR") && !getenv("FP_LIST") &&
@@ -11443,6 +11533,7 @@ static LONG s_vtx_work_pending;
 static LONG s_vtx_work_stopping;
 static volatile LONG s_vtx_work_next;
 static DWORD s_vtx_work_active_workers;
+static int s_vtx_dynamic_chunks;
 static u32 s_vtx_work_chunk_size;
 static u32 s_vtx_work_count;
 static RSXVertexWorkFn s_vtx_work_fn;
@@ -11472,6 +11563,7 @@ static void rsx_vertex_run_queued(RSXVertexWorkFn fn, void* context,
 static DWORD WINAPI rsx_vertex_worker(void* parameter)
 {
     const DWORD worker_id = (DWORD)(uintptr_t)parameter;
+    ps3_host_sched_apply("VERTEX",(int)worker_id);
     LONG seen_generation = 0;
     for (;;) {
         AcquireSRWLockExclusive(&s_vtx_work_lock);
@@ -11486,10 +11578,14 @@ static DWORD WINAPI rsx_vertex_worker(void* parameter)
         const u32 count = s_vtx_work_count;
         const DWORD workers = s_vtx_work_active_workers;
         const u32 chunk_size = s_vtx_work_chunk_size;
-        if (worker_id >= workers) {
+        if (worker_id >= workers || !s_vtx_work_fn ||
+            (s_vtx_dynamic_chunks&&(u32)InterlockedCompareExchange(&s_vtx_work_next,0,0)>=count)) {
             ReleaseSRWLockExclusive(&s_vtx_work_lock);
             continue;
         }
+        /* Dynamic mode joins only helpers that actually begin the batch.
+         * A preempted, not-yet-awake worker cannot hold up the renderer. */
+        if(s_vtx_dynamic_chunks)InterlockedIncrement(&s_vtx_work_pending);
         RSXVertexWorkFn fn = s_vtx_work_fn;
         void* context = s_vtx_work_context;
         const u32 begin = worker_id * chunk_size;
@@ -11497,7 +11593,7 @@ static DWORD WINAPI rsx_vertex_worker(void* parameter)
             ? begin + chunk_size : count;
         ReleaseSRWLockExclusive(&s_vtx_work_lock);
 
-        rsx_vertex_run_range(fn, context, begin, end);
+        if(!s_vtx_dynamic_chunks)rsx_vertex_run_range(fn, context, begin, end);
         rsx_vertex_run_queued(fn, context, count, chunk_size);
 
         AcquireSRWLockExclusive(&s_vtx_work_lock);
@@ -11510,6 +11606,9 @@ static DWORD WINAPI rsx_vertex_worker(void* parameter)
 static void rsx_vertex_workers_start(void)
 {
     if (s_vtx_worker_count) return;
+    const char* dynamic=getenv("RSX_VERTEX_DYNAMIC_CHUNKS");
+    const char* mode=getenv("PS3_HOST_SCHEDULER");
+    s_vtx_dynamic_chunks=dynamic?!strcmp(dynamic,"1"):(mode&&!strcmp(mode,"ADAPTIVE"));
     const char* configured = getenv("RSX_VERTEX_THREADS");
     long requested = -1;  /* unset/invalid: retain the existing auto policy */
     if (configured) {
@@ -11525,6 +11624,8 @@ static void rsx_vertex_workers_start(void)
     DWORD wanted = info.dwNumberOfProcessors - 1;
     if (requested > 0 && (unsigned long)requested < wanted)
         wanted = (DWORD)requested;
+    wanted=(DWORD)ps3_host_budget_limit(wanted);
+    if(!wanted)return;
     HANDLE* workers = (HANDLE*)calloc(wanted, sizeof(*workers));
     if (!workers) return;
 
@@ -11585,7 +11686,9 @@ static int rsx_vertex_parallel_for(RSXVertexWorkFn fn, void* context, u32 count)
     DWORD participants = count / RSX_VERTEX_MIN_CHUNK;
     if (participants > workers + 1u) participants = workers + 1u;
     if (participants < 2u) return 0;
-    const DWORD active_workers = participants - 1u;
+    const DWORD active_workers = (DWORD)ps3_host_budget_take(participants-1u);
+    if(!active_workers)return 0;
+    participants=active_workers+1u;
     u32 chunk_size = count / (participants * 4u);
     if (chunk_size < 64u) chunk_size = 64u;
     if (chunk_size > 512u) chunk_size = 512u;
@@ -11597,9 +11700,9 @@ static int rsx_vertex_parallel_for(RSXVertexWorkFn fn, void* context, u32 count)
     s_vtx_work_context = context;
     s_vtx_work_count = count;
     s_vtx_work_chunk_size = chunk_size;
-    InterlockedExchange(&s_vtx_work_next, (LONG)(participants * chunk_size));
+    InterlockedExchange(&s_vtx_work_next, s_vtx_dynamic_chunks?0:(LONG)(participants * chunk_size));
     s_vtx_work_active_workers = active_workers;
-    InterlockedExchange(&s_vtx_work_pending, (LONG)active_workers);
+    InterlockedExchange(&s_vtx_work_pending, s_vtx_dynamic_chunks?0:(LONG)active_workers);
     ++s_vtx_work_generation;
     WakeAllConditionVariable(&s_vtx_work_ready);
     ReleaseSRWLockExclusive(&s_vtx_work_lock);
@@ -11607,16 +11710,18 @@ static int rsx_vertex_parallel_for(RSXVertexWorkFn fn, void* context, u32 count)
     const u32 begin = active_workers * chunk_size;
     const u32 end = begin < count && chunk_size < count - begin
         ? begin + chunk_size : count;
-    rsx_vertex_run_range(fn, context, begin, end);
+    if(!s_vtx_dynamic_chunks)rsx_vertex_run_range(fn, context, begin, end);
     rsx_vertex_run_queued(fn, context, count, chunk_size);
 
     AcquireSRWLockExclusive(&s_vtx_work_lock);
+    if(s_vtx_dynamic_chunks)s_vtx_work_fn=NULL; /* close admission, not running work */
     while (s_vtx_work_pending)
         SleepConditionVariableSRW(&s_vtx_work_done, &s_vtx_work_lock, INFINITE, 0);
     s_vtx_work_fn = NULL;
     s_vtx_work_context = NULL;
     s_vtx_work_count = 0;
     ReleaseSRWLockExclusive(&s_vtx_work_lock);
+    ps3_host_budget_release(active_workers);
     return 1;
 }
 
