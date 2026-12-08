@@ -1783,6 +1783,57 @@ static int nv3089_linear_scale32(u32 src,u32 dst,u32 in_pitch,u32 dst_pitch,
     return 1;
 }
 
+/* Precompute only horizontal address offsets, not guest pixel contents.
+ * Applies to the remaining linear MAIN/LOCAL cases and 8/16/32-bit widths.
+ * Preserve the original unclamped, modulo-32-bit address arithmetic and
+ * row-major vm_read/vm_write order (including overlapping rectangles).
+ * Unlike the existing LOCAL gather route this needs no source-stability
+ * assumption and does not bypass memory hooks. */
+static int nv3089_linear_scale_offsets(u32 src,u32 dst,u32 in_pitch,u32 dst_pitch,
+    u32 out_x,u32 out_y,u32 out_w,u32 out_h,u32 u0,u32 v0,
+    u32 cx0,u32 cy0,u32 cx1,u32 cy1,u32 bpp)
+{
+    static int enabled=-1;
+    if(enabled<0) {
+        const char* e=getenv("GCM_NV3089_SCALE_OFFSETS");
+        enabled=e && !strcmp(e,"1");
+    }
+    if(!enabled || (bpp!=1u && bpp!=2u && bpp!=4u))return 0;
+    u32 xa=out_x<cx0?cx0-out_x:0, ya=out_y<cy0?cy0-out_y:0;
+    u32 xb=out_w,yb=out_h;
+    if((u64)out_x+xb>cx1)xb=cx1>out_x?cx1-out_x:0;
+    if((u64)out_y+yb>cy1)yb=cy1>out_y?cy1-out_y:0;
+    if(xa>=xb || ya>=yb)return 1;
+    if(xb-xa<8u || yb-ya<2u)return 0;
+    static u32* offsets;
+    static u32 capacity;
+    const u32 count=xb-xa;
+    if(capacity<count) {
+        u32* next=(u32*)realloc(offsets,(size_t)count*sizeof(*offsets));
+        if(!next)return 0;
+        offsets=next;capacity=count;
+    }
+    for(u32 i=0;i<count;++i) {
+        const u32 sx=(u32)((nv3089_origin(u0)+(u64)(xa+i)*s_nv3089.ds_dx)>>20);
+        offsets[i]=sx*bpp;
+    }
+    /* Dispatch width once per row. Every pixel still uses its original
+     * accessors, so no hoisting of guest values across writes. */
+    for(u32 y=ya;y<yb;++y) {
+        const u32 sy=(u32)((nv3089_origin(v0)+(u64)y*s_nv3089.dt_dy)>>20);
+        const u32 sr=src+sy*in_pitch;
+        u32 de=dst+(out_y+y)*dst_pitch+(out_x+xa)*bpp;
+        if(bpp==4u) {
+            for(u32 i=0;i<count;++i,de+=4u)vm_write32(de,vm_read32(sr+offsets[i]));
+        } else if(bpp==2u) {
+            for(u32 i=0;i<count;++i,de+=2u)vm_write16(de,vm_read16(sr+offsets[i]));
+        } else {
+            for(u32 i=0;i<count;++i,++de)vm_write8(de,vm_read8(sr+offsets[i]));
+        }
+    }
+    return 1;
+}
+
 static void nv3089_blit(void)
 {
     u32 out_w = s_nv3089.out_sz & 0xFFFF, out_h = s_nv3089.out_sz >> 16;
@@ -2037,6 +2088,9 @@ static void nv3089_blit(void)
         nv3089_linear_scale32(src,dst,in_pitch,dst_pitch,in_w,s_nv3089.in_sz>>16,
                              out_x,out_y,out_w,out_h,u0,v0,cx0,cy0,cx1,cy1)) {
         /* Exact scaled source gather; every destination word was published. */
+    } else if(rowcopy && nv3089_linear_scale_offsets(src,dst,in_pitch,dst_pitch,
+        out_x,out_y,out_w,out_h,u0,v0,cx0,cy0,cx1,cy1,bpp)) {
+        /* Same per-pixel reads and writes with shared coordinate setup. */
     } else
     for (u32 y = 0; y < out_h; y++) {
         u32 dy = out_y + y;

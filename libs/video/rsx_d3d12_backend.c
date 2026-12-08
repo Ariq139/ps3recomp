@@ -558,6 +558,8 @@ typedef struct {
     ID3D12PipelineState*  pipeline_state_tex;   /* triangle + texture + blend */
     ID3D12DescriptorHeap* srv_heap;             /* shader-visible, 1 SRV slot  */
     ID3D12DescriptorHeap* sampler_heap[FRAME_COUNT]; /* in-flight-safe shader-visible tables */
+    D3D12_CPU_DESCRIPTOR_HANDLE sampler_cpu_base[FRAME_COUNT];
+    D3D12_GPU_DESCRIPTOR_HANDLE sampler_gpu_base[FRAME_COUNT];
     u32                   sampler_inc;
     u32                   sampler_table_count;
     u32                   sampler_table_last;
@@ -1947,6 +1949,9 @@ static int init_d3d12(u32 width, u32 height)
                     printf("[D3D12] sampler heap %u creation failed (0x%08lX)\n", i, hr);
                     break;
                 }
+                ID3D12DescriptorHeap* heap=s_d3d.sampler_heap[i];
+                heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap,&s_d3d.sampler_cpu_base[i]);
+                heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap,&s_d3d.sampler_gpu_base[i]);
             }
             s_d3d.sampler_inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
                 s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -4057,14 +4062,23 @@ static int d3d12_sampler_table_get(const D3D12_SAMPLER_DESC desc[RSX_SAMPLER_TAB
     const u32 previous = s_d3d.sampler_table_last;
     if (previous < s_d3d.sampler_table_count &&
         !memcmp(s_d3d.sampler_table_descs[previous], desc, sizeof(s_d3d.sampler_table_descs[0]))) {
-        heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, out);
+        *out = s_d3d.sampler_gpu_base[slot];
         out->ptr += (u64)previous * RSX_SAMPLER_TABLE_SIZE * s_d3d.sampler_inc;
         return 1;
     }
-    u64 hash = 1469598103934665603ull;
-    const u8* bytes = (const u8*)desc;
-    for (size_t i = 0; i < sizeof(s_d3d.sampler_table_descs[0]); i++) {
-        hash ^= bytes[i]; hash *= 1099511628211ull;
+    static int chunk_hash=-1;
+    if(chunk_hash<0) {
+        const char* e=getenv("RSX_D3D12_SAMPLER_CHUNK_HASH");
+        chunk_hash=e && !strcmp(e,"1");
+    }
+    u64 hash;
+    if(chunk_hash) hash=rsx_sampler_table_hash(desc,sizeof(s_d3d.sampler_table_descs[0]));
+    else {
+        hash = 1469598103934665603ull;
+        const u8* bytes = (const u8*)desc;
+        for (size_t i = 0; i < sizeof(s_d3d.sampler_table_descs[0]); i++) {
+            hash ^= bytes[i]; hash *= 1099511628211ull;
+        }
     }
     const int indexed = d3d12_sampler_index_enabled();
     int found = -2;
@@ -4092,7 +4106,7 @@ static int d3d12_sampler_table_get(const D3D12_SAMPLER_DESC desc[RSX_SAMPLER_TAB
     }
     if (found >= 0) {
         s_d3d.sampler_table_last = (u32)found;
-        heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, out);
+        *out = s_d3d.sampler_gpu_base[slot];
         out->ptr += (u64)found * RSX_SAMPLER_TABLE_SIZE * s_d3d.sampler_inc;
         return 1;
     }
@@ -4103,8 +4117,7 @@ static int d3d12_sampler_table_get(const D3D12_SAMPLER_DESC desc[RSX_SAMPLER_TAB
     }
     const u32 index = s_d3d.sampler_table_count++;
     s_d3d.sampler_table_last = index;
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-    heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &cpu);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = s_d3d.sampler_cpu_base[slot];
     cpu.ptr += (size_t)index * RSX_SAMPLER_TABLE_SIZE * s_d3d.sampler_inc;
     for (u32 i = 0; i < RSX_SAMPLER_TABLE_SIZE; i++) {
         s_d3d.device->lpVtbl->CreateSampler(s_d3d.device, &desc[i], cpu);
@@ -4114,7 +4127,7 @@ static int d3d12_sampler_table_get(const D3D12_SAMPLER_DESC desc[RSX_SAMPLER_TAB
            sizeof(s_d3d.sampler_table_descs[index]));
     s_d3d.sampler_table_hash[index] = hash;
     if (indexed) rsx_sampler_index_add(&s_d3d.sampler_index, hash, index);
-    heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, out);
+    *out = s_d3d.sampler_gpu_base[slot];
     out->ptr += (u64)index * RSX_SAMPLER_TABLE_SIZE * s_d3d.sampler_inc;
     return 1;
 }
@@ -4158,7 +4171,7 @@ static int d3d12_sampler_table_for_draw(const D3D12DrawRecord* dr,
             if (rsx_sampler_draw_cache_find(&s_sampler_draw_cache, &key,
                     s_d3d.sampler_table_count, recent, &owner)) {
                 if (profile) ++s_perf_sampler_key_hits;
-                heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, out);
+                *out = s_d3d.sampler_gpu_base[s_d3d.vp_parity];
                 out->ptr += (u64)owner * RSX_SAMPLER_TABLE_SIZE * s_d3d.sampler_inc;
                 s_d3d.sampler_table_last = owner;
                 return 1;
@@ -5195,7 +5208,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         }
     }
     static int recent_mode=-1;
-    static u32 recent_slots[8],recent_next;
+    static u32 recent_slots[8];
     if(recent_mode<0) {
         const char* e=getenv("RSX_D3D12_PSO_RECENT_KEYS");
         recent_mode=e && !strcmp(e,"1");
@@ -5206,6 +5219,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         VPFPEntry* cached=&s_d3d.vp_fp[link-1u];
         if(cached->pso && !memcmp((const u8*)cached+key_begin,(const u8*)&key+key_begin,key_size)) {
             if(last_key_cache)s_d3d.vp_fp_last=link;
+            /* Move-to-front on hits, without storing COM pointers. */
+            memmove(recent_slots+1,recent_slots,i*sizeof(recent_slots[0]));
+            recent_slots[0]=link;
             if(sampler_layout_out)*sampler_layout_out=cached->sampler_layout;
             return cached->pso;
         }
@@ -5219,7 +5235,14 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             memcmp((const u8*)cached + key_begin,
                    (const u8*)&key + key_begin, key_size) == 0) {
             if (last_key_cache) s_d3d.vp_fp_last = link;
-            if(recent_mode)recent_slots[recent_next++&7u]=link;
+            if(recent_mode) {
+                /* This link did not match in the recent pass. Remove any
+                 * old occurrence of the reused slot before promoting it. */
+                unsigned i=0;
+                while(i<7u && recent_slots[i]!=link)++i;
+                memmove(recent_slots+1,recent_slots,i*sizeof(recent_slots[0]));
+                recent_slots[0]=link;
+            }
             if (sampler_layout_out) *sampler_layout_out = cached->sampler_layout;
             return cached->pso;
         }
@@ -5726,6 +5749,13 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     entry->hash_next = s_d3d.vp_fp_hash[bucket];
     s_d3d.vp_fp_hash[bucket] = entry_index + 1u;
     if (last_key_cache) s_d3d.vp_fp_last = entry_index + 1u;
+    if (recent_mode) {
+        const u32 link=entry_index+1u;
+        unsigned i=0;
+        while(i<7u && recent_slots[i]!=link)++i;
+        memmove(recent_slots+1,recent_slots,i*sizeof(recent_slots[0]));
+        recent_slots[0]=link;
+    }
     if (sampler_layout_out) *sampler_layout_out = sampler_layout;
     return pso;
 }

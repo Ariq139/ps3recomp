@@ -57,6 +57,21 @@ int main(void)
         assert(rsx_sampler_index_find(&index, 0, hashes, tables,
             sizeof(tables[0]), count, key, &probes) == -2);
     }
+    /* Actual chunk hash, including unaligned input and every byte tail.
+     * Identity is exact comparison, not an assumption of collision freedom. */
+    uint8_t raw[65],copy[66];
+    for (unsigned i=0;i<sizeof(raw);++i) raw[i]=(uint8_t)random_u32();
+    memcpy(copy+1,raw,sizeof(raw));
+    for (size_t n=0;n<=sizeof(raw);++n) {
+        const uint64_t h=rsx_sampler_table_hash(raw,n);
+        assert(h==rsx_sampler_table_hash(copy+1,n));
+        for(size_t i=0;i<n;++i) {
+            copy[i+1]^=1;
+            const uint64_t changed=rsx_sampler_table_hash(copy+1,n);
+            assert(changed!=h);
+            copy[i+1]^=1;
+        }
+    }
     printf("sampler table index: %u exact lookup comparisons passed\n", checks);
     return 0;
 }
