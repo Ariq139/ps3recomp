@@ -193,74 +193,42 @@ We don't shy away from hard problems. We just break them into smaller ones.
 
 ## Architecture
 
-```
+```text
 ps3recomp/
-├── tools/                    # Binary analysis & recompilation pipeline
-│   ├── elf_parser.py         # Parse PS3 ELF/SELF/PRX binaries
-│   ├── ppu_disasm.py         # PowerPC disassembler with PS3 extensions
-│   ├── ppu_lifter.py         # PPU assembly -> C code lifter
-│   ├── spu_disasm.py         # SPU instruction set disassembler
-│   ├── spu_lifter.py         # SPU assembly -> C code lifter
-│   ├── extract_spu_images.py # Extract embedded SPU images from PRX/ELF
-│   ├── find_spu_functions.py # SPU function boundary detection
-│   ├── wrap_spu_elf.py       # Wrap a raw SPU blob as a loadable ELF
-│   ├── prx_analyzer.py       # Analyze PRX imports/exports and NIDs
-│   ├── nid_database.py       # Function Name ID (NID) resolver
-│   ├── find_functions.py     # Function boundary detection
-│   └── generate_stubs.py     # Generate HLE stub skeletons from a NID list
-│
-├── runtime/                  # Core runtime for recompiled executables
-│   ├── ppu/                  # PPU execution context
-│   │   ├── ppu_context.h     # Register file, CR, LR, CTR, FPSCR
-│   │   ├── ppu_memory.h      # Memory access macros (loads, stores, byte-swap)
-│   │   └── ppu_ops.h         # Instruction operation macros
-│   ├── spu/                  # SPU execution context
-│   │   ├── spu_context.h     # 128×128-bit register file, 256KB local store, image_id
-│   │   ├── spu_channels.c    # Channel ops + per-image function-table dispatch
-│   │   ├── spu_helpers.h     # SPU intrinsics (incl. float conversions)
-│   │   ├── spu_dma.h         # DMA (MFC) transfer engine
-│   │   └── tests/            # Self-contained SPU runtime tests
-│   ├── memory/               # Memory subsystem
-│   │   └── vm.h              # Virtual memory manager (256MB address space)
-│   └── syscalls/             # LV2 kernel system call implementations
-│       ├── sys_ppu_thread.h  # Thread creation/management
-│       ├── sys_mutex.h       # Mutex/cond synchronization
-│       ├── sys_memory.h      # Memory allocation/mapping
-│       ├── sys_fs.h          # Filesystem operations
-│       └── lv2_syscall_table.h # Full syscall dispatch table
-│
-├── libs/                     # HLE library implementations
-│   ├── audio/                # cellAudio, cellAdec, libmixer, libsnd3, libsynth2
-│   ├── video/                # cellGcmSys, cellResc, cellVideoOut, cellVpost, cellVdec
-│   ├── input/                # cellPad, cellKb, cellMouse
-│   ├── hardware/             # cellGem, cellCamera, cellUsbd
-│   ├── network/              # cellNetCtl, cellHttp, cellHttps, cellSsl, sceNp*
-│   ├── filesystem/           # cellFs, cellGame, cellSaveData, cellStorage
-│   ├── system/               # cellSysutil, cellSysmodule, cellRtc, sysPrxForUser
-│   ├── spurs/                # cellSpurs, cellFiber, cellSpursJq, cellDaisy (SPU task management)
-│   ├── sync/                 # cellSync, cellSync2 (cross-PPU/SPU synchronization)
-│   ├── codec/                # cellJpgDec, cellPngDec, cellGifDec, cellPamf, cellDmux, cellAdecAtrac3p, cellAdecCelp8, cellVdecDivx
-│   ├── font/                 # cellFont, cellFontFT, cellFreeType, cellL10n
-│   └── misc/                 # cellScreenshot, cellSubdisplay, cellImeJp, cellVideoExport, cellMusicExport, cellGameRecording, etc.
-│
-├── include/ps3emu/           # Public API headers
-│   ├── ps3types.h            # Fundamental PS3 types (u8-u128, s8-s64, be_t<>)
-│   ├── endian.h              # Big-endian <-> little-endian conversion
-│   ├── nid.h                 # NID hashing and lookup
-│   ├── module.h              # Module registration framework
-│   └── error_codes.h         # PS3 system error codes (CELL_OK, CELL_E*)
-│
-├── templates/project/        # Starter template for new game ports
-│   ├── CMakeLists.txt        # Build system
-│   ├── main.cpp              # Application entry point
-│   ├── stubs.cpp             # Game-specific function overrides
-│   └── config.toml           # Recompiler configuration
-│
-├── config/                   # Reference configurations
-│   └── example.toml          # Example recompilation config
-│
-└── docs/                     # See the Documentation table below
+├── runtime/              # PPU, SPU, memory, LV2, host/platform services
+│   ├── ppu/              # PPU execution and boot scaffold
+│   ├── spu/              # SPU execution, DMA, channels and dispatch
+│   ├── memory/           # Guest virtual memory
+│   ├── syscalls/         # LV2 system calls
+│   ├── prx/              # PRX support
+│   ├── host/             # Host-side boot and integration
+│   ├── platform/         # Host OS abstraction
+│   └── diag/             # Runtime tracing
+├── libs/                 # PS3 HLE modules grouped by subsystem
+│   ├── spurs/            # SPURS scheduling and jobs
+│   ├── video/            # RSX, graphics and video
+│   ├── audio/            # Audio playback and mixing
+│   └── …                 # Filesystem, sync, system, codecs, network, etc.
+├── include/ps3emu/       # Public API and ABI headers
+├── tools/                # ELF analysis, lifting, optimization, Python tests
+├── tests/                # Shared runtime and integration tests
+├── p5_feb16/             # Persona 5 XRD664 (TEST00000) runner
+├── p5_npeb02436/         # Persona 5 NPEB02436 retail runner
+├── game_reconstructor/   # Game reconstruction application and package
+├── templates/project/    # New title starter project
+├── cmake/                # Shared build and optimization modules
+├── config/               # Example runtime configuration
+├── third_party/          # Vendored dependencies
+├── packaging/            # Platform packaging
+├── docs/                 # Guides, subsystem reference, performance reports
+├── archive/              # Historical review artifacts and backup snapshots
+├── scratch/              # Local test scratch space and existing fixtures
+└── wave/                 # Earlier integrated PPU boot harness
 ```
+
+**Navigate by task:** [Documentation index](docs/README.md) · [Tool index](tools/README.md) · [Test index](tests/README.md) · [Historical archive](archive/README.md). For subsystem details, see [Architecture](docs/ARCHITECTURE.md), [Runtime](docs/RUNTIME.md) and [Module Status](docs/MODULE_STATUS.md).
+
+The title directories, shared header paths and flat Python entry points are intentional compatibility boundaries. Keep generated title files in the existing ignored locations; do not put captures, build outputs or new backup dumps into the tracked source tree.
 
 ## How It Works
 
@@ -357,6 +325,8 @@ HLE implementations of the PS3 system libraries, written for this project. RPCS3
 Full status tracking: [docs/MODULE_STATUS.md](docs/MODULE_STATUS.md)
 
 ## Documentation
+
+For the complete topic-based index, including XRD664 performance experiments, see [docs/README.md](docs/README.md).
 
 We've written extensive docs covering every aspect of the project. Whether you're contributing, porting a game, or just trying to understand how PS3 static recompilation works, there's a doc for you.
 

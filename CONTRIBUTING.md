@@ -79,17 +79,12 @@ This builds and runs the deterministic runtime synchronization stress suite.
 
 ## Project Architecture
 
-Quick orientation for newcomers. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the deep dive.
+Use the [repository tree](README.md#architecture) for the current top-level layout, the [documentation index](docs/README.md) for subsystem design notes, and the [tool index](tools/README.md) and [test index](tests/README.md) to find implementation and regression entry points.
 
-```
-ps3recomp/
-├── tools/          # Python pipeline: ELF parsing → disassembly → code lifting
-├── runtime/        # Core C runtime: PPU/SPU contexts, virtual memory, LV2 syscalls
-├── libs/           # HLE modules, one row each in docs/MODULE_STATUS.md (the bulk of the code)
-├── include/ps3emu/ # Public API headers for game projects
-├── templates/      # Starter project template
-└── docs/           # Documentation (one Markdown file per topic)
-```
+- Place shared execution code under `runtime/`, HLE implementation under the matching `libs/` subsystem, and public headers under `include/ps3emu/`.
+- Keep the two Persona 5 runners and their generated-code paths stable. Shared build logic belongs in `cmake/` and port templates in `templates/project/`.
+- Preserve existing Python command names and `tools/test_*.py` discovery; test wrappers, CMake and external port scripts depend on these paths.
+- Keep new captures, ad-hoc logs and backup outputs local. The [archive](archive/README.md) is historical reference, not a source or build input.
 
 **Data flow:** PS3 ELF → `tools/` analyzes and lifts to C → game project links against `runtime/` + `libs/` → native executable.
 
