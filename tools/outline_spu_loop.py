@@ -24,6 +24,14 @@ def mask(text):
                   text, flags=re.S)
 
 
+def native_invocation(name):
+    return ('    if (spu_private_job_ls(ctx) && !ctx->int_enable) {\n'
+            '        '+name+'(ctx);\n'
+            '    } else {\n'
+            '        '+name+'_reference(ctx);\n'
+            '    }\n')
+
+
 def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
     mode = mode.upper()
     if mode not in ('OFF', 'CAPTURE', 'NATIVE'):
@@ -121,7 +129,9 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
         raise ValueError('outline helper name collides with the source')
     if mode == 'NATIVE':
         helper = promoted
-        invocation = '    '+name+'(ctx);\n'
+        # An outlined loop may be reached from contexts other than the owned
+        # SPURS job. Do not hide live GPRs from an interrupt or another owner.
+        invocation = native_invocation(name)
     else:
         helper = synthetic.replace('void '+name+'(', 'void '+name+'_reference(', 1)
         invocation = '    spu_kernel_capture_invoke(ctx, 0x%Xu, %s_reference);\n' % (entry, name)
@@ -130,6 +140,84 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
     if mode == 'CAPTURE':
         output = '#include "spu_kernel_capture_api.h"\n'+output
     return output.replace('\n', newline).encode('utf-8', 'surrogateescape'), info
+
+
+def check_source_identity(data, expected, parent=None):
+    """A later build step pins its exact input to the preceding outline output."""
+    actual = hashlib.sha256(data).hexdigest()
+    root = actual
+    if parent is not None:
+        if not expected:
+            raise ValueError('parent outline requires the original source SHA256')
+        meta = json.loads(parent.read_text())
+        if (not isinstance(meta, dict) or meta.get('version') != 1
+                or meta.get('output_sha256') != actual):
+            raise ValueError('parent outline output SHA256 does not match selected source')
+        root = meta.get('root_source_sha256', meta.get('source_sha256'))
+    if expected and root != expected.lower():
+        raise ValueError('generated source SHA256 does not match selected revision')
+    return root
+
+
+def instrument_native(data, info):
+    """Diagnostic-only copy of the replayed native/reference helpers.
+
+    Preserve the original generated helpers in normal builds. In profiling
+    builds only, count entry-label visits and which helper actually ran. The
+    pure block cannot escape, call channels or leave via an alternate return.
+    """
+    name = info['helper']
+    text = data.decode('utf-8', 'surrogateescape')
+    newline = '\r\n' if '\r\n' in text else '\n'
+    text = text.replace('\r\n', '\n')
+    entry = 'loc_%08X' % info['entry']
+    for helper, native in ((name, True), (name+'_reference', False)):
+        body, _, span = extract(text, helper, with_span=True, validate=False)
+        sig = 'void '+helper+'(spu_context* ctx)'
+        if body.count(sig) != 1 or body.count(entry+':') != 1:
+            raise ValueError('profile helper shape changed')
+        body = body.replace(sig, 'void '+helper+'(spu_context* ctx, spu_outline_sample* sample)', 1)
+        body = body.replace(entry+':', entry+':\n    ++sample->iterations;', 1)
+        if native:
+            fallback = name+'_reference(ctx);'
+            jump = 'goto '+entry+';'
+            if body.count(fallback) != 1 or body.count(jump) < 1:
+                raise ValueError('profile native guard/entry shape changed')
+            body = body.replace(fallback, name+'_reference(ctx, sample);', 1)
+            body = body.replace(jump, 'sample->native = 1; '+jump, 1)
+        text = text[:span[0]] + body + text[span[1]:]
+    call = native_invocation(name)
+    if text.count(call) != 1:
+        raise ValueError('profile caller shape changed')
+    wrapper = '''
+static void @NAME@_profile_invoke(spu_context* ctx) {
+    static spu_outline_stats stats = { .lock = ATOMIC_FLAG_INIT };
+    spu_outline_sample sample = {0};
+    unsigned reason = SPU_OUTLINE_GUARD;
+    const double begin = spu_job_profile_now();
+    if (!spu_private_job_ls(ctx)) {
+        reason = SPU_OUTLINE_OWNERSHIP;
+        @NAME@_reference(ctx, &sample);
+    } else if (ctx->int_enable) {
+        reason = SPU_OUTLINE_INTERRUPT;
+        @NAME@_reference(ctx, &sample);
+    } else {
+        if (g_spu_ls_rdiag < 0 || g_spu_ls_wdiag < 0 ||
+            g_spu_ls_watch_n < 0 || g_spu_ls_probe < 0 ||
+            g_spu_smc_watch < 0 || g_spu_wws_probe < 0)
+            reason = SPU_OUTLINE_UNINITIALIZED;
+        @NAME@(ctx, &sample);
+    }
+    spu_outline_record(&stats, ctx->image_id, @ENTRY@u, &sample,
+                       reason, spu_job_profile_now() - begin);
+}
+'''.replace('@NAME@', name).replace('@ENTRY@', hex(info['entry']))
+    _, _, span = extract(text, name, with_span=True, validate=False)
+    text = text[:span[1]] + '\n' + wrapper + text[span[1]:]
+    text = text.replace(call, '    '+name+'_profile_invoke(ctx);\n', 1)
+    if '#include "spu_outline_profile.h"' not in text:
+        text = '#include "spu_outline_profile.h"\n' + text
+    return text.replace('\n', newline).encode('utf-8', 'surrogateescape')
 
 
 def validate_capture(data, image, entry):
@@ -183,7 +271,11 @@ def main():
         parser.add_argument('--'+address, type=lambda s: int(s, 0), required=True)
     parser.add_argument('--mode', choices=('OFF', 'CAPTURE', 'NATIVE'), required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--source-sha256', help='reject changed generated source')
+    parser.add_argument('--source-sha256', help='pin the original generated source')
+    parser.add_argument('--parent-outline', type=Path,
+                        help='verify exact input against previous outline sidecar in a build chain')
+    parser.add_argument('--profile', action='store_true',
+                        help='emit diagnostic-only per-loop activation, iteration and timing counters')
     parser.add_argument('--require-verified', action='store_true',
                         help='publish native output only after real captured reference/native replay')
     parser.add_argument('--pair-fma', action='store_true',
@@ -197,8 +289,9 @@ def main():
         parser.error('output must differ from source')
     try:
         data = args.source.read_bytes()
-        if args.source_sha256 and hashlib.sha256(data).hexdigest() != args.source_sha256.lower():
-            raise ValueError('generated source SHA256 does not match selected revision')
+        root_sha = check_source_identity(data, args.source_sha256, args.parent_outline)
+        if args.profile and args.mode != 'NATIVE':
+            raise ValueError('profile requires NATIVE mode')
         if args.require_verified and (args.mode != 'NATIVE' or not args.source_sha256):
             raise ValueError('verified mode requires NATIVE and an exact source SHA256')
         if args.verify_capture and not args.require_verified:
@@ -207,8 +300,14 @@ def main():
             raise ValueError('--pair-fma requires --require-verified and real captures')
         output, info = outline(data, args.function, args.start, args.entry, args.exit, args.mode,
                                pair_fma=args.pair_fma)
+        info['root_source_sha256'] = root_sha
         if args.require_verified:
             verify_native(data, output, info, args)
+        if args.profile:
+            # The exact ordinary helper has passed replay above. The additional
+            # diagnostic-only instrumentation is independently fixture-tested.
+            output = instrument_native(output, info)
+            info['profile'] = True
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     args.output.parent.mkdir(parents=True, exist_ok=True)

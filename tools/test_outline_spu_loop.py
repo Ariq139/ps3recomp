@@ -2,6 +2,7 @@
 """Check pure-loop CFG validation, unchanged bytes and cache build chaining."""
 import argparse
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -9,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import struct
-from outline_spu_loop import outline, validate_capture
+from outline_spu_loop import outline, validate_capture, check_source_identity, instrument_native
 from spu_kernel_replay import SNAPSHOT_BYTES, pair_promoted_fma, extract_transformed
 from promote_spu_kernel import transform
 
@@ -94,6 +95,23 @@ with tempfile.TemporaryDirectory() as directory:
         rejected = subprocess.run(cmd+[digest], capture_output=True, timeout=30)
         assert rejected.returncode != 0 and not out.exists()
 print('release verification gate: missing/wrong captures and wrong source rejected')
+with tempfile.TemporaryDirectory() as directory:
+    parent = Path(directory)/'parent.outline.json'
+    original = SOURCE.encode()
+    root = hashlib.sha256(original).hexdigest()
+    derived, info = outline(original, 'kernel', 0x100, 0x104, 0x110, 'CAPTURE')
+    info['root_source_sha256'] = root
+    info['output_sha256'] = hashlib.sha256(derived).hexdigest()
+    parent.write_text(json.dumps(info))
+    assert check_source_identity(derived, root, parent) == root
+    for content, pin in ((derived+b' ', root), (derived, '0'*64)):
+        try:
+            check_source_identity(content, pin, parent)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('changed chain input/root accepted')
+print('outline chain input/root SHA256 identity PASS')
 
 def emit(source=SOURCE,mode='NATIVE',exit_pc=0x110):
     return outline(source.encode(),'kernel',0x100,0x104,exit_pc,mode)[0]
@@ -145,6 +163,7 @@ DRIVER=r'''
 SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
 void after(spu_context* c){(void)c;}
 static unsigned captures;
+double spu_job_profile_now(void) { return 1.0; }
 void spu_kernel_capture_invoke(spu_context* c,uint32_t id,void(*fn)(spu_context*)){
  assert(id==0x104 && c->pc==0x40);++captures;fn(c);assert(c->pc==0x40);
 }
@@ -155,6 +174,13 @@ void spu_kernel_capture_invoke(spu_context* c,uint32_t id,void(*fn)(spu_context*
 int main(void){
  static spu_context a,b;spu_context_init(&a,0);spu_context_init(&b,0);
  a.gpr[3]._u32[0]=b.gpr[3]._u32[0]=1;a.pc=b.pc=0x40;
+ a.spurs_job_services=b.spurs_job_services=1;
+ /* Settle diagnostic globals explicitly; otherwise the native guard can
+  * legitimately reject the fixture before any LS access initializes them. */
+ g_spu_ls_rdiag=g_spu_ls_wdiag=g_spu_ls_probe=g_spu_smc_watch=g_spu_wws_probe=0;
+#ifdef OUTLINE_TEST_IRQ
+ a.int_enable=b.int_enable=1;
+#endif
  baseline(&a);kernel(&b);
  assert(a.gpr[3]._u32[0]==3 && a.gpr[4]._u32[0]==5);
  assert(!memcmp(a.gpr,b.gpr,sizeof(a.gpr)) && !memcmp(a.ls,b.ls,SPU_LS_SIZE));
@@ -169,18 +195,30 @@ with tempfile.TemporaryDirectory(prefix='spu-loop-outline-') as folder:
     (folder/'original.c').write_text(SOURCE)
     (folder/'driver.c').write_text(DRIVER)
     for newline in ('\n','\r\n'):
-        for mode in ('OFF','CAPTURE','NATIVE'):
+        for mode in ('OFF','CAPTURE','NATIVE','PROFILE','PROFILE_IRQ'):
             source=SOURCE.replace('\n',newline)
-            (folder/'outlined.c').write_bytes(emit(source,mode))
+            if mode.startswith('PROFILE'):
+                data, info=outline(source.encode(),'kernel',0x100,0x104,0x110,'NATIVE')
+                generated=instrument_native(data, info)
+            else:
+                generated=emit(source,mode)
+            (folder/'outlined.c').write_bytes(generated)
             exe=folder/('run.exe' if os.name=='nt' else 'run')
             command=[cc,'-std=gnu17','-O2','-UNDEBUG','-D_CRT_SECURE_NO_WARNINGS',
                      '-DEXPECTED_CAPTURE='+('1' if mode=='CAPTURE' else '0'),
                      '-I'+str(folder),'-I'+str(ROOT),'-I'+str(ROOT/'include'),
                      '-I'+str(ROOT/'runtime/spu'),'-I'+str(ROOT/'runtime/platform'),
                      str(folder/'driver.c'),'-o',str(exe)]
+            if mode=='PROFILE_IRQ': command.insert(1,'-DOUTLINE_TEST_IRQ')
             if os.name!='nt': command += ['-lm']
             subprocess.run(command,check=True)
-            subprocess.run([str(exe)],check=True,timeout=5)
+            run=subprocess.run([str(exe)],check=True,timeout=5,capture_output=True,text=True)
+            print(run.stdout.strip())
+            if mode=='PROFILE':
+                assert 'calls=1 native=1 reference=0 native_iter=3 reference_iter=0' in run.stderr, run.stderr
+            if mode=='PROFILE_IRQ':
+                assert 'calls=1 native=0 reference=1 native_iter=0 reference_iter=3' in run.stderr, run.stderr
+                assert 'irq=1' in run.stderr, run.stderr
     # The shared CMake helper must chain after another source transform and
     # preserve per-source flags, definitions and original header lookup.
     for mode in ('OFF','CAPTURE','NATIVE'):
