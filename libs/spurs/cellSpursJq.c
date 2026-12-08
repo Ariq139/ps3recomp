@@ -365,7 +365,80 @@ static int jq_completion_pending(uint32_t slot, uint32_t mask,
     return id ? jq_pending_id(&s_queues[slot], id) :
                 jq_pending_tag_before(slot, mask, target);
 }
+/* Optional host priority donation for actual executing target jobs only.
+ * The pool lock pins task, waiter generation and worker handles across
+ * each transition. Synchronous CopyPush never inherits worker priority. */
+#ifdef _WIN32
+static void jq_host_boost_refresh(unsigned slot);
+#define JQ_WAITER_CHANGED(slot) jq_host_boost_refresh(slot)
+#endif
 #include "jq_completion_wait.h"
+#undef JQ_WAITER_CHANGED
+#ifdef _WIN32
+typedef struct { JqTask* task; int base,boosted; } JqHostBoost;
+static JqHostBoost s_jq_boost[JQ_WORKER_MAX];
+static int jq_host_boost_enabled(void)
+{
+    static int mode=-1;
+    if(mode<0){
+        const char* e=ps3_opt_env("SPURS_JQ_WAIT_BOOST");
+        mode=e&&!strcmp(e,"1");
+    }
+    return mode;
+}
+static int jq_host_boost_target(const JqTask* t)
+{
+    unsigned slot=t->queue_slot;
+    for(const JqCompletionWaiter* w=s_jq_targeted_waiters[slot];w;w=w->next)
+        if(w->generation==s_jq_queue_generation[slot] &&
+           (w->id?w->id==t->id:((w->mask&(1u<<t->tag))&&t->tag_serial<=w->target[t->tag])))
+            return 1;
+    return 0;
+}
+static void jq_host_boost_set(unsigned worker,int desired)
+{
+    JqHostBoost* b=&s_jq_boost[worker];
+    if(!b->task||b->base==THREAD_PRIORITY_ERROR_RETURN||
+       b->base>=THREAD_PRIORITY_ABOVE_NORMAL||desired==b->boosted)return;
+    if(SetThreadPriority(s_jq_threads[worker],desired?THREAD_PRIORITY_ABOVE_NORMAL:b->base))
+        b->boosted=desired;
+    else{
+        static int reported;
+        if(!reported){reported=1;fprintf(stderr,"[jq-boost] SetThreadPriority failed: %lu\n",(unsigned long)GetLastError());}
+    }
+}
+static void jq_host_boost_refresh(unsigned slot)
+{
+    if(!jq_host_boost_enabled())return;
+    for(unsigned i=0;i<JQ_WORKER_MAX;i++){
+        JqHostBoost* b=&s_jq_boost[i];
+        if(b->task&&b->task->queue_slot==slot)jq_host_boost_set(i,jq_host_boost_target(b->task));
+    }
+}
+static void jq_host_boost_begin(unsigned worker,JqTask* task)
+{
+    if(!jq_host_boost_enabled())return;
+    JqHostBoost* b=&s_jq_boost[worker];
+    /* Explicit per-role priority, including empty, opts out of donation. */
+    if(ps3_host_role_env("JQ",(int)worker,"PRIORITY"))return;
+    b->base=GetThreadPriority(s_jq_threads[worker]);b->task=task;b->boosted=0;
+    jq_host_boost_set(worker,jq_host_boost_target(task));
+}
+static void jq_host_boost_end(unsigned worker)
+{
+    if(!jq_host_boost_enabled())return;
+    JqHostBoost* b=&s_jq_boost[worker];
+    if(!b->task)return;
+    jq_host_boost_set(worker,0);
+    /* A failed restoration must not silently become the next job's base.
+     * Fail closed: stop scheduling on this contaminated priority policy. */
+    if(b->boosted){
+        fprintf(stderr,"[jq-boost] cannot restore worker priority; terminating rather than retain a leaked boost\n");
+        abort();
+    }
+    b->task=NULL;
+}
+#endif
 
 static void jq_ready_refresh_locked(unsigned q);
 
@@ -461,8 +534,9 @@ static int jq_split_resources(void)
 {
     static atomic_int mode;
     int v=atomic_load_explicit(&mode,memory_order_relaxed);
-    if(!v){const char* e=ps3_opt_env("SPURS_JQ_RESOURCE_LOCK");
-        v=e && !strcmp(e,"1")?2:1;atomic_store_explicit(&mode,v,memory_order_relaxed);}
+    if(!v){
+        v=jq_scheduler_option("SPURS_JQ_RESOURCE_LOCK")?2:1;
+        atomic_store_explicit(&mode,v,memory_order_relaxed);}
     return v==2;
 }
 static void jq_resources_lock(void)
@@ -829,6 +903,7 @@ static void* jq_worker_main(void* arg)
         if (!t) { jq_unlock(); break; }
         if (worker_no == 0) s_jq_spu0_busy = 1;
 #ifdef _WIN32
+        jq_host_boost_begin(worker_no,t);
         /* Baton-pass on a successful take: one enqueue/retirement may make
          * several jobs runnable, even if no new producer arrives. */
         if (jq_worker_wake_enabled() && s_waiting_tasks) jq_notify_workers();
@@ -836,6 +911,9 @@ static void* jq_worker_main(void* arg)
         jq_unlock();
         s32 result = jq_execute(t);
         jq_lock();
+#ifdef _WIN32
+        jq_host_boost_end(worker_no);
+#endif
         if (worker_no == 0) s_jq_spu0_busy = 0;
         jq_finish_locked(t, result);
         jq_unlock();

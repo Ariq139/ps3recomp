@@ -2284,6 +2284,20 @@ static u32 s_ref_qhead = 0, s_ref_qtail = 0;
 static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
 static LARGE_INTEGER s_ref_frequency;
 static LONGLONG s_ref_last_pub, s_ref_last_kick;
+/* Non-authoritative rejection hint. Keep the original 200-us hold and
+ * exact FIFO order; no reader acknowledgement is inferred from a load. */
+static atomic_uint_fast64_t s_ref_poll_due;
+static int gcm_ref_poll_hint_enabled(void)
+{
+    static atomic_int mode;
+    int n=atomic_load_explicit(&mode,memory_order_relaxed);
+    if(!n){
+        const char* e=getenv("GCM_REF_POLL_HINT");
+        n=e&&!strcmp(e,"1")?2:1;
+        atomic_store_explicit(&mode,n,memory_order_relaxed);
+    }
+    return n==2;
+}
 static int gcm_ref_publish_one(void);
 
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
@@ -2617,6 +2631,8 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
     if (PS3_FT_ON()) { const uint64_t now = ps3_ft_now();
         ps3_ft_span(PS3_FT_REF_QUEUE, s_ref_qtail, v, getoff, now, now); }
     ++s_ref_qtail;
+    /* A dry-queue hint must not hide newly queued work. */
+    if(gcm_ref_poll_hint_enabled())atomic_store_explicit(&s_ref_poll_due,0,memory_order_release);
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
 }
 
@@ -2781,6 +2797,14 @@ void cellGcm_fifo_kick_wait(unsigned ms)
 
 void cellGcm_ref_on_poll(void)
 {
+    const int hint=gcm_ref_poll_hint_enabled();
+    if(hint){
+        const uint64_t due=atomic_load_explicit(&s_ref_poll_due,memory_order_acquire);
+        if(due){
+            LARGE_INTEGER now;
+            if(QueryPerformanceCounter(&now)&&(uint64_t)now.QuadPart<due)return;
+        }
+    }
     if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock)) return;
     gcm_ref_publish_one();
     int dry = 0;
@@ -2791,6 +2815,13 @@ void cellGcm_ref_on_poll(void)
             s_ref_last_kick = now.QuadPart;
             dry = 1;
         }
+    }
+    if(hint){
+        uint64_t due=0;
+        const LONGLONG last=s_ref_qhead!=s_ref_qtail?s_ref_last_pub:s_ref_last_kick;
+        const LONGLONG step=s_ref_frequency.QuadPart/5000;
+        if(last>0&&step>0)due=(uint64_t)last+(uint64_t)step;
+        atomic_store_explicit(&s_ref_poll_due,due,memory_order_release);
     }
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
     if (dry && s_gcm_kick_ev) SetEvent(s_gcm_kick_ev);

@@ -33,6 +33,9 @@ static uint64_t s_jq_queue_generation[CELL_SPURS_JQ_MAX_QUEUES];
 /* Queue presence only: stale generations still need unlinking. All updates
  * share the scheduler lock and actual waiter matching remains authoritative. */
 static uint32_t s_jq_waiter_slots;
+#ifndef JQ_WAITER_CHANGED
+#define JQ_WAITER_CHANGED(slot) ((void)(slot))
+#endif
 
 static int jq_targeted_wake_enabled(void)
 {
@@ -79,6 +82,7 @@ static void jq_completion_generation_advance(uint32_t slot)
     ++s_jq_queue_generation[slot];
     for (JqCompletionWaiter* w = s_jq_targeted_waiters[slot]; w; w = w->next)
         jq_signal_completion_waiter(w);
+    JQ_WAITER_CHANGED(slot);
 }
 
 /* Returns 0 only if an opted-in wait outlives its queue generation. The
@@ -104,6 +108,7 @@ static int jq_wait_completion_locked(uint32_t slot, uint32_t mask,
         w.next = s_jq_targeted_waiters[slot];
         s_jq_targeted_waiters[slot] = &w;
         s_jq_waiter_slots |= 1u << slot;
+        JQ_WAITER_CHANGED(slot);
         while (generation == s_jq_queue_generation[slot] &&
                jq_completion_pending(slot, mask, target, id)) {
 #ifdef _WIN32
@@ -116,6 +121,7 @@ static int jq_wait_completion_locked(uint32_t slot, uint32_t mask,
         while (*link != &w) { assert(*link); link = &(*link)->next; }
         *link = w.next;
         if (!s_jq_targeted_waiters[slot]) s_jq_waiter_slots &= ~(1u << slot);
+        JQ_WAITER_CHANGED(slot);
 #ifndef _WIN32
         pthread_cond_destroy(&w.cond);
 #endif

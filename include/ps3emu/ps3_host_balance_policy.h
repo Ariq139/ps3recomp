@@ -66,4 +66,35 @@ static inline unsigned ps3_host_adaptive_capacity(unsigned cap,unsigned utilizat
     if(utilization>=75)return cap/2;
     return cap;
 }
+/* CPU time is sampled over a long wall window. Zero active weight for an
+ * idle helper; keep a small reservation for a latency-sensitive role.
+ * This is neither ready time nor proof of the processor on which it ran. */
+static inline unsigned ps3_host_activity_weight(unsigned nominal,unsigned critical,
+                                                  unsigned active_percent)
+{
+    if(active_percent>100)active_percent=100;
+    unsigned w=(nominal*active_percent+99u)/100u;
+    return w? w : critical?1u:0u;
+}
+/* Optional helpers may use spare physical cores, not merely idle SMT lanes.
+ * critical[] denotes preferred cores of registered critical roles. Hints
+ * are not hard reservations; this deliberately errs toward serial work.
+ * Do not revoke tokens already held by running helpers. */
+static inline unsigned ps3_host_pressure_capacity(const ps3_host_cpu* a,unsigned n,
+    const unsigned* critical,unsigned cap,unsigned utilization)
+{
+    unsigned limit=ps3_host_adaptive_capacity(cap,utilization),spare=0;
+    if(n>PS3_HOST_CPU_MAX)return 0;
+    for(unsigned i=0;i<n;i++){
+        if(!a[i].eligible)continue;
+        int first=1,blocked=0;
+        for(unsigned j=0;j<n;j++){
+            if(a[j].core!=a[i].core)continue;
+            if(j<i&&a[j].eligible)first=0;
+            if(critical[j]||(a[j].eligible&&a[j].load>=75u))blocked=1;
+        }
+        if(first&&!blocked)++spare;
+    }
+    return spare<limit?spare:limit;
+}
 #endif

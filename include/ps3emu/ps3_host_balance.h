@@ -12,12 +12,13 @@ typedef struct {
     HANDLE handle;
     ps3_host_role role;
     int cpu;
-    ULONGLONG changed;
+    ULONGLONG changed,cpu_ticks,sample_ms;
+    unsigned active_weight;
 } ps3_host_balance_slot;
 typedef struct {
     INIT_ONCE once;
     SRWLOCK lock;
-    unsigned mode,count,physical,cap,used,load_valid,utilization;
+    unsigned mode,count,physical,cap,used,load_valid,utilization,pressure_cap;
     int budget_enabled;
     ps3_host_cpu cpu[PS3_HOST_CPU_MAX];
     ps3_host_balance_slot slots[PS3_BALANCE_SLOTS];
@@ -36,6 +37,14 @@ __attribute__((weak)) ps3_host_balance_state g_ps3_host_balance={0};
 }
 #endif
 
+static inline int ps3_host_thread_cpu_ticks(HANDLE h,ULONGLONG* ticks)
+{
+    FILETIME create,exit,kernel,user;
+    if(!GetThreadTimes(h,&create,&exit,&kernel,&user))return 0;
+    *ticks=(((ULONGLONG)kernel.dwHighDateTime<<32)|kernel.dwLowDateTime)
+          +(((ULONGLONG)user.dwHighDateTime<<32)|user.dwLowDateTime);
+    return 1;
+}
 static inline void ps3_host_balance_reap(ps3_host_balance_state* s,unsigned* weights)
 {
     memset(weights,0,sizeof(unsigned)*PS3_HOST_CPU_MAX);
@@ -45,7 +54,7 @@ static inline void ps3_host_balance_reap(ps3_host_balance_state* s,unsigned* wei
         if(WaitForSingleObject(t->handle,0)==WAIT_OBJECT_0){
             CloseHandle(t->handle);memset(t,0,sizeof(*t));continue;
         }
-        if(t->cpu>=0&&(unsigned)t->cpu<s->count)weights[t->cpu]+=t->role.weight;
+        if(t->cpu>=0&&(unsigned)t->cpu<s->count)weights[t->cpu]+=t->active_weight;
     }
 }
 static inline int ps3_host_set_ideal(HANDLE h,unsigned cpu)
@@ -106,20 +115,42 @@ static DWORD WINAPI ps3_host_balance_monitor(LPVOID unused)
         unsigned weights[PS3_HOST_CPU_MAX];
         ps3_host_balance_reap(s,weights);
         ULONGLONG now=GetTickCount64();
+        memset(weights,0,sizeof(weights));
+        unsigned critical[PS3_HOST_CPU_MAX]={0};
+        for(unsigned i=0;i<PS3_BALANCE_SLOTS;i++){
+            ps3_host_balance_slot* t=&s->slots[i];
+            if(!t->handle||t->cpu<0||(unsigned)t->cpu>=s->count)continue;
+            ULONGLONG ticks=0;
+            if(ps3_host_thread_cpu_ticks(t->handle,&ticks)){
+                if(t->sample_ms&&now>t->sample_ms&&ticks>=t->cpu_ticks){
+                    double pct=(double)(ticks-t->cpu_ticks)/((double)(now-t->sample_ms)*100.0);
+                    unsigned busy=pct>=100.0?100u:(unsigned)pct;
+                    t->active_weight=ps3_host_activity_weight(t->role.weight,t->role.critical,busy);
+                }
+                t->sample_ms=now;t->cpu_ticks=ticks;
+            }else t->active_weight=t->role.weight;
+            weights[t->cpu]+=t->active_weight;
+        }
         /* At most one hint change per sample, at least 6 seconds per role.
          * Ignore the role's own reservation while scoring alternatives. */
         for(unsigned i=0;i<PS3_BALANCE_SLOTS;i++){
             ps3_host_balance_slot* t=&s->slots[i];
             if(!t->handle||t->cpu<0||now-t->changed<6000)continue;
-            weights[t->cpu]-=t->role.weight;
+            weights[t->cpu]-=t->active_weight;
             int next=ps3_host_pick_cpu(s->cpu,s->count,weights,t->role,t->cpu,1,100);
             if(next>=0&&next!=t->cpu&&ps3_host_set_ideal(t->handle,s->cpu[next].logical)){
                 t->cpu=next;t->role.cache=s->cpu[next].cache;t->changed=now;
-                weights[next]+=t->role.weight;
+                weights[next]+=t->active_weight;
                 break;
             }
-            weights[t->cpu]+=t->role.weight;
+            weights[t->cpu]+=t->active_weight;
         }
+        for(unsigned i=0;i<PS3_BALANCE_SLOTS;i++){
+            const ps3_host_balance_slot* t=&s->slots[i];
+            if(t->handle&&t->role.critical&&t->cpu>=0&&(unsigned)t->cpu<s->count)
+                critical[t->cpu]=1;
+        }
+        s->pressure_cap=ps3_host_pressure_capacity(s->cpu,s->count,critical,s->cap,s->utilization);
         ReleaseSRWLockExclusive(&s->lock);
     }
 done:
@@ -226,6 +257,11 @@ static inline void ps3_host_balance_place(const char* name)
     if(i<PS3_BALANCE_SLOTS&&cpu>=0&&ps3_host_set_ideal(h,s->cpu[cpu].logical)){
         ps3_host_balance_slot* t=&s->slots[i];
         t->handle=h;t->role=role;t->role.cache=s->cpu[cpu].cache;t->cpu=cpu;t->changed=GetTickCount64();
+        t->active_weight=role.weight;
+        if(ps3_host_thread_cpu_ticks(h,&t->cpu_ticks))t->sample_ms=t->changed;
+        /* Topology changed since monitor's last sample. Until feedback
+         * refreshes, do not admit extra speculative helpers. */
+        if(s->load_valid&&role.critical)s->pressure_cap=0;
         h=NULL;
     }
     ReleaseSRWLockExclusive(&s->lock);
@@ -245,7 +281,7 @@ static inline unsigned ps3_host_budget_take(unsigned requested)
     ps3_host_balance_ensure();
     if(!s->budget_enabled)return requested;
     if(!requested||!TryAcquireSRWLockExclusive(&s->lock))return 0;
-    unsigned cap=s->load_valid?ps3_host_adaptive_capacity(s->cap,s->utilization):s->cap;
+    unsigned cap=s->load_valid?s->pressure_cap:s->cap;
     unsigned n=s->used<cap?cap-s->used:0;
     if(n>requested)n=requested;
     s->used+=n;

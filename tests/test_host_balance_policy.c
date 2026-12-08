@@ -23,5 +23,18 @@ int main(void){
     assert(!ps3_host_extra_capacity(4,4,1));
     assert(ps3_host_adaptive_capacity(5,75)==2);
     assert(!ps3_host_adaptive_capacity(5,90));
-    puts("host balance topology, SMT, restrictions, load hysteresis and budget PASS");
+    assert(ps3_host_activity_weight(4,0,0)==0);
+    assert(ps3_host_activity_weight(4,1,0)==1);
+    assert(ps3_host_activity_weight(4,1,100)==4);
+    assert(ps3_host_activity_weight(4,1,51)==3);
+    unsigned critical[4]={1,0,0,0};
+    a[0].load=95;a[2].load=5;a[1].load=0;a[3].load=0;
+    assert(ps3_host_pressure_capacity(a,4,critical,3,25)==2);
+    a[1].load=75;
+    assert(ps3_host_pressure_capacity(a,4,critical,3,25)==1);
+    a[3].eligible=0;
+    assert(!ps3_host_pressure_capacity(a,4,critical,3,25));
+    a[1].load=0;a[3].eligible=1;
+    assert(!ps3_host_pressure_capacity(a,4,critical,3,90));
+    puts("host balance topology, SMT, restrictions, activity, pressure and budget PASS");
 }
