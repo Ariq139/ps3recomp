@@ -82,11 +82,15 @@ static inline const char* ps3_host_role_env(const char* role,int index,const cha
     snprintf(name,sizeof(name),"PS3_HOST_%s_%s",role,suffix);
     return getenv(name);
 }
+#include "ps3_host_balance.h"
+
 static inline void ps3_host_sched_apply(const char* role,int index)
 {
 #ifdef _WIN32
     const char* mask=ps3_host_role_env(role,index,"MASK");
     const char* priority=ps3_host_role_env(role,index,"PRIORITY");
+    /* Explicit MASK, including empty, overrides all automatic hints. */
+    if(!mask)ps3_host_balance_place(role);
     if(mask&&*mask){
         uint64_t n;
         DWORD_PTR process=0,system=0;
