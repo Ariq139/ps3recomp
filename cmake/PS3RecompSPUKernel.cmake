@@ -124,7 +124,7 @@ function(ps3recomp_outline_spu_loop target source kernel start entry exit_pc mod
             list(APPEND verification_deps
                 "${PS3RECOMP_DIR}/runtime/spu/spu_context.h"
                 "${PS3RECOMP_DIR}/runtime/spu/spu_kernel_capture.h"
-                "${PS3RECOMP_DIR}/runtime/spu/tests/spu_ls_watch_fixture.h"
+                "${PS3RECOMP_DIR}/tests/spu_ls_watch_fixture.h"
                 "${PS3RECOMP_DIR}/include/ps3emu/ps3types.h")
         endif()
         # Makefile generators may not rebuild solely on a changed command
