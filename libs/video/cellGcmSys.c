@@ -131,6 +131,14 @@ static u32 s_current_display_buffer_id = 0;
  * have no command boundary and must wait for the current FIFO batch to drain. */
 static volatile int s_flip_fifo_present_pending = 0;
 static volatile int s_flip_api_present_pending = 0;
+#include "gcm_async_present_gate.h"
+/* Host-only gate set by the explicit XRD664 FIFO owner; never a guest
+ * semaphore or a replacement flip-completion event. */
+static atomic_int s_host_present_hold;
+void cellGcm_host_present_hold(int hold)
+{
+    atomic_store_explicit(&s_host_present_hold,hold!=0,memory_order_release);
+}
 /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
 #define GCM_FLIP_MARKER 0xFEAD0100u
 /* Flips queued into the command stream by gcm_flip_into_fifo, and how many of
@@ -2432,6 +2440,9 @@ static u32 gcm_spu_block_for_put(u32 put)
  * is not, it deadlocks the title. Sweep the skipped range first. */
 static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
 {
+    /* Recovery may account skipped flips; retry only after the earlier
+     * presentation completion, never collapse the two events. */
+    if(atomic_load_explicit(&s_host_present_hold,memory_order_acquire))return;
     static int n = 0;
     if (PS3_LOG_FIRST(n, 8))
         fprintf(stderr, "[cellGcmSys] FIFO resync (%s) 0x%08X -> put 0x%08X\n",
@@ -3107,6 +3118,7 @@ static int gcm_report_hold(void)
  * RSX-thread profiles, so each is read once and cached, like the other knobs. */
 static void gcm_rsx_process_fifo_unlocked(void)
 {
+    const int present_hold=atomic_load_explicit(&s_host_present_hold,memory_order_acquire);
     const u32 resync_serial_at_start = s_fifo_resync_serial;
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
       extern unsigned long long ps3_ms_now(void);
@@ -3286,12 +3298,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
     int flip_in_method = 0;
     u32 post_flip_end = 0;
     while (s_fifo_getoff != put && (post_flip_end || budget-- > 0)) {
+        if(present_hold&&s_flip_api_present_pending){why="flip";break;}
         if (post_flip_end && s_fifo_getoff == post_flip_end) {
             why = "flip";
             break;
         }
         u32 ea = gcm_io2ea(s_fifo_getoff);
         if (!ea) {
+            if(present_hold){why="flip";break;}
             /* get is sitting on an IO offset with no mapping -- the title
              * branched into a region and then unmapped it, or the offset was
              * never valid. Breaking silently (what this did) leaves get stuck
@@ -3407,6 +3421,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             park_off = 0;
 
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
+            if(present_hold){why="flip";break;}
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
              * this word into the FIFO instead of calling any import. Execute the
              * flip (status/count/handler) and STOP this drain so the ticker's
@@ -3553,6 +3568,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
             u32 count  = (w >> 18) & 0x7FF;
             u32 method = w & 0x1FFCu;
             u32 subch  = (w >> 13) & 7;
+            if(present_hold&&!gcm_async_packet_allowed(subch,method,count,method_incrementing)){
+                why="flip";break;
+            }
             if (!gcm_fifo_method_packet_ready(s_fifo_getoff, put, count)) {
                 why = "partial-method";
                 break;
@@ -4034,7 +4052,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
     { static int burned = 0, passes = -1;
       if (passes < 0) { const char* e = getenv("GCM_FIFO_CIRCLE_PASSES");
                         passes = e ? atoi(e) : 4; }
-      if (passes && budget <= 0 && s_fifo_getoff != put) {
+      if (!present_hold && passes && budget <= 0 && s_fifo_getoff != put) {
           if (++burned >= passes) {
               static int n = 0;
               if (PS3_LOG_FIRST(n, 8))
@@ -4069,7 +4087,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * for good that way in about one New Marais run in five ("stuck-get" at a
      * self-jump with no "jump-park" before it). */
     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
-      if (s_sema_blocked_pass || s_park_pass || s_report_hold_pass) {
+      if (present_hold || s_sema_blocked_pass || s_park_pass || s_report_hold_pass) {
           stuck = 0; last = s_fifo_getoff;
           s_sema_blocked_pass = 0; s_park_pass = 0; s_report_hold_pass = 0; }
       else if (s_fifo_getoff == last && s_fifo_getoff != put) {
@@ -4109,7 +4127,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * does, rather than tracking a second copy of the ring's geometry. */
     /* Not on a segmented ring: its `begin` is the current segment, and the
      * segment callback (gcm_fifo_next_segment) keeps the title inside it. */
-    if (s_gcm_ctx_out_ea && !(s_seg_size && vm_read32(s_gcm_ctx_out_ea) == s_gcm_context_ea)) {
+    if (!present_hold && s_gcm_ctx_out_ea && !(s_seg_size && vm_read32(s_gcm_ctx_out_ea) == s_gcm_context_ea)) {
         u32 ctx = vm_read32(s_gcm_ctx_out_ea);
         u32 begin = ctx ? vm_read32(ctx + 0x0) : 0;
         u32 end   = ctx ? vm_read32(ctx + 0x4) : 0;

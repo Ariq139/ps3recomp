@@ -664,6 +664,7 @@ typedef struct {
 } D3D12State;
 
 static D3D12State s_d3d;
+#include "rsx_d3d12_async_present.h"
 /* Used by initialization before the frame-sync helper definitions. */
 static int s_gpu_work_pending;
 static int s_batch_slot_acquired;
@@ -1104,7 +1105,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CLOSE:
         s_d3d.window_closed = 1;
-        DestroyWindow(hwnd);
+        if(!s_async_present.active)DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         d3d12_release_keyboard();
@@ -1131,7 +1132,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == VK_ESCAPE) {
             if (msg == WM_KEYDOWN) {
                 s_d3d.window_closed = 1;
-                DestroyWindow(hwnd);
+                if(!s_async_present.active)DestroyWindow(hwnd);
             }
         }
         if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP)
@@ -1504,10 +1505,16 @@ static int init_d3d12(u32 width, u32 height)
     sc_desc.BufferCount = FRAME_COUNT;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
+    d3d12_async_prepare(width,height);
     IDXGISwapChain1* swap_chain1 = NULL;
     hr = factory->lpVtbl->CreateSwapChainForHwnd(
-        factory, (IUnknown*)s_d3d.cmd_queue,
+        factory, (IUnknown*)(s_async_present.active?s_async_present.queue:s_d3d.cmd_queue),
         s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
+    if(FAILED(hr)&&s_async_present.active){
+        d3d12_async_release();
+        hr=factory->lpVtbl->CreateSwapChainForHwnd(factory,(IUnknown*)s_d3d.cmd_queue,
+            s_d3d.hwnd,&sc_desc,NULL,NULL,&swap_chain1);
+    }
     if (FAILED(hr)) {
         printf("[D3D12] ERROR: CreateSwapChainForHwnd failed (0x%08lX)\n", hr);
         factory->lpVtbl->Release(factory);
@@ -1527,7 +1534,7 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
     }
 
-    s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+    s_d3d.frame_index = s_async_present.active?0:s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
 
     /* Create RTV descriptor heap */
     D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc = {0};
@@ -1545,9 +1552,19 @@ static int init_d3d12(u32 width, u32 height)
     s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv_handle);
 
     for (u32 i = 0; i < FRAME_COUNT; i++) {
-        hr = s_d3d.swap_chain->lpVtbl->GetBuffer(
-            s_d3d.swap_chain, i, &IID_ID3D12Resource, (void**)&s_d3d.render_targets[i]);
-        if (FAILED(hr)) return -1;
+        if(s_async_present.active){
+            hr=s_d3d.swap_chain->lpVtbl->GetBuffer(s_d3d.swap_chain,i,
+                 &IID_ID3D12Resource,(void**)&s_async_present.swap[i]);
+            if(FAILED(hr))return -1;
+            /* Distinct from DXGI buffers. Keep one backend-owned reference;
+             * the async state owns its own reference until worker shutdown. */
+            s_d3d.render_targets[i]=s_async_present.stage[i];
+            s_d3d.render_targets[i]->lpVtbl->AddRef(s_d3d.render_targets[i]);
+        }else{
+            hr = s_d3d.swap_chain->lpVtbl->GetBuffer(
+                s_d3d.swap_chain, i, &IID_ID3D12Resource, (void**)&s_d3d.render_targets[i]);
+            if (FAILED(hr)) return -1;
+        }
 
         s_d3d.device->lpVtbl->CreateRenderTargetView(
             s_d3d.device, s_d3d.render_targets[i], NULL, rtv_handle);
@@ -2329,7 +2346,10 @@ static u8* d3d12_legacy_vertex_slot_base(void)
 static void move_to_next_frame(int presented)
 {
     if (!presented) return;
-    s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+    if(s_async_present.active){
+        s_d3d.frame_index=(s_d3d.frame_index+1u)%FRAME_COUNT;
+        d3d12_async_reuse(s_d3d.frame_index);
+    }else s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
 
     const u64 target = s_d3d.fence_values[s_d3d.frame_index];
     if (wait_for_fence_value(target, "backbuffer-retire") &&
@@ -10960,7 +10980,12 @@ skip_dump_consider: ;
       } }
 
     /* Present */
-    if (s_present_this_frame) {
+    if(s_present_this_frame&&s_async_present.active){
+        d3d12_async_submit(fi,s_d3d.last_fence_value);
+        /* Other backend present entry points keep their synchronous API.
+         * Only the explicit runner handoff may return with a packet pending. */
+        if(!s_async_return_allowed)d3d12_async_wait_cpu();
+    }else if (s_present_this_frame) {
         const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         const HRESULT hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
         if (ft0) {
@@ -14099,6 +14124,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 
     /* Initialize D3D12 */
     if (init_d3d12(width, height) != 0) {
+        d3d12_async_release();
         printf("[D3D12] ERROR: D3D12 initialization failed\n");
         return -1;
     }
@@ -14128,6 +14154,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     rsx_set_backend(&s_d3d12_backend);
 
     s_d3d.initialized = 1;
+    d3d12_async_start();
     s_d3d.last_fps_time = GetTickCount64();
     rsx_vertex_workers_start();
 
@@ -14138,6 +14165,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 
 void rsx_d3d12_backend_shutdown(void)
 {
+    d3d12_async_stop();
     d3d12_fp_warm_clear();
     rsx_vertex_workers_stop();
     for (u32 i = 0; i < FRAME_COUNT; ++i) rsx_raw_upload_destroy(&s_raw_upload_cache[i]);
@@ -14159,7 +14187,11 @@ void rsx_d3d12_backend_shutdown(void)
     memset(s_d3d.vp_tex_bucket, 0, sizeof(s_d3d.vp_tex_bucket));
     if (!s_d3d.initialized) return;
 
+    /* Retire any cross-queue reuse wait that followed the last renderer
+     * signal before releasing the display fence/queue. */
+    if(s_async_present.active)d3d12_signal_submission(FRAME_COUNT);
     wait_for_gpu();
+    d3d12_async_release();
     d3d12_collect_retired(1);
     rsx_gpu_timer_destroy(&s_gpu_timer);
     d3d12_decode_destroy();
@@ -14286,6 +14318,30 @@ int rsx_d3d12_backend_pump_messages(void)
         return -1;
     }
     return 0;
+}
+
+void rsx_d3d12_backend_request_async_present(void* kick)
+{
+    const char* e=getenv("RSX_D3D12_ASYNC_PRESENT");
+    if(!e||strcmp(e,"1"))return;
+    const char* pacing=getenv("PS3RECOMP_GCM_FLIP_PACING");
+    const char* fake_get=getenv("GCM_GET_EQ_PUT");
+    const char* live=getenv("RSX_LIVE_DRAW");
+    const char* engine=getenv("PS3RECOMP_RSX_ENGINE");
+    if((pacing&&!strcmp(pacing,"adaptive"))||(fake_get&&atoi(fake_get))||
+       (live&&atoi(live))||(engine&&*engine&&strcmp(engine,"legacy"))){
+        fprintf(stderr,"[d3d12 async] incompatible flip pacing, fake GET or alternate renderer; disabled\n");
+        return;
+    }
+    s_async_present_requested=1;s_async_present_kick=(HANDLE)kick;
+}
+int rsx_d3d12_backend_async_pending(void){return d3d12_async_pending();}
+int rsx_d3d12_backend_present_async(void)
+{
+    s_async_return_allowed=1;
+    rsx_d3d12_backend_present();
+    s_async_return_allowed=0;
+    return d3d12_async_pending();
 }
 
 void rsx_d3d12_backend_present(void)
@@ -14417,5 +14473,8 @@ int rsx_d3d12_backend_init(u32 w, u32 h, const char* t)
 void rsx_d3d12_backend_shutdown(void) {}
 int rsx_d3d12_backend_pump_messages(void) { return 0; }
 void rsx_d3d12_backend_present(void) {}
+void rsx_d3d12_backend_request_async_present(void* kick){(void)kick;}
+int rsx_d3d12_backend_async_pending(void){return 0;}
+int rsx_d3d12_backend_present_async(void){return 0;}
 
 #endif /* _WIN32 */
