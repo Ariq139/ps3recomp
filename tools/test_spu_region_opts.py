@@ -45,6 +45,23 @@ class Regions(unittest.TestCase):
         broken=seq[:2]+[store,load(6,1,16,12),load(8,1,32,16)]
         self.assertEqual(optimize_spu_regions(broken,ls_region=True),broken)
         self.assertEqual(optimize_spu_regions(list(map(str,seq)),ls_region=True),list(map(str,seq)))
+    def test_disjoint_ls_stores(self):
+        def load(reg,off,pc,base=1):
+            return tagged(f"ctx->gpr[{reg}] = spu_ls_read128(ctx, ctx->gpr[{base}]._u32[0] + {off});",pc,"lqd")
+        def store(off,base=1):
+            return tagged(f"spu_ls_write128(ctx, ctx->gpr[{base}]._u32[0] + {off}, ctx->gpr[7]);",8,"stqd")
+        seq=[load(3,16,0),load(4,32,4),store(48),load(5,16,12),load(6,32,16)]
+        text="\n".join(optimize_spu_regions(seq,ls_region=True))
+        self.assertIn("ctx->gpr[5] = _ls_region_0;",text)
+        self.assertIn("ctx->gpr[6] = _ls_region_1;",text)
+        for off,base in ((16,1),(16+0x40000,1),(17,1),(48,2)):
+            bad=seq[:2]+[store(off,base)]+seq[3:]
+            text="\n".join(optimize_spu_regions(bad,ls_region=True))
+            self.assertNotIn("ctx->gpr[5] = _ls_region_0;",text)
+        # A base write must invalidate even otherwise-disjoint saved blocks.
+        clobber=tagged("ctx->gpr[1] = spu_ai(ctx->gpr[1], 16);",12,"ai")
+        bad=seq[:3]+[clobber,load(5,16,16),load(6,32,20)]
+        self.assertNotIn("ctx->gpr[5] = _ls_region_0;","\n".join(optimize_spu_regions(bad,ls_region=True)))
     def test_pair(self):
         a=tagged("ctx->gpr[1] = spu_fma(ctx->gpr[2], ctx->gpr[3], ctx->gpr[4]);",0,"fma")
         b=tagged("ctx->gpr[5] = spu_fma(ctx->gpr[6], ctx->gpr[7], ctx->gpr[8]);",4,"fma")

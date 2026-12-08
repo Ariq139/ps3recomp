@@ -121,6 +121,21 @@ try: emit(exit_pc=0x114)
 except ValueError: pass
 else: raise AssertionError('wrong instruction-count boundary accepted')
 print('fourteen unsupported CFG/alias/channel/boundary cases rejected PASS')
+# Head-entry loops need not start with an artificial skip-to-body branch.
+head=SOURCE.replace('    goto loc_00000104;\n','    ctx->gpr[3] = spu_il(1);\n')
+for mode in ('CAPTURE','NATIVE'):
+    out,info=outline(head.encode(),'kernel',0x100,0x100,0x110,mode)
+    assert info['entry']==0x100 and info['instructions']==4
+    assert b'loc_00000100:' in out
+    if mode=='CAPTURE':
+        assert b'spu_kernel_capture_invoke(ctx, 0x100u,' in out
+bad=head.replace('    ctx->gpr[3] = spu_il(1);','    goto loc_00000104;')
+try:
+    outline(bad.encode(),'kernel',0x100,0x100,0x110,'CAPTURE')
+except ValueError:
+    pass
+else:
+    raise AssertionError('head-entry loop accepted external interior entry')
 
 DRIVER=r'''
 #include "spu_helpers.h"

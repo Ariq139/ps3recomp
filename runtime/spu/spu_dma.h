@@ -537,12 +537,26 @@ static inline void mfc_copy_put(spu_context* spu,uint32_t ea,uint8_t* ea_ptr,
          * Resume after each notification rather than carrying a bitmap
          * byte snapshot across the lock/unlock boundary. */
         uint32_t a = spu_coh_next_reserved(a0, a1);
-        while (a != UINT32_MAX) {
-            spu_lockline_lock();
-            spu_coh_notify_write_except(a, spu);
-            spu_lockline_unlock();
-            if (a == a1) break; /* also avoids wrap at 0xffffff80 */
-            a = spu_coh_next_reserved(a + 128u, a1);
+        /* Only pay for the experiment when the fresh scan actually finds
+         * a mark. Keep the same ascending notifications, never recopy a
+         * line, and re-read the bitmap after every callback. */
+        if (a != UINT32_MAX) {
+            static int batch_mode = -1;
+            int batch = __atomic_load_n(&batch_mode,__ATOMIC_RELAXED);
+            if (batch < 0) {
+                const char* e=getenv("SPU_DMA_BATCH_RESERVATION_NOTIFY");
+                batch=e && !strcmp(e,"1");
+                __atomic_store_n(&batch_mode,batch,__ATOMIC_RELAXED);
+            }
+            if (batch) spu_lockline_lock();
+            while (a != UINT32_MAX) {
+                if (!batch) spu_lockline_lock();
+                spu_coh_notify_write_except(a, spu);
+                if (!batch) spu_lockline_unlock();
+                if (a == a1) break; /* also avoids wrap at 0xffffff80 */
+                a = spu_coh_next_reserved(a + 128u, a1);
+            }
+            if (batch) spu_lockline_unlock();
         }
     }
 }

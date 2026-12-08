@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Outline a validated pure generated-SPU loop into a build-cache source copy.
 
-Only the generated one-line-per-instruction subset is supported. Entry must
-skip to a label within the loop; the last instruction is its sole backedge.
+Only the generated one-line-per-instruction subset is supported. Entry may
+be the loop head or a label within the loop; the last instruction is its sole backedge.
 No source input is overwritten, and no guest instruction is synthesized.
 """
 import argparse
@@ -28,7 +28,7 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
     mode = mode.upper()
     if mode not in ('OFF', 'CAPTURE', 'NATIVE'):
         raise ValueError('unsupported outline mode')
-    if not 0 <= start < entry < exit_pc <= 0x40000 or any(x & 3 for x in (start, entry, exit_pc)):
+    if not 0 <= start <= entry < exit_pc <= 0x40000 or any(x & 3 for x in (start, entry, exit_pc)):
         raise ValueError('outline addresses must be ordered aligned local-store PCs')
     name = function + '_loop_%08X_%08X' % (start, exit_pc)
     info = dict(version=1, function=function, start=start, entry=entry, exit=exit_pc,
@@ -75,15 +75,22 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
     if re.search(r'\bgoto\s*\*|&&\s*loc_', plain):
         raise ValueError('computed branches and label addresses are unsupported')
     incoming = set(re.findall(r'\bgoto\s+(\w+)\s*;', outside)) & internal
-    if incoming != {entry_label}:
+    if incoming - {entry_label} or (entry != start and incoming != {entry_label}):
         raise ValueError('outside branches must enter only at '+entry_label)
     prefix_lines = [line.strip() for line in plain[:begin].splitlines() if line.strip()]
-    if (not prefix_lines or
-            not re.fullmatch(r'goto\s+'+entry_label+r'\s*;', prefix_lines[-1]) or
-            (len(prefix_lines) > 1 and not prefix_lines[-2].endswith(';') and
-             not (len(prefix_lines) == 2 and prefix_lines[-2].endswith('{'))) or
-            plain[:begin].count('{') - plain[:begin].count('}') != 1):
-        raise ValueError('prefix must end with a bare unconditional branch to the entry')
+    if not prefix_lines or plain[:begin].count('{') - plain[:begin].count('}') != 1:
+        raise ValueError('loop must begin at function scope')
+    if entry != start:
+        if (not re.fullmatch(r'goto\s+'+entry_label+r'\s*;', prefix_lines[-1]) or
+                (len(prefix_lines) > 1 and not prefix_lines[-2].endswith(';') and
+                 not (len(prefix_lines) == 2 and prefix_lines[-2].endswith('{')))):
+            raise ValueError('prefix must end with a bare unconditional branch to the entry')
+    # Head entry retains the existing head label in the caller, so both
+    # natural fallthrough and incoming gotos invoke the same helper. Reject
+    # structured prefix edges that might bind the new call as a body.
+    elif not (prefix_lines[-1].endswith(';') or
+              (len(prefix_lines)==1 and prefix_lines[-1].endswith('{'))):
+        raise ValueError('head entry requires a complete preceding statement')
     instructions = []
     for line in region_plain.splitlines():
         line = line.strip()
