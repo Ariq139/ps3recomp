@@ -6,7 +6,7 @@
 #include <string.h>
 
 static unsigned char bitmap[1u << (32 - SPU_COH_LINE_SHIFT - 3)];
-static spu_coh_summary summary = { bitmap, {0} };
+static spu_coh_summary summary = { bitmap, {0}, {0} };
 static int indexed;
 
 static void mark(uint32_t addr)
@@ -102,6 +102,14 @@ int main(void)
     assert(spu_coh_next_reserved(0x10000000u,0x20000000u)==UINT32_MAX);
     mark(0x18000080u);
     assert(spu_coh_next_reserved(0x10000000u,0x20000000u)==0x18000080u);
+    /* Sparse subgroups, all eight boundaries, and partial ranges. */
+    for (unsigned i=0;i<8;++i)mark(0x31000000u+i*8192u+4096u);
+    for (unsigned i=0;i<8;++i) {
+        uint32_t first=0x31000000u+i*8192u;
+        check_range(first,first+8191u);
+        check_range(first+4097u,first+8191u);
+    }
+    check_range(0x31000001u,0x3100ffffu);
     /* A different publisher must retain the authoritative flat scan. */
     static unsigned char other[sizeof bitmap];
     other[1]=1;

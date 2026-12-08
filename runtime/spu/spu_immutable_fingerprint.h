@@ -10,12 +10,14 @@
 typedef struct spu_immutable_fingerprint {
     atomic_uint ready;
     atomic_uint_fast64_t value;
+    atomic_uint_fast64_t dispatch_token; /* owning registry epoch and slot */
 } spu_immutable_fingerprint;
 
 static inline void spu_immutable_fingerprint_init(spu_immutable_fingerprint* f)
 {
     atomic_init(&f->ready, 0u);
     atomic_init(&f->value, 0u);
+    atomic_init(&f->dispatch_token, 0u);
 }
 
 static inline uint64_t spu_immutable_fingerprint_get(spu_immutable_fingerprint* f,

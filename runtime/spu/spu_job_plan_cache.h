@@ -3,9 +3,9 @@
 #include "spu_job_reset_plan.h"
 #include "spu_stage_copy_plan.h"
 
-/* Worker-private, bounded cache of pure planning results. Cache descriptor
- * bytes and every scalar input, never guest payloads or host/LS pointers.
- * The caller supplies only immutable descriptor snapshots. */
+/* Worker-private, bounded cache of pure planning results. Compare only
+ * descriptor inputs read by each planner and every scalar input. Never
+ * cache guest payloads or host/LS pointers. Immutable descriptors only. */
 #define SPU_JOB_PLAN_SLOTS 4u
 typedef struct {
     uint32_t size, args[8];
@@ -33,6 +33,41 @@ static inline int spu_job_plan_match(const spu_job_plan_key* k,
     return k->size == size && !memcmp(k->args, args, sizeof(k->args)) &&
         !memcmp(k->descriptor, desc, size);
 }
+/* All invalid descriptor shapes retain the exact original key. For valid
+ * shapes reset geometry depends on size, whether an entry is skipped,
+ * and EA+size wrap, not the actual nonzero guest source address. */
+static inline int spu_job_plan_list_valid(uint32_t size,uint32_t dma,uint32_t nc)
+{
+    return (size==128u || size==256u) && nc<=4u &&
+        (uint64_t)dma+nc<=(size-48u)/8u;
+}
+static inline int spu_job_plan_reset_match(const spu_job_plan_key* k,
+    const uint8_t* desc,uint32_t size,const uint32_t args[8])
+{
+    if(k->size!=size || memcmp(k->args,args,sizeof(k->args)))return 0;
+    const uint32_t dma=args[5],nc=args[6];
+    if(!spu_job_plan_list_valid(size,dma,nc))
+        return spu_job_plan_match(k,desc,size,args);
+    for(uint32_t i=0;i<dma+nc;++i) {
+        const uint8_t* a=k->descriptor+48u+8u*i;
+        const uint8_t* b=desc+48u+8u*i;
+        const uint32_t mask=i<dma?0x7fffu:UINT32_MAX;
+        const uint32_t as=spu_job_reset_be32(a)&mask,bs=spu_job_reset_be32(b)&mask;
+        const uint32_t ae=spu_job_reset_be32(a+4),be=spu_job_reset_be32(b+4);
+        if((!as || !ae) && (!bs || !be))continue;
+        if(as!=bs || !ae || !be ||
+           (((uint64_t)ae+as>0x100000000ull)!=((uint64_t)be+bs>0x100000000ull)))return 0;
+    }
+    return 1;
+}
+static inline int spu_job_plan_stage_match(const spu_job_plan_key* k,
+    const uint8_t* desc,uint32_t size,const uint32_t args[8])
+{
+    if(k->size!=size || memcmp(k->args,args,sizeof(k->args)))return 0;
+    if(!spu_job_plan_list_valid(size,args[0],args[1]))
+        return spu_job_plan_match(k,desc,size,args);
+    return !memcmp(k->descriptor+48u,desc+48u,8u*(args[0]+args[1]));
+}
 static inline void spu_job_plan_key_set(spu_job_plan_key* k,
     const uint8_t* desc, uint32_t size, const uint32_t args[8])
 {
@@ -50,7 +85,7 @@ static inline int spu_job_reset_cached(spu_job_plan_cache* cache,
     const uint32_t args[8] = {binary,io,out,stack,scratch,dma,ncache,0};
     for (unsigned i=0; i<SPU_JOB_PLAN_SLOTS; ++i) {
         const spu_job_reset_cached_entry* e=&cache->reset[i];
-        if (spu_job_plan_match(&e->key,desc,size,args)) {
+        if (spu_job_plan_reset_match(&e->key,desc,size,args)) {
             *plan=e->plan;
             return e->result;
         }
@@ -71,7 +106,7 @@ static inline int spu_stage_cached(spu_job_plan_cache* cache, spu_stage_plan* pl
     const uint32_t args[8] = {dma,ncache,io,start,0,0,0,0};
     for (unsigned i=0; i<SPU_JOB_PLAN_SLOTS; ++i) {
         const spu_stage_cached_entry* e=&cache->stage[i];
-        if (spu_job_plan_match(&e->key,desc,size,args)) {
+        if (spu_job_plan_stage_match(&e->key,desc,size,args)) {
             *plan=e->plan;
             return e->result;
         }

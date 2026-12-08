@@ -192,7 +192,7 @@ void spu_lockline_lock(void)
 
 static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
 #if defined(PS3RECOMP_OPTIMIZE) && PS3RECOMP_OPTIMIZE
-static spu_coh_summary s_coh_summary = { s_coh_bitmap, {0} };
+static spu_coh_summary s_coh_summary = { s_coh_bitmap, {0}, {0} };
 #endif
 
 /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR

@@ -351,6 +351,14 @@ typedef struct {
 
 static spu_workload_entry s_registry[SPU_WORKLOAD_MAX];
 static unsigned           s_registry_count = 0;
+/* Registration is a setup/quiescent operation, as for the existing registry.
+ * Epoch zero permanently disables caching on saturation. Entries retain their
+ * positions, and cached hits read the current fn/image/ABI, not stale copies. */
+static uint32_t s_job_dispatch_epoch = 1u;
+static void spu_job_dispatch_epoch_bump(void)
+{
+    if (s_job_dispatch_epoch) ++s_job_dispatch_epoch;
+}
 
 /* Exact fingerprints are unique by registration contract. Keep the existing
  * array in registration order for image-id and masked matching; this index
@@ -415,6 +423,7 @@ void spu_workload_register_raw_region(const uint8_t* bytes, uint32_t size,
     r->image_id = image_id; r->name = name;
     memset(&r->job_abi, 0, sizeof(r->job_abi));
     r->job_abi.context_tag = 20u;
+    spu_job_dispatch_epoch_bump();
 }
 
 void spu_workload_set_raw_region_context2(int image_id, uint32_t tag)
@@ -461,7 +470,7 @@ int spu_workload_job_uses_context2(int image_id)
 
 static spu_lifted_entry_fn find_raw_region(const uint8_t* bytes, uint32_t size,
                                           int* image_id,
-                                          spu_job_abi* job_abi_out)
+                                          spu_job_abi* job_abi_out, unsigned* slot_out)
 {
     static atomic_uint reported[SPU_WORKLOAD_MAX];
     if (size < 64) return NULL;
@@ -471,6 +480,7 @@ static spu_lifted_entry_fn find_raw_region(const uint8_t* bytes, uint32_t size,
             !memcmp(bytes, r->bytes, size)) {
             *image_id = r->image_id;
             if (job_abi_out) *job_abi_out = r->job_abi;
+            if (slot_out) *slot_out = i;
             if (getenv("SPU_IMAGE_MATCH_TRACE") &&
                 !atomic_exchange_explicit(&reported[i], 1, memory_order_relaxed))
                 fprintf(stderr, "[SPU] raw-region match image=%d size=%u name='%s'\n",
@@ -509,6 +519,7 @@ void spu_workload_register_img(uint64_t fingerprint, spu_lifted_entry_fn fn,
            sizeof(s_registry[s_registry_count].job_abi));
     s_registry[s_registry_count].job_abi.context_tag = 20u;
     s_registry_index[slot] = ++s_registry_count;
+    spu_job_dispatch_epoch_bump();
 }
 
 void spu_workload_set_job_context_tag(uint64_t fingerprint, uint32_t value)
@@ -1820,13 +1831,43 @@ static int spu_workload_dispatch_job_internal(const uint8_t* image,
     spu_lifted_entry_fn fn = NULL;
     int image_id = 0;
     spu_job_abi job_abi = { 0u, 20u, 0u, 0u, 0u };
-    const spu_workload_entry* e = spu_workload_find_exact(fp);
-    if (e) {
-        fn = e->fn;
-        image_id = e->image_id;
-        job_abi = e->job_abi;
+    /* Cache identity only on the lifetime-pinned immutable image, never a
+     * guest address or hash alone. Exact registration precedes raw matching;
+     * a new registration invalidates either cached result. No misses cached. */
+    const char* dispatch_env = ps3_env_once("SPU_JOB_RESOLVED_CACHE");
+    const int resolved_cache = fingerprint && dispatch_env &&
+        !strcmp(dispatch_env,"1") && !ps3_env_once("SPU_IMAGE_MATCH_TRACE") &&
+        s_job_dispatch_epoch;
+    const uint32_t epoch = s_job_dispatch_epoch;
+    const uint64_t token = resolved_cache ?
+        atomic_load_explicit(&fingerprint->dispatch_token,memory_order_acquire) : 0;
+    if ((uint32_t)(token >> 32) == epoch && (uint32_t)token) {
+        const uint32_t link=(uint32_t)token;
+        const unsigned slot=(link & 0x7fffffffu)-1u;
+        if ((link & 0x80000000u) && slot < s_raw_region_count) {
+            const spu_raw_region* r=&s_raw_regions[slot];
+            fn=r->fn;image_id=r->image_id;job_abi=r->job_abi;
+        } else if (!(link & 0x80000000u) && slot < s_registry_count &&
+                   s_registry[slot].fp==fp) {
+            const spu_workload_entry* e=&s_registry[slot];
+            fn=e->fn;image_id=e->image_id;job_abi=e->job_abi;
+        }
     }
-    if (!fn) fn = find_raw_region(image, image_size, &image_id, &job_abi);
+    if (!fn) {
+        uint32_t link=0;
+        const spu_workload_entry* e=spu_workload_find_exact(fp);
+        if (e) {
+            fn=e->fn;image_id=e->image_id;job_abi=e->job_abi;
+            link=(uint32_t)(e-s_registry)+1u;
+        } else {
+            unsigned slot=0;
+            fn=find_raw_region(image,image_size,&image_id,&job_abi,&slot);
+            if(fn)link=0x80000000u|(slot+1u);
+        }
+        if (resolved_cache && fn && link)
+            atomic_store_explicit(&fingerprint->dispatch_token,
+                ((uint64_t)epoch<<32)|link,memory_order_release);
+    }
     if (ft_lookup) {
         const uint64_t now = ps3_ft_now();
         const uint32_t tid = ps3_ft_host_tid();

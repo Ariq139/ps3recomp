@@ -60,6 +60,8 @@ SPU_COH_SHARED const unsigned char* g_spu_coh_bits = 0;
 typedef struct spu_coh_summary {
     const unsigned char* owner;
     unsigned char groups[SPU_COH_SUMMARY_BYTES];
+    /* One byte per 64 KiB coarse group: bit per 8 KiB subgroup. */
+    unsigned char subgroups[SPU_COH_SUMMARY_BYTES * 8u];
 } spu_coh_summary;
 SPU_COH_SHARED const spu_coh_summary* g_spu_coh_summary = 0;
 
@@ -77,6 +79,8 @@ static inline void spu_coh_bitmap_mark_indexed(unsigned char* bitmap,
         const uint32_t group = b >> SPU_COH_SUMMARY_SHIFT;
         spu_coh_bitmap_mark_bit(&summary->groups[group >> 3],
                                  (unsigned char)(1u << (group & 7u)));
+        spu_coh_bitmap_mark_bit(&summary->subgroups[group],
+                                 (unsigned char)(1u << ((b >> 3) & 7u)));
     }
     spu_coh_bitmap_mark_bit(&bitmap[b], bit);
 }
@@ -129,12 +133,21 @@ static inline uint32_t spu_coh_next_reserved(uint32_t first, uint32_t last)
         const uint32_t group_start = next_group << SPU_COH_SUMMARY_SHIFT;
         if (b < group_start) b = group_start;
         const uint32_t group_end = group_start + (1u << SPU_COH_SUMMARY_SHIFT);
-        for (; b < group_end && b <= b1; ++b) {
-            unsigned marked = __atomic_load_n(&bits[b], __ATOMIC_ACQUIRE);
-            if (b == b0) marked &= 0xFFu << (lo & 7u);
-            if (b == b1) marked &= 0xFFu >> (7u - (hi & 7u));
-            if (marked)
-                return ((b << 3) + (uint32_t)__builtin_ctz(marked)) << SPU_COH_LINE_SHIFT;
+        while (b < group_end && b <= b1) {
+            const unsigned sub = (unsigned)__atomic_load_n(
+                &summary->subgroups[next_group], __ATOMIC_ACQUIRE) &
+                (0xffu << ((b >> 3) & 7u));
+            if (!sub) { b = group_end; break; }
+            const uint32_t start = group_start + 8u*(uint32_t)__builtin_ctz(sub);
+            if (b < start) b = start;
+            const uint32_t end = start + 8u;
+            for (; b < end && b <= b1; ++b) {
+                unsigned marked = __atomic_load_n(&bits[b], __ATOMIC_ACQUIRE);
+                if (b == b0) marked &= 0xFFu << (lo & 7u);
+                if (b == b1) marked &= 0xFFu >> (7u - (hi & 7u));
+                if (marked)
+                    return ((b << 3) + (uint32_t)__builtin_ctz(marked)) << SPU_COH_LINE_SHIFT;
+            }
         }
     }
     return UINT32_MAX;
