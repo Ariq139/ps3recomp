@@ -42,6 +42,7 @@
  */
 
 #include "rsx_dispatch.h"
+#include "rsx_vp_upload.h"
 #include "cellGcmSys.h"
 #include "rsx_commands.h"
 
@@ -303,13 +304,6 @@ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u3
     memcpy(rsx->vp, words, count * sizeof(u32));
 }
 
-static inline void rsx_dispatch_constant_write(rsx_dispatch* rsx,u32 slot,u32 lane,u32 value)
-{
-    if(rsx->constants_track && rsx->constants[slot][lane]!=value)
-        rsx->constants_dirty|=1u<<(slot/16u);
-    rsx->constants[slot][lane]=value;
-}
-
 void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, u32 count)
 {
     const u32 max_words = RSX_DSP_NUM_CONSTANTS * 4;
@@ -371,54 +365,6 @@ static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
     }
 }
 
-/* One published, incrementing shader packet. All methods are confined to
- * pure register-file upload windows: no callbacks, draws, labels or flip.
- * Preserve the scalar seen counters, load pointer, wrap and VP generation
- * updates. A rejected run is side-effect-free. */
-int rsx_dispatch_vp_run(rsx_dispatch* rsx, u32 method, const u8* src, u32 count)
-{
-    if (!rsx || !src || !count || count > 32 || (method & 3u)) return 0;
-    const u32 end = method + count * 4u;
-    const int program = method >= M_VP_UPLOAD_INST &&
-        method < M_VP_UPLOAD_INST + 128u && end <= M_VP_UPLOAD_INST + 128u;
-    const int constant = method >= M_VP_UPLOAD_CONST &&
-        method < M_VP_UPLOAD_CONST + 128u && end <= M_VP_UPLOAD_CONST + 128u;
-    if (!program && !constant) return 0;
-    static int diagnostics = -1;
-    if (diagnostics < 0) diagnostics = getenv("RSX_CONST_LOG") != NULL;
-    if (diagnostics) return 0;
-    const u32 idx = method >> 2;
-    /* Decode the exact bytes once as native words. Fixed-size chunks allow
-     * compiler vectorization without overreading the published packet. */
-    u32 words[32];
-    for (u32 i=0;i<count;++i) {
-        const u8* p=src+i*4u;
-        words[i]=((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3];
-    }
-    if (program) {
-        u32* load=&rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
-        for (u32 i=0;i<count;++i) {
-            const u32 lane=((method-M_VP_UPLOAD_INST)/4u+i)&3u;
-            const u32 arg=words[i], pos=*load*4u+lane;
-            ++rsx->seen[idx+i]; rsx->regs[idx+i]=arg;
-            if (pos < RSX_DSP_VP_WORDS) {
-                if (rsx->vp_generation.epoch && rsx->vp[pos]!=arg)
-                    rsx_vp_generation_mark(&rsx->vp_generation,pos*4u,4u);
-                rsx->vp[pos]=arg;
-            }
-            if (lane==3) ++*load;
-        }
-    } else {
-        const u32 load=rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
-        for (u32 i=0;i<count;++i) {
-            const u32 word=(method-M_VP_UPLOAD_CONST)/4u+i, slot=load+(word>>2);
-            ++rsx->seen[idx+i]; rsx->regs[idx+i]=words[i];
-            if (slot<RSX_DSP_NUM_CONSTANTS) rsx_dispatch_constant_write(rsx,slot,word&3u,words[i]);
-        }
-    }
-    return 1;
-}
-
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
 {
     method &= 0xFFFFC;
@@ -466,31 +412,14 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
          method == 0x0A84))     /* SCALED4S second word */
         rsx->sink.immediate_vertex(rsx->sink.user, rsx);
 
-    /* Transform program upload window: word goes to instruction slot
-     * VP_UPLOAD_FROM_ID; the load pointer advances after every completed
-     * vec4 (hardware auto-increment, confirmed against the RPCS3 oracle). */
-    if (method >= M_VP_UPLOAD_INST && method < M_VP_UPLOAD_INST + 32 * 4) {
-        const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
-        u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
-        const u32 pos = *load * 4 + lane;
-        if (pos < RSX_DSP_VP_WORDS) {
-            if (rsx->vp_generation.epoch && rsx->vp[pos]!=arg)
-                rsx_vp_generation_mark(&rsx->vp_generation,pos*4u,4u);
-            rsx->vp[pos] = arg;
-        }
-        if (lane == 3)
-            (*load)++;
+    /* Preserve the same upload-window state changes in the scalar handler and
+     * the bounded bulk path. */
+    const int upload_kind = rsx_dispatch_vp_upload_word(rsx, method, arg);
+    if (upload_kind == RSX_VP_UPLOAD_PROGRAM)
         return;
-    }
-
-    /* Transform constant upload window: word i of the burst writes
-     * constants[VP_UPLOAD_CONST_ID + i/4][i%4]; the load pointer does NOT
-     * advance. */
-    if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4) {
+    if (upload_kind == RSX_VP_UPLOAD_CONSTANT) {
         const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
         const u32 slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
-        if (slot < RSX_DSP_NUM_CONSTANTS)
-            rsx_dispatch_constant_write(rsx,slot,word&3u,arg);
         /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
          * slot range (first 400) -- what a shader's constants really were. */
         { static int lo = -2, hi = 0, n = 0;

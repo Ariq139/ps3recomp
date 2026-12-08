@@ -31,6 +31,18 @@
 #include <string>
 #include <unordered_set>
 
+/* Runtime-owned globals and diagnostics use C linkage in the runner and C
+ * SPURS implementation. Declare them once here so debug paths bind correctly
+ * on Windows as well as ELF hosts. */
+extern "C" {
+extern uint8_t* vm_base;
+extern uint32_t g_ydkj_real_spurs_ea;
+extern uint32_t g_ydkj_real_taskset_ea;
+void ppu_dump_guest_stack(ppu_context*, const char*);
+void ppu_dump_bctrl_ring(uint32_t, const char*);
+void ppu_guest_callstack(const char*);
+}
+
 /* Unsupported lifted PPU instructions remain no-ops, but execution must be
  * observable. The lifter supplies the guest PC; file/function/line identify
  * sites in already-generated code migrated from comment-only TODOs. */
@@ -384,7 +396,6 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
           static unsigned n[8] = {0};
           unsigned t = (unsigned)ctx->thread_id & 7;
           if ((n[t]++ % (unsigned)every) == 0) {
-              extern void ppu_dump_guest_stack(ppu_context*, const char*);
               char tag[64];
               /* Print the REAL thread id, not the ring index: tid&7 collides
                * (1, 9 and 17 all land on slot 1) and a stack from a CRI worker
@@ -393,8 +404,7 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
               snprintf(tag, sizeof tag, "hle#%u tid=%llu nid=0x%08X", n[t] - 1u,
                        (unsigned long long)ctx->thread_id, nid);
               ppu_dump_guest_stack(ctx, tag);
-              { extern void ppu_dump_bctrl_ring(uint32_t, const char*);
-                ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag); }
+              ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag);
           }
       } }
 
@@ -584,7 +594,7 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
               /* CRI task-arg trace: _cellSpursTaskAttributeInitialize (0xB8474EFF) carries the
                * CellSpursTaskArgument (16B). Dump all 8 arg regs + the r9/r10 targets so we can
                * find which game value becomes the task's r3 (wrong vs the RPCS3 dump). */
-              if (st && nid==0xB8474EFFu) { extern uint8_t* vm_base;
+              if (st && nid==0xB8474EFFu) {
                   fprintf(stderr,"[TASKARG] 0xB8474EFF r3..r10= %08X %08X %08X %08X %08X %08X %08X %08X (lr=0x%08X)\n",
                       (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6],
                       (uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8],(uint32_t)ctx->gpr[9],(uint32_t)ctx->gpr[10],(uint32_t)ctx->lr);
@@ -597,9 +607,8 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
                * (nid 0x87630976) STATs unless struct+0xC==0xFF & +0xE in{1,3}; 0x30015AA4
                * (0x22AAB31D) validates the same struct. Show what our recomp left there. */
               if (st && (nid==0x87630976u || nid==0x22AAB31Du)) {
-                  extern void ppu_guest_callstack(const char*);
                   ppu_guest_callstack(nid==0x87630976u?"CREATE-nid":"INIT-nid");
-                  extern uint8_t* vm_base; uint32_t s3=(uint32_t)ctx->gpr[3];
+                  uint32_t s3=(uint32_t)ctx->gpr[3];
                   #define _RW(o) ((vm_base[s3+(o)]<<24)|(vm_base[s3+(o)+1]<<16)|(vm_base[s3+(o)+2]<<8)|vm_base[s3+(o)+3])
                   /* Full task-descriptor dump: +0xC state(need FF), +0xE type, +0x74/+0x7C
                    * handles (the helper 0x3000b140 does an atomic on *(+0x74)+0xda8 -> if 0,
@@ -630,7 +639,7 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
              * workload attaches + the cri decode runs (papering the ordering to probe the
              * NEXT gate). */
             if (nid==0x87630976u && getenv("YDKJ_FORCEATTR")) {
-                extern uint8_t* vm_base; uint32_t s3=(uint32_t)ctx->gpr[3];
+                uint32_t s3=(uint32_t)ctx->gpr[3];
                 if (vm_base[s3+0xC]!=0xFF) { vm_base[s3+0xC]=0xFF;
                     static int _f=0; if(PS3_LOG_FIRST(_f, 4)) fprintf(stderr,"[FORCEATTR] forced struct 0x%08X +0xC=0xFF before create-task\n",s3); }
             }
@@ -641,7 +650,7 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
              * does the FULL init incl. the task-slot alloc syscall -- unlike the raw +0xC
              * force (FORCEATTR) that hung -- then create proceeds against a valid descriptor. */
             if (nid==0x87630976u && getenv("YDKJ_GUESTINIT")) {
-                extern uint8_t* vm_base; uint32_t desc=(uint32_t)ctx->gpr[3];
+                uint32_t desc=(uint32_t)ctx->gpr[3];
                 /* YDKJ_GUESTINIT_CRI: scope the eager-init to the CRI/movie create only
                  * (taskset r4=0x40131000); leave the audio create (r4=0x4000C900) to its
                  * tolerated STAT so the legal screen still renders while we test the movie. */
@@ -658,7 +667,7 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
              * 0x80410902 unless *(u32*)(r5+0)==1 -- r5 is the task-attribute struct the
              * game builds on the stack. Dump it to see how the game left it. */
             if (nid==0x1D46FEDFu && getenv("SPURS_TRACE")) {
-                extern uint8_t* vm_base; uint32_t a5=(uint32_t)ctx->gpr[5], a4=(uint32_t)ctx->gpr[4];
+                uint32_t a5=(uint32_t)ctx->gpr[5], a4=(uint32_t)ctx->gpr[4];
                 #define _RD(b,o) ((vm_base[(b)+(o)]<<24)|(vm_base[(b)+(o)+1]<<16)|(vm_base[(b)+(o)+2]<<8)|vm_base[(b)+(o)+3])
                 static int _a=0; if(PS3_LOG_FIRST(_a, 2)) fprintf(stderr,
                     "[CRI_ATTR] task-add r3(taskset)=0x%08X r4=0x%08X r5(attr)=0x%08X r6(elf)=0x%08X\n"
@@ -682,7 +691,6 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
              * valid direction to find the NEXT gate -- a probe, not a fix: the real
              * answer is to make the title's own event-flag init run. */
             if (nid == 0x22AAB31Du) {
-                extern uint8_t* vm_base;
                 uint32_t ef = (uint32_t)ctx->gpr[3];
                 if (vm_base && ef) {
                     uint8_t dir = vm_base[ef + 0xE];
@@ -721,7 +729,6 @@ static void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx, bool known,
                      * title never fills +0xD/+0xE and the pointer field the claim
                      * dereferences. That code is title-side, not libsre. */
                     if (getenv("YDKJ_EVFLAG_INIT") && dir != 1 && dir != 3) {
-                        extern uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea;
                         uint32_t iopd = prx_resolve_export(0x5EF96465u);
                         uint32_t want = (_ed && _ed[0] == (char)49) ? 1u : 3u;
                         static int _ei = 0;

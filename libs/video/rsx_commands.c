@@ -654,7 +654,7 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     if (tr || !count) return 0;
     const u32 end = method + count * 4;
     if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
-        if (rsx_vp_upload_words_tracked(state->vp_ucode, sizeof(state->vp_ucode),
+        if (rsx_vp_bulk_ucode_tracked(state->vp_ucode, sizeof(state->vp_ucode),
                                 &state->vp_ucode_write, &state->vp_ucode_bytes,
                                 &state->vp_dirty, src, count, &state->vp_generation))
             return 1;

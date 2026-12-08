@@ -3701,6 +3701,7 @@ extern "C" void ppu_unlifted_stub(uint64_t addr, ppu_context* ctx)
 extern "C" int lv2_try_syscall(ppu_context* ctx);
 extern "C" int64_t sys_mmapper_allocate_address(ppu_context* ctx);
 extern "C" int64_t sys_mmapper_search_map_address(uint32_t start, uint32_t size, uint32_t* out);
+extern "C" uint32_t ps3_mmapper_block_size(uint32_t mem_id);
 
 /* lv2 syscall dispatch: r11 = syscall number, args in r3.. (PPC ABI).
  * A few syscalls the CRT needs at boot are handled inline (boot-tuned); the
@@ -3839,7 +3840,6 @@ static void lv2_syscall_impl(ppu_context* ctx, bool known, uint32_t guest_functi
                    * the allocate_memory bookkeeping (PSL1GHT maps its heap
                    * blocks this way; the old stub returned OK without writing
                    * alloc_addr -> the guest used a garbage pointer). */
-        extern uint32_t ps3_mmapper_block_size(uint32_t mem_id);
         uint32_t start  = (uint32_t)ctx->gpr[3];
         uint32_t mem_id = (uint32_t)ctx->gpr[4];
         uint32_t outp   = (uint32_t)ctx->gpr[6];

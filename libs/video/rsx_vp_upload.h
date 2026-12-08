@@ -1,46 +1,61 @@
+/* Shared state updates for the RSX vertex-program and constant upload windows.
+ * Keep the scalar method handler and the bounded FIFO bulk path on the same
+ * architectural writes so their ordering and side effects cannot drift. */
 #ifndef PS3RECOMP_RSX_VP_UPLOAD_H
 #define PS3RECOMP_RSX_VP_UPLOAD_H
-#include <stdint.h>
-#include <stddef.h>
-#include <string.h>
-#include "rsx_vp_generation.h"
 
-/* Full 32-word contiguous legacy VP uploads only. Guest words are big endian,
- * the program store is little endian. Decode a run, compare once, and
- * publish cursor/dirty/high-water state once. Leave short or out-of-range
- * runs untouched for the existing per-word path. Source and store do not
- * overlap (guest FIFO versus renderer state). */
-static inline int rsx_vp_upload_words_tracked(uint8_t* store, size_t capacity,
-                                      uint32_t* cursor, uint32_t* used,
-                                      int* dirty, const uint8_t* src,
-                                      uint32_t count, rsx_vp_generation* generation)
+#include "rsx_dispatch.h"
+
+#define RSX_VP_UPLOAD_INST       0x0B80u
+#define RSX_VP_UPLOAD_FROM_ID    0x1E9Cu
+#define RSX_VP_UPLOAD_CONST      0x1F00u
+#define RSX_VP_UPLOAD_CONST_ID   0x1EFCu
+
+enum {
+    RSX_VP_UPLOAD_NONE = 0,
+    RSX_VP_UPLOAD_PROGRAM = 1,
+    RSX_VP_UPLOAD_CONSTANT = 2
+};
+
+static inline void rsx_dispatch_constant_write(rsx_dispatch* rsx, u32 slot,
+                                                u32 lane, u32 value)
 {
-    if (count != 32u || *cursor > capacity ||
-        128u > capacity - *cursor || *cursor > UINT32_MAX - 128u)
-        return 0;
-    uint8_t decoded[128];
-    const uint32_t bytes = 128u;
-    for (uint32_t i = 0; i < bytes; i += 4u) {
-        decoded[i] = src[i + 3];
-        decoded[i + 1] = src[i + 2];
-        decoded[i + 2] = src[i + 1];
-        decoded[i + 3] = src[i];
-    }
-    if (memcmp(store + *cursor, decoded, bytes)) {
-        memcpy(store + *cursor, decoded, bytes);
-        rsx_vp_generation_mark(generation,*cursor,bytes);
-        *dirty = 1;
-    }
-    *cursor += bytes;
-    if (*cursor > *used) {
-        *used = *cursor;
-        *dirty = 1;
-    }
-    return 1;
+    if (rsx->constants_track && rsx->constants[slot][lane] != value)
+        rsx->constants_dirty |= 1u << (slot / 16u);
+    rsx->constants[slot][lane] = value;
 }
-static inline int rsx_vp_upload_words(uint8_t* store, size_t capacity,
-    uint32_t* cursor, uint32_t* used, int* dirty, const uint8_t* src, uint32_t count)
+
+/* Apply the upload-window state for one method. The ordinary method handler
+ * owns seen[] and regs[] updates; callers that model scalar dispatch do those
+ * first, then use this helper for the upload-specific state. */
+static inline int rsx_dispatch_vp_upload_word(rsx_dispatch* rsx, u32 method,
+                                              u32 arg)
 {
-    return rsx_vp_upload_words_tracked(store,capacity,cursor,used,dirty,src,count,NULL);
+    if (method >= RSX_VP_UPLOAD_INST &&
+        method < RSX_VP_UPLOAD_INST + 32u * 4u) {
+        const u32 lane = ((method - RSX_VP_UPLOAD_INST) >> 2) & 3u;
+        u32* load = &rsx->regs[RSX_VP_UPLOAD_FROM_ID >> 2];
+        const u32 pos = *load * 4u + lane;
+        if (pos < RSX_DSP_VP_WORDS) {
+            if (rsx->vp_generation.epoch && rsx->vp[pos] != arg)
+                rsx_vp_generation_mark(&rsx->vp_generation, pos * 4u, 4u);
+            rsx->vp[pos] = arg;
+        }
+        if (lane == 3u)
+            ++*load;
+        return RSX_VP_UPLOAD_PROGRAM;
+    }
+
+    if (method >= RSX_VP_UPLOAD_CONST &&
+        method < RSX_VP_UPLOAD_CONST + 32u * 4u) {
+        const u32 word = (method - RSX_VP_UPLOAD_CONST) >> 2;
+        const u32 slot = rsx->regs[RSX_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
+        if (slot < RSX_DSP_NUM_CONSTANTS)
+            rsx_dispatch_constant_write(rsx, slot, word & 3u, arg);
+        return RSX_VP_UPLOAD_CONSTANT;
+    }
+
+    return RSX_VP_UPLOAD_NONE;
 }
+
 #endif

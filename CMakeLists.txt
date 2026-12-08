@@ -258,6 +258,10 @@ endif()
 
 # Platform-specific link libraries
 if(WIN32)
+    # spu_channels uses the Windows address-wait APIs; their import library is
+    # Synchronization.lib, which is separate from Kernel32.lib in the Windows SDK.
+    target_link_libraries(ps3recomp_runtime PUBLIC synchronization)
+
     # SDL GameController adds native support for DualSense and other HID pads.
     # Keep XInput as the no-extra-dependency fallback for Xbox controllers.
     find_package(SDL2 QUIET)
@@ -585,8 +589,10 @@ if(PS3RECOMP_BUILD_TESTS)
     add_test(NAME spu_masked_hash COMMAND test_spu_masked_hash)
     add_executable(test_spu_job_plan_cache runtime/spu/tests/test_spu_job_plan_cache.c)
     add_test(NAME spu_job_plan_cache COMMAND test_spu_job_plan_cache)
-    add_executable(test_rsx_shader_run libs/video/tests/test_rsx_shader_run.c)
-    target_link_libraries(test_rsx_shader_run PRIVATE ps3recomp_runtime)
+    add_executable(test_rsx_shader_run
+        libs/video/tests/test_rsx_shader_run.c
+        libs/video/rsx_vp_upload.c)
+    target_include_directories(test_rsx_shader_run PRIVATE include libs/video)
     add_test(NAME rsx_shader_run COMMAND test_rsx_shader_run)
     foreach(_target test_spu_masked_hash test_spu_job_plan_cache test_rsx_shader_run)
         if(MSVC)
