@@ -6500,8 +6500,13 @@ static int d3d12_tex_ring_take(u32 slot,u64 bytes,ID3D12Resource** resource,
             s_tex_ring_resource=NULL;s_tex_ring_mapped=NULL;failed=1;return 0;
         }
     }
-    rsx_upload_ring_collect(&s_tex_ring,d3d12_poll_completed_fence());
-    if(!rsx_upload_ring_take(&s_tex_ring,D3D12_TEX_RING_BYTES,bytes,offset))return 0;
+    /* Reuse the last observed completion before making a driver call.
+     * Query the actual fence only when the cached retirement is insufficient. */
+    rsx_upload_ring_collect(&s_tex_ring,s_d3d.completed_fence_value);
+    if(!rsx_upload_ring_take(&s_tex_ring,D3D12_TEX_RING_BYTES,bytes,offset)){
+        rsx_upload_ring_collect(&s_tex_ring,d3d12_poll_completed_fence());
+        if(!rsx_upload_ring_take(&s_tex_ring,D3D12_TEX_RING_BYTES,bytes,offset))return 0;
+    }
     *resource=s_tex_ring_resource;*mapped=(u8*)s_tex_ring_mapped+*offset;
     return 1;
 }

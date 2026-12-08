@@ -172,3 +172,50 @@ Linux. Full Windows build, PDH/CPU-set integration, async resource lifetimes,
 worker wake behavior and matched game performance are not validated here.
 Generic asynchronous guest DMA and cross-draw vertex pipelines are deferred:
 those require dependency and guest memory lifetime proofs beyond this PR.
+
+
+## Further 30 FPS critical-path experiments
+
+These changes remain independently opt-in, except for cache-line padding of
+already-enabled coherence shards and resource-lock selection inside the
+explicit dependency scheduler. No guest timing, barrier, REF value order,
+or reservation semantics are deliberately changed.
+
+| Switch | Scope |
+| --- | --- |
+| Existing ADAPTIVE scheduler | Sample worker CPU activity over the existing monitor window. Idle optional workers lose placement weight. Cap optional capacity by spare eligible physical cores as well as average utilization; any busy SMT sibling or critical-role hint excludes that core. Existing tokens are not revoked. Soft hints and CPU time are not processor residency or ready time. |
+| SPURS_JQ_WAIT_BOOST=1 | Above-normal priority donation only to executing asynchronous JQ jobs matching a live targeted ID/tag waiter and queue generation. Restore prior priority after the job or waiter exit. Manual JQ priority overrides win. Does not implement arbitrary cross-queue or cross-subsystem inheritance. |
+| SPURS_JQ_SCHEDULER=DEPENDENCY | Also selects the existing separate JQ resource lock, unless explicitly overridden with SPURS_JQ_RESOURCE_LOCK. |
+| GCM_REF_POLL_HINT=1 | Skip futile REF publication-lock attempts before the known due time. Reset the hint on enqueue. Retain the original 200 us minimum and authoritative checks; do not infer observation of a value by a guest waiter. |
+| PS3_USLEEP_CACHE_TIMERS=1 | Per-FLS reusable sleep timer handles with cleanup and fallback to the original path. This is not conversion of guest memory polling into events. |
+| RSX_D3D12_FP_PERSISTENT_POOL=1 | Bounded eight-slot immutable shader compile queue, one persistent below-normal worker, optional-worker budget. Only render owner publishes cache results. Never join speculative work during a frame; demanded running work can be compiled redundantly by the ordinary path. Uses existing prewarm eligibility guards. |
+| RSX_D3D12_TEX_UPLOAD_RING=1 | Lazy 64 MiB mapped texture staging ring, 512-byte alignment, real submission-fence retirement. Try cached completion first, poll only on allocation pressure; fall back without waiting. The allocator/backbuffer/frame-slot fences still apply. |
+| RSX_RAW_COALESCE_QUADS=1 | With existing raw coalescing, combine contiguous complete indexed non-flat quad lists within a packet; every original word must contain whole quads. Preserve feedback, query, restart and capacity guards. Cross-packet pair optimization remains triangle-only. |
+| PS3RECOMP_XRD664_LOCK_SHARDS | Existing sharding now places independent shard lock words on separate 64-byte cache lines. Same hash, domain and lock acquisition. |
+| P5_PPU_PGO=GENERATE or USE | CMake opt-in for title-generated PPU source using matched GCC or GNU-style Clang C/C++ drivers. Retain original floating-point/ISA flags. For USE set P5_PPU_PGO_PROFILE to the GCC directory or merged Clang profdata. If combined with SPU PGO use the same mode and profile path. Default OFF. |
+
+Offline comparison: python tools/xrd664_deadline_report.py trace.txt
+--target-fps 30 reports observed successful D3D12 Present-return intervals,
+p50/p95/p99 and the fraction over 33.33 ms. It rejects ambiguous result
+pairs and does not bridge failed, occluded or unmatched presents. It
+compares union-of-spans overlap for late and within-budget intervals, and
+lists observed REF/flip edges and accumulated SPU image execution wall
+time. The report does not infer scanout, CPU ready delays, complete trace
+coverage, or a causal critical path. Categories overlap; never sum them
+to obtain total frame time.
+
+Use a clean baseline and enable one switch at a time. Compare identical
+scenes with and without the same background workload, resolution and
+presentation mode; retain actual output, audio, flip ordering, job/DMA
+state, and frame latency. Capture only locally; do not commit game images
+or trace dumps.
+
+Still gated by evidence: shortening REF's 200 us compatibility interval
+needs complete consumer-observation proof; event conversion requires
+verified polling predicates and producer coverage; independent GPU command
+recording and GPU SPU compute need immutable work and bit-exact replay
+evidence. General cross-subsystem live dependency scheduling and whole
+submission-slot replacement are not implemented. The separately stacked
+SPU kernel PRs are not merged into this branch or activated. Full Windows
+compilation, D3D12 integration, guest correctness and matched gameplay
+benchmarks remain required.
