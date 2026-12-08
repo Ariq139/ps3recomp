@@ -5182,7 +5182,12 @@ static void d3d12_fp_warm_compile(void)
 {
     /* The normal renderer remains the sole cache/PSO publisher. Workers
      * receive only immutable HLSL strings through the existing compiler pair. */
-    if(d3d12_fp_async_start())return;
+    /* Budget denial must not turn speculative work into a synchronous
+     * prewarm on the render thread. Compile only demanded shaders instead. */
+    if(d3d12_fp_async_enabled()){
+        (void)d3d12_fp_async_start();
+        return;
+    }
     if(s_fp_warm_count<2u) {
         s_fp_warm_skip=s_fp_warm_count?8u:30u;
         d3d12_fp_warm_clear();return;
@@ -12043,7 +12048,9 @@ static void rsx_decode_vp_vertices(const rsx_state* state, u32 first, u32 count,
         RSXVPVertexTask task = {
             state, first + 1, immediate, out + slots, slots, indexed, epoch
         };
-        (void)rsx_vertex_parallel_for(rsx_decode_vp_vertex, &task, count - 1);
+        if (!rsx_vertex_parallel_for(rsx_decode_vp_vertex, &task, count - 1))
+            for (u32 i = 0; i < count - 1; ++i)
+                rsx_decode_vp_vertex(&task, i);
         return;
     }
     for (u32 k = 0; k < count; ++k) {
@@ -14124,6 +14131,14 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 
     /* Initialize D3D12 */
     if (init_d3d12(width, height) != 0) {
+        if(s_async_present.active){
+            for(unsigned i=0;i<FRAME_COUNT;i++){
+                if(s_d3d.render_targets[i] && s_d3d.render_targets[i]==s_async_present.stage[i]){
+                    s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);
+                    s_d3d.render_targets[i]=NULL;
+                }
+            }
+        }
         d3d12_async_release();
         printf("[D3D12] ERROR: D3D12 initialization failed\n");
         return -1;

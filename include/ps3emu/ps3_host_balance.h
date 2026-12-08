@@ -85,7 +85,10 @@ static DWORD WINAPI ps3_host_balance_monitor(LPVOID unused)
     if(collect(q)!=0)goto done;
     for(;;){
         Sleep(2000);
-        if(collect(q)!=0)continue;
+        if(collect(q)!=0){
+            AcquireSRWLockExclusive(&s->lock);s->load_valid=0;
+            ReleaseSRWLockExclusive(&s->lock);continue;
+        }
         unsigned load[PS3_HOST_CPU_MAX],valid=0,total=0;
         for(unsigned i=0;i<s->count;i++){
             PDH_FMT_COUNTERVALUE v;
@@ -93,12 +96,11 @@ static DWORD WINAPI ps3_host_balance_monitor(LPVOID unused)
             load[i]=(unsigned)v.longValue>100?100u:(unsigned)v.longValue;
             if(s->cpu[i].eligible){++valid;total+=load[i];}
         }
-        if(!valid)continue;
         AcquireSRWLockExclusive(&s->lock);
         unsigned eligible=0;
         for(unsigned i=0;i<s->count;i++)eligible+=s->cpu[i].eligible!=0;
         /* Never treat unavailable samples as idle cores. */
-        if(valid!=eligible){s->load_valid=0;ReleaseSRWLockExclusive(&s->lock);continue;}
+        if(!valid||valid!=eligible){s->load_valid=0;ReleaseSRWLockExclusive(&s->lock);continue;}
         s->utilization=total/valid;s->load_valid=1;
         for(unsigned i=0;i<s->count;i++)s->cpu[i].load=load[i]>100?100:load[i];
         unsigned weights[PS3_HOST_CPU_MAX];

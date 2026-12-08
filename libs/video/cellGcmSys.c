@@ -33,6 +33,7 @@ static u32 s_gcm_context_ea = 0;
 #include <stdlib.h>
 #include "../../include/ps3emu/ps3_opt_env.h"
 #include <stdint.h>
+#include <stdatomic.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif

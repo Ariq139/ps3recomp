@@ -57,7 +57,9 @@ Each role accepts PS3_HOST_<ROLE>_MASK (decimal or 0x hex affinity bitmask)
 and PS3_HOST_<ROLE>_PRIORITY=above. Roles MAIN (boot PPU), PPU (other PPU
 threads), JQ (async job workers), SPU (async SPU tasks), RSX (XRD664 FIFO
 frame thread). Numbered JQ overrides, e.g. PS3_HOST_JQ0_MASK, precede
-common JQ settings. Unset or empty means retain the inherited OS policy.
+common JQ settings. With OS mode, unset or empty means retain the inherited
+OS policy. An explicitly supplied mask (including empty) overrides automatic
+placement hints.
 The implementation never demotes higher existing priorities or selects
 TIME_CRITICAL, and does not change the audio mixer's existing policy.
 Masks must be nonzero subsets of process affinity on single-group systems;
@@ -97,3 +99,76 @@ tools/test_host_contention_policy.py and tools/test_spu_job_phases.py.
 Keep experimental defaults off pending Windows integration and matched
 gameplay results. No speedup is claimed. No raw traces, captures, or
 generated title files belong in this PR.
+
+## Automatic host placement and renderer worker budget (Windows)
+
+- `PS3_HOST_SCHEDULER=OS` is the default; no automatic ideal-processor hints.
+- `PS3_HOST_SCHEDULER=BALANCED` uses an eligible CPU-set topology snapshot,
+  physical-core and SMT occupancy, relative efficiency class and LLC grouping.
+  It gives critical threads soft placement hints; it never pins them or
+  replaces the Windows scheduler. Manual role masks retain precedence.
+- `PS3_HOST_SCHEDULER=ADAPTIVE` additionally samples per-CPU busy time through
+  dynamically loaded PDH counters every two seconds. At most one hint is
+  changed per sample, with a six-second cooldown per role and a minimum
+  100-point score improvement. Missing samples invalidate feedback rather
+  than implying idle CPUs. This is a heuristic, not a ready-time measurement.
+  Unsupported topology/counters fall back to OS or static placement.
+  The topology is a startup snapshot; parked or unavailable CPU sets are
+  excluded and multi-group systems are not automatically placed.
+- `PS3_HOST_WORKER_BUDGET=AUTO` reserves configured JQ capacity plus two
+  critical host threads and one physical core of headroom. A numeric 0..64
+  explicitly limits extra optional renderer workers; unset is unlimited.
+  ADAPTIVE reduces the available budget at 75% and 90% system CPU utilization.
+  Mandatory JQ/PPU/SPU work is never gated. Only additional vertex/shader
+  workers compete for these tokens; display and other system threads are not
+  counted. An unavailable token falls back to serial required work or skips
+  speculative work. Budget reservations do not guarantee exclusive CPU cores.
+- `RSX_VERTEX_DYNAMIC_CHUNKS=1` lets the owner and awake vertex helpers claim
+  chunks from a shared cursor. The owner does not wait for workers that never
+  joined. ADAPTIVE enables this unless explicitly disabled. Each batch still
+  joins participating workers before guest state and output can be reused.
+  This is intra-draw load sharing, not general cross-draw vertex pipelining.
+
+## Async renderer experiments (Windows)
+
+`RSX_D3D12_FP_ASYNC_PREWARM=1` overlaps compilation of owned immutable HLSL
+with draw preparation using a budgeted, below-normal worker. On-demand
+compilation can claim unstarted work instead of waiting behind it. Only the
+renderer publishes shader results and updates the disk cache. A denied
+budget skips speculative compilation even if parallel prewarm is also set.
+
+`RSX_D3D12_ASYNC_PRESENT=1` is an experimental XRD664-runner-only handoff.
+The renderer records to independent scanout textures; a separate DIRECT
+queue copies the completed texture to the current swapchain backbuffer and
+presents it. Explicit queue fences protect source reuse. There is one
+outstanding mailbox entry and no intentional frame dropping. The FIFO owner
+retains the original guest flip completion call after the host Present
+returns, not merely after enqueue. While pending, lookahead stops before
+another flip marker, a direct API flip, subchannel-7 or uncertain incrementing
+method packets; recovery/recycle is deferred. This is a bounded prototype,
+not a proof of all guest flip/timing interactions. Existing direct-API and
+other completion paths require Windows gameplay validation. Other backend
+entry points retain synchronous return behavior. The feature rejects adaptive
+flip pacing, fake GET and alternate renderer modes; unsupported setup uses
+legacy targets where possible. If display thread creation fails, scanout
+remains synchronous. Extra GPU copy, texture memory and queue waits can
+outweigh the overlap. Do not enable in a release preset before validation.
+
+Suggested testing order (one switch at a time, same workload): dependency
+scheduler, BALANCED, ADAPTIVE, AUTO budget, dynamic chunks, async shader
+prewarm, async presentation, then combined. Keep an OS-mode control. Test
+non-default worker counts, CPU masks, budget=0, shutdown, minimize/restore,
+window resize, device removal, flip ordering, FIFO recovery, and image
+correctness under the D3D12 debug layer. Compare actual Present intervals,
+not just guest flip rate. Compare CPU usage per physical core, PPU/JQ/RSX
+ready time and background application throughput. Do not infer improvement
+from more uniform CPU charts alone.
+
+Portable policy fixtures `tools/test_host_balance_policy.py` and
+`tools/test_gcm_async_present_gate.py` cover topology scoring, masks, SMT,
+hysteresis, budget math and conservative packet gating. Exact fixture/header
+blobs were compiled and passed with Clang C17 and C++17, ASan and UBSan on
+Linux. Full Windows build, PDH/CPU-set integration, async resource lifetimes,
+worker wake behavior and matched game performance are not validated here.
+Generic asynchronous guest DMA and cross-draw vertex pipelines are deferred:
+those require dependency and guest memory lifetime proofs beyond this PR.
