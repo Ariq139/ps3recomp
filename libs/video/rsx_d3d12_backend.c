@@ -678,6 +678,11 @@ typedef struct {
     u64 cursor;
 } d3d12_tex_upload_arena;
 static d3d12_tex_upload_arena s_tex_upload_arena[FRAME_COUNT];
+#include "rsx_upload_ring.h"
+#define D3D12_TEX_RING_BYTES (64ull*1024u*1024u)
+static rsx_upload_ring s_tex_ring;
+static ID3D12Resource* s_tex_ring_resource;
+static void* s_tex_ring_mapped;
 #define D3D12_FOOTPRINT_CACHE_SLOTS 32u
 typedef struct {
     D3D12_RESOURCE_DESC desc;
@@ -2297,8 +2302,13 @@ static void d3d12_signal_submission(u32 slot)
         ps3_ft_span(PS3_FT_GPU_SIGNAL, ps3_ft_host_tid(), (u32)value,
                     (u32)(value >> 32), now, now); }
     s_d3d.fence_values[s_d3d.frame_index] = value;
-    if (slot < FRAME_COUNT)
+    if (slot < FRAME_COUNT){
         s_d3d.submission_fence_values[slot] = value;
+        /* Only the actual render-list submission can seal its pending
+         * upload allocations. Auxiliary/readback signals do not seal. */
+        if(s_tex_ring.pending&&!rsx_upload_ring_seal(&s_tex_ring,value))
+            d3d12_sync_stop("texture upload ring seal",value,E_FAIL);
+    }
     s_gpu_work_pending = 1;
     d3d12_collect_retired(0);
 }
@@ -6465,6 +6475,36 @@ static void d3d12_texture_footprints(const D3D12_RESOURCE_DESC* td,u32 n,
         memcpy(entry->row_sizes,sizes,n*sizeof(*sizes));
     }
 }
+static int d3d12_tex_ring_take(u32 slot,u64 bytes,ID3D12Resource** resource,
+                               void** mapped,u64* offset)
+{
+    static int enabled=-1,failed;
+    if(enabled<0){const char* e=getenv("RSX_D3D12_TEX_UPLOAD_RING");enabled=e&&!strcmp(e,"1");}
+    if(!enabled||failed||!s_batch_slot_acquired||slot>=FRAME_COUNT||
+       slot!=(u32)s_d3d.vp_parity||!bytes||bytes>D3D12_TEX_RING_BYTES)return 0;
+    if(!s_tex_ring_resource){
+        D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd={0};
+        bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=D3D12_TEX_RING_BYTES;
+        bd.Height=1;bd.DepthOrArraySize=1;bd.MipLevels=1;bd.SampleDesc.Count=1;
+        bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if(FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device,&hp,
+            D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,
+            &IID_ID3D12Resource,(void**)&s_tex_ring_resource))){
+            failed=1;return 0;
+        }
+        D3D12_RANGE nr={0,0};
+        if(FAILED(s_tex_ring_resource->lpVtbl->Map(s_tex_ring_resource,0,&nr,&s_tex_ring_mapped))||
+           !s_tex_ring_mapped){
+            s_tex_ring_resource->lpVtbl->Release(s_tex_ring_resource);
+            s_tex_ring_resource=NULL;s_tex_ring_mapped=NULL;failed=1;return 0;
+        }
+    }
+    rsx_upload_ring_collect(&s_tex_ring,d3d12_poll_completed_fence());
+    if(!rsx_upload_ring_take(&s_tex_ring,D3D12_TEX_RING_BYTES,bytes,offset))return 0;
+    *resource=s_tex_ring_resource;*mapped=(u8*)s_tex_ring_mapped+*offset;
+    return 1;
+}
 static int d3d12_tex_arena_take(u32 slot,u64 bytes,ID3D12Resource** resource,
                                 void** mapped,u64* offset)
 {
@@ -6882,8 +6922,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, u32 row_pitch, int
     ID3D12Resource* upload_resource=NULL;
     void* mapped=NULL;
     u64 upload_offset=0;
-    const int arena_upload=d3d12_tex_arena_take(upload_slot,upload_bytes,
-                                                &upload_resource,&mapped,&upload_offset);
+    const int arena_upload=d3d12_tex_ring_take(upload_slot,upload_bytes,
+                                               &upload_resource,&mapped,&upload_offset)||
+        d3d12_tex_arena_take(upload_slot,upload_bytes,&upload_resource,&mapped,&upload_offset);
     if(!arena_upload) {
     if (t->up[upload_slot] && t->up_bytes[upload_slot] < upload_bytes) {
         if (!d3d12_retire_resource(&t->up[upload_slot])) return -1;
@@ -14227,6 +14268,8 @@ void rsx_d3d12_backend_shutdown(void)
     d3d12_async_release();
     d3d12_collect_retired(1);
     rsx_gpu_timer_destroy(&s_gpu_timer);
+    d3d12_release_mapped_vp_upload(&s_tex_ring_resource,&s_tex_ring_mapped);
+    memset(&s_tex_ring,0,sizeof(s_tex_ring));
     d3d12_decode_destroy();
     for(u32 i=0;i<FRAME_COUNT;++i) {
         d3d12_release_mapped_vp_upload(&s_tex_upload_arena[i].resource,&s_tex_upload_arena[i].mapped);

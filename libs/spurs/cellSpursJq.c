@@ -375,7 +375,7 @@ static void jq_host_boost_refresh(unsigned slot);
 #include "jq_completion_wait.h"
 #undef JQ_WAITER_CHANGED
 #ifdef _WIN32
-typedef struct { JqTask* task; int base,boosted; } JqHostBoost;
+typedef struct { JqTask* task; int base,boosted,disabled; } JqHostBoost;
 static JqHostBoost s_jq_boost[JQ_WORKER_MAX];
 static int jq_host_boost_enabled(void)
 {
@@ -420,6 +420,10 @@ static void jq_host_boost_begin(unsigned worker,JqTask* task)
     if(!jq_host_boost_enabled())return;
     JqHostBoost* b=&s_jq_boost[worker];
     /* Explicit per-role priority, including empty, opts out of donation. */
+    if(b->disabled){
+        if(b->boosted&&SetThreadPriority(GetCurrentThread(),b->base))b->boosted=0;
+        return;
+    }
     if(ps3_host_role_env("JQ",(int)worker,"PRIORITY"))return;
     b->base=GetThreadPriority(s_jq_threads[worker]);b->task=task;b->boosted=0;
     jq_host_boost_set(worker,jq_host_boost_target(task));
@@ -430,12 +434,13 @@ static void jq_host_boost_end(unsigned worker)
     JqHostBoost* b=&s_jq_boost[worker];
     if(!b->task)return;
     jq_host_boost_set(worker,0);
-    /* A failed restoration must not silently become the next job's base.
-     * Fail closed: stop scheduling on this contaminated priority policy. */
-    if(b->boosted){
-        fprintf(stderr,"[jq-boost] cannot restore worker priority; terminating rather than retain a leaked boost\n");
-        abort();
-    }
+    /* Retry restoration on the current worker. An OS failure disables
+     * future donation for this worker; it must not abort a guest job or
+     * silently turn a leaked boost into the next job's base priority. */
+    if(b->boosted&&!SetThreadPriority(GetCurrentThread(),b->base)){
+        b->disabled=1;
+        fprintf(stderr,"[jq-boost] restore failed; donation disabled for worker %u\n",worker);
+    }else b->boosted=0;
     b->task=NULL;
 }
 #endif
@@ -939,6 +944,7 @@ static int jq_pool_start_locked(void)
     s_pool_stopping = 0;
     for (int i = 0; i < requested; ++i) {
 #ifdef _WIN32
+        memset(&s_jq_boost[i],0,sizeof(s_jq_boost[i]));
         HANDLE h = CreateThread(NULL, 1u << 20, jq_worker_main,
                                 (void*)(uintptr_t)i, 0, NULL);
         if (!h) break;

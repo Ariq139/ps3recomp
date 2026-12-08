@@ -38,6 +38,56 @@ static int           s_qpc_init = 0;
 static PPU_THREAD_LOCAL HANDLE s_hr_usleep_timer;
 static PPU_THREAD_LOCAL int    s_hr_usleep_timer_initialized;
 
+/* Optional FLS-owned timers: the normal timer path otherwise creates and
+ * closes a kernel handle for every sleep. FLS cleanup runs on the owning
+ * thread/fiber's exit; no global handle or shared deadline. */
+typedef struct { HANDLE high,normal; int high_tried; } ps3_sleep_timers;
+static INIT_ONCE s_sleep_once=INIT_ONCE_STATIC_INIT;
+static DWORD s_sleep_fls=FLS_OUT_OF_INDEXES;
+static VOID CALLBACK ps3_sleep_timer_dispose(PVOID ptr)
+{
+    ps3_sleep_timers* t=(ps3_sleep_timers*)ptr;
+    if(!t)return;
+    if(t->high)CloseHandle(t->high);
+    if(t->normal)CloseHandle(t->normal);
+    HeapFree(GetProcessHeap(),0,t);
+}
+static BOOL CALLBACK ps3_sleep_timer_init(PINIT_ONCE once,PVOID parameter,PVOID* context)
+{
+    (void)once;(void)parameter;(void)context;
+    const char* e=getenv("PS3_USLEEP_CACHE_TIMERS");
+    if(e&&!strcmp(e,"1"))s_sleep_fls=FlsAlloc(ps3_sleep_timer_dispose);
+    return TRUE;
+}
+static int ps3_sleep_cached(uint64_t usec)
+{
+    if(usec<50u||usec>(uint64_t)INT64_MAX/10u)return 0;
+    InitOnceExecuteOnce(&s_sleep_once,ps3_sleep_timer_init,NULL,NULL);
+    if(s_sleep_fls==FLS_OUT_OF_INDEXES)return 0;
+    ps3_sleep_timers* t=(ps3_sleep_timers*)FlsGetValue(s_sleep_fls);
+    if(!t){
+        t=(ps3_sleep_timers*)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*t));
+        if(!t)return 0;
+        if(!FlsSetValue(s_sleep_fls,t)){ps3_sleep_timer_dispose(t);return 0;}
+    }
+    HANDLE h=NULL;
+    if(usec<1000000u){
+        if(!t->high_tried){
+            t->high_tried=1;
+            t->high=CreateWaitableTimerExW(NULL,NULL,0x2u,TIMER_ALL_ACCESS);
+        }
+        h=t->high;
+    }
+    if(!h&&usec>=1000u){
+        if(!t->normal)t->normal=CreateWaitableTimerW(NULL,FALSE,NULL);
+        h=t->normal;
+    }
+    if(!h)return 0;
+    LARGE_INTEGER due;due.QuadPart=-((LONGLONG)usec*10);
+    if(!SetWaitableTimer(h,&due,0,NULL,NULL,FALSE))return 0;
+    return WaitForSingleObject(h,INFINITE)==WAIT_OBJECT_0;
+}
+
 static void ensure_qpc_init(void)
 {
     if (!s_qpc_init) {
@@ -293,6 +343,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         ppu_log_host_chain("usleep1ms"); } }
 
 #ifdef _WIN32
+    if(ps3_sleep_cached(usec))return CELL_OK;
     /* GFD workers poll with 100-us usleeps. A QPC busy-tail at that interval
      * can pin one host core indefinitely even though the guest requested a
      * sleep. Use a cached high-resolution timer for waits long enough to park
