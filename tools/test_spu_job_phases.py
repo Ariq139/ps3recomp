@@ -29,7 +29,7 @@ static double stamp;
 double spu_job_profile_now(void){return stamp;}
 '''+tables+function('spu_job_profile_record')+'''
 int main(void){
- spu_job_phase_times t={.01,.02,.03,.04,.05};
+ spu_job_phase_times t={.01,.02,.03,.04,.05,1,.025,.04};
  stamp=1;spu_job_profile_record(0xAB,32,17,1,1,.15,3,&t);
  stamp=4;spu_job_profile_record(0xAB,32,17,1,1,.15,3,&t);
  for(unsigned i=0;i<SPU_JOB_PROFILE_SLOTS;i++){
@@ -37,6 +37,7 @@ int main(void){
   assert(s_job_profiles[i].phases.lookup==0 && s_job_profiles[i].phases.reset==0);
   assert(s_job_profiles[i].phases.stage==0 && s_job_profiles[i].phases.execute==0);
   assert(s_job_profiles[i].phases.teardown==0 && s_job_profiles[i].total_seconds==0);
+  assert(!s_job_profiles[i].phases.execute_cpu_samples && !s_job_profiles[i].phases.execute_cpu_seconds && !s_job_profiles[i].phases.execute_cpu_wall);
  }
  stamp=7;spu_job_profile_record(0xAB,32,17,1,1,.2,3,NULL);
  puts("job profile aggregation: report snapshot and phase reset PASS");return 0;
@@ -57,6 +58,8 @@ with tempfile.TemporaryDirectory(prefix='spu-jobphase-') as tmp:
             assert len([r for r in rows if r.startswith('[jobprof]')])==2,rows
             phases=[r for r in rows if r.startswith('[jobphase]')]
             assert len(phases)==1,rows
+            cpu=[r for r in rows if r.startswith('[jobcpu]')]
+            assert len(cpu)==1 and 'samples=2 execute_wall=80.000ms execute_cpu=50.000ms' in cpu[0],rows
             for expected in ['image=17','runs=2','lookup=20.000ms','reset=40.000ms',
                              'stage=60.000ms','execute=80.000ms','teardown=100.000ms']:
                 assert expected in phases[0],phases

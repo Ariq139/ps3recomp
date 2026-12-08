@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../../include/ps3emu/ps3_opt_env.h"
+#include "../../include/ps3emu/ps3_host_sched.h"
+#include "jq_scheduler_policy.h"
 #include <string.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -94,8 +96,7 @@ static int jq_selective_wake(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char* e = ps3_opt_env("SPURS_JQ_SELECTIVE_WAKE");
-        cached = e && !strcmp(e, "1");
+        cached = jq_scheduler_option("SPURS_JQ_SELECTIVE_WAKE");
     }
     return cached;
 }
@@ -120,8 +121,7 @@ static unsigned s_jq_producer_count[CELL_SPURS_JQ_MAX_QUEUES];
 static int jq_worker_wake_enabled(void) {
     static int mode = -1;
     if (mode < 0) {
-        const char* e = ps3_opt_env("SPURS_JQ_WORKER_WAKE");
-        mode = e && !strcmp(e, "1");
+        mode = jq_scheduler_option("SPURS_JQ_WORKER_WAKE");
         if (mode) for (unsigned i = 0; i < JQ_WORKER_MAX; ++i)
             InitializeConditionVariable(&s_jq_worker_cv[i]);
     }
@@ -130,8 +130,7 @@ static int jq_worker_wake_enabled(void) {
 static int jq_producer_wake_enabled(void) {
     static int mode = -1;
     if (mode < 0) {
-        const char* e = ps3_opt_env("SPURS_JQ_PRODUCER_WAKE");
-        mode = e && !strcmp(e, "1");
+        mode = jq_scheduler_option("SPURS_JQ_PRODUCER_WAKE");
         if (mode) for (unsigned i = 0; i < CELL_SPURS_JQ_MAX_QUEUES; ++i)
             InitializeConditionVariable(&s_jq_producer_cv[i]);
     }
@@ -719,6 +718,7 @@ static int jq_task_runnable(const JqTask* task)
     return !q->barrier_head || q->barrier_head->sequence >= task->sequence;
 }
 #include "jq_dispatch_heads.h"
+#include "jq_dependency_prefix.h"
 static JqDispatchHeads s_dispatch_heads;
 
 /* All callers hold the pool lock. Launch-time choice is immutable so
@@ -727,8 +727,7 @@ static int jq_heads_enabled(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char* e = getenv("SPURS_JQ_DISPATCH_HEADS");
-        cached = e && !strcmp(e, "1");
+        cached = jq_scheduler_option("SPURS_JQ_DISPATCH_HEADS");
     }
     return cached;
 }
@@ -736,7 +735,7 @@ static int jq_heads_enabled(void)
 static int jq_ready_enabled(void)
 {
     static int mode=-1;
-    if(mode<0){const char* e=getenv("SPURS_JQ_READY_HEADS");mode=e && !strcmp(e,"1");}
+    if(mode<0)mode=jq_scheduler_option("SPURS_JQ_READY_HEADS");
     return mode && jq_heads_enabled();
 }
 static void jq_ready_refresh_locked(unsigned q)
@@ -758,16 +757,18 @@ static void jq_enqueue_locked(JqTask* t)
     }
 }
 
-/* Only already eligible queue heads that satisfy a concrete registered
- * completion dependency can bypass the global oldest head. Force at least
- * one oldest dispatch between preference dispatches. No inferred dependency,
- * no barrier relaxation; cross-queue dependency graphs remain unknown. */
+/* Prefer a runnable head which directly satisfies a live waiter, or in
+ * dependency-prefix mode leads to a queued target in the same list.
+ * At least one oldest dispatch between preferred dispatches, including
+ * under contention. Never infer cross-queue dependencies or skip barriers. */
 static JqTask* jq_take_wait_preferred(void)
 {
-    static int mode=-1;
+    static int mode=-1,prefix=-1;
     static unsigned prefer_next=1;
-    if(mode<0) { const char* e=ps3_opt_env("SPURS_JQ_WAIT_PRIORITY");
-        mode=e && !strcmp(e,"1"); }
+    if(mode<0){
+        mode=jq_scheduler_option("SPURS_JQ_WAIT_PRIORITY");
+        prefix=jq_scheduler_option("SPURS_JQ_DEPENDENCY_PREFIX");
+    }
     if(!mode || !jq_targeted_wake_enabled())
         return jq_heads_take_ready(&s_dispatch_heads);
     uint32_t mask=0;
@@ -780,8 +781,7 @@ static JqTask* jq_take_wait_preferred(void)
             if(!t || !jq_task_runnable(t))continue;
             for(JqCompletionWaiter* w=s_jq_targeted_waiters[slot];w;w=w->next) {
                 if(w->generation!=s_jq_queue_generation[slot])continue;
-                if(w->id ? w->id==t->id :
-                   ((w->mask&(1u<<t->tag)) && t->tag_serial<=w->target[t->tag])) {
+                if(jq_prefix_matches_waiter(t,w,prefix?JQ_DEPENDENCY_PREFIX_LIMIT:1u)) {
                     mask|=1u<<slot; break;
                 }
             }
@@ -817,6 +817,9 @@ static void* jq_worker_main(void* arg)
 #ifdef _WIN32
     { ULONG guard = 256u * 1024u; SetThreadStackGuarantee(&guard); }
 #endif
+    ps3_host_sched_apply("JQ",(int)worker_no);
+    ps3_host_cpu_window cpu_window;
+    ps3_host_cpu_window_init(&cpu_window,ps3_host_sample_every("SPURS_JQ_CPU_WINDOW_JOBS"));
     spurs_job_set_spu_num(worker_no);
     for (;;) {
         jq_lock();
@@ -837,7 +840,10 @@ static void* jq_worker_main(void* arg)
         jq_finish_locked(t, result);
         jq_unlock();
         jq_free_task_worker(t, worker_no);
+        ps3_host_cpu_window_job(&cpu_window,"JQ",(int)worker_no);
     }
+    if(cpu_window.every&&cpu_window.count)
+        ps3_host_cpu_window_report(&cpu_window,"JQ",(int)worker_no);
     spu_workload_job_cache_thread_cleanup();
 #ifdef _WIN32
     return 0;

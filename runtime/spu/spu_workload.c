@@ -25,6 +25,7 @@
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 #include "ps3emu/ps3_ftrace.h"
+#include "ps3emu/ps3_host_sched.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -38,6 +39,20 @@
 
 static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
                                      uint32_t owner_ea);   /* below */
+
+/* Launch setting, immutable for all lock/unlock pairs. Use the same
+ * existing critical sections and ordering; do not change guest waits. */
+static int spu_host_blocking_locks(void)
+{
+    static atomic_int mode=ATOMIC_VAR_INIT(-1);
+    int n=atomic_load_explicit(&mode,memory_order_relaxed);
+    if(n<0){
+        const char* e=getenv("SPU_HOST_BLOCKING_LOCKS");
+        n=e&&!strcmp(e,"1");
+        atomic_store_explicit(&mode,n,memory_order_relaxed);
+    }
+    return n;
+}
 
 #include "../platform/mingw_timespec_get.h"   /* timespec_get on msvcrt MinGW (after windows.h) */
 
@@ -811,11 +826,15 @@ static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t siz
     static uint64_t seen[64];
     static unsigned nseen;
     static volatile LONG lock;
+    static SRWLOCK parked_lock=SRWLOCK_INIT;
+    const int blocking=spu_host_blocking_locks();
     int first = 1;
-    while (InterlockedExchange(&lock, 1)) Sleep(0);
+    if(blocking)AcquireSRWLockExclusive(&parked_lock);
+    else while (InterlockedExchange(&lock, 1)) Sleep(0);
     for (unsigned k = 0; k < nseen; k++) if (seen[k] == fp) { first = 0; break; }
     if (first && nseen < 64) seen[nseen++] = fp;
-    InterlockedExchange(&lock, 0);
+    if(blocking)ReleaseSRWLockExclusive(&parked_lock);
+    else InterlockedExchange(&lock, 0);
     const char* fatal = ps3_env_once("SPU_MISS_FATAL");
     const int abort_on_miss = fatal && *fatal == '1';
     if (!first && !abort_on_miss) return;
@@ -977,9 +996,16 @@ typedef struct ts_record {
 } ts_record;
 static ts_record* s_ts_run[TS_BUCKETS];
 static volatile LONG s_ts_lock;
+static SRWLOCK s_ts_parked_lock=SRWLOCK_INIT;
 static _Thread_local int s_ts_held;
-static void ts_lock(void) { while(InterlockedExchange(&s_ts_lock,1)) Sleep(0); }
-static void ts_unlock(void) { InterlockedExchange(&s_ts_lock,0); }
+static void ts_lock(void) {
+    if(spu_host_blocking_locks())AcquireSRWLockExclusive(&s_ts_parked_lock);
+    else while(InterlockedExchange(&s_ts_lock,1)) Sleep(0);
+}
+static void ts_unlock(void) {
+    if(spu_host_blocking_locks())ReleaseSRWLockExclusive(&s_ts_parked_lock);
+    else InterlockedExchange(&s_ts_lock,0);
+}
 static unsigned ts_bucket(uint32_t ea) { return ((ea>>7)*2654435761u)>>24; }
 static ts_record* ts_find(uint32_t ea)
 {
@@ -1551,6 +1577,10 @@ static void spu_async_run(spu_async_job* j)
 
 #ifdef _WIN32
 static void spu_async_run_windows(void* p) {
+    /* A pooled worker can run many persistent tasks over its lifetime.
+     * Apply launch policy once per host thread, not once per task. */
+    static _Thread_local int host_policy_applied;
+    if(!host_policy_applied){ps3_host_sched_apply("SPU",-1);host_policy_applied=1;}
     ps3_thread_name("spu job");
     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
@@ -1742,6 +1772,9 @@ static void spu_job_profile_record(uint64_t fingerprint, uint32_t image_size,
             entry->phases.stage += phases->stage;
             entry->phases.execute += phases->execute;
             entry->phases.teardown += phases->teardown;
+            entry->phases.execute_cpu_samples += phases->execute_cpu_samples;
+            entry->phases.execute_cpu_seconds += phases->execute_cpu_seconds;
+            entry->phases.execute_cpu_wall += phases->execute_cpu_wall;
         }
         if (elapsed > 0.0) {
             entry->total_seconds += elapsed;
@@ -1792,6 +1825,11 @@ static void spu_job_profile_record(uint64_t fingerprint, uint32_t image_size,
                     (unsigned long long)item->phase_runs, item->phases.lookup * 1e3,
                     item->phases.reset * 1e3, item->phases.stage * 1e3,
                     item->phases.execute * 1e3, item->phases.teardown * 1e3);
+        if(item->phases.execute_cpu_samples)
+            fprintf(stderr,"[jobcpu] image=%d fp=%016llX samples=%llu execute_wall=%.3fms execute_cpu=%.3fms\n",
+                    item->image_id,(unsigned long long)item->fingerprint,
+                    (unsigned long long)item->phases.execute_cpu_samples,
+                    item->phases.execute_cpu_wall*1e3,item->phases.execute_cpu_seconds*1e3);
     }
     if (report_overflow)
         fprintf(stderr, "[jobprof] profile table full; omitted=%u\n",

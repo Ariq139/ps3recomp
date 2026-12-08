@@ -30,6 +30,7 @@ static PPU_TLS int     s_exit_armed = 0;
 #include <stdlib.h>   /* getenv (else return value truncated to int on x64) */
 #include "ps3emu/log_first.h"
 #include "ps3emu/thread_name.h"
+#include "ps3emu/ps3_host_sched.h"
 #ifndef _WIN32
 #include <errno.h>
 #endif
@@ -203,6 +204,7 @@ static void* ppu_host_thread_proc(void* param)
 {
     ppu_thread_info* info = (ppu_thread_info*)param;
     ps3_thread_name("ppu %s", info->name);
+    ps3_host_sched_apply("PPU",-1);
 
 #ifdef _WIN32
     /* Reserve stack for the STACK_OVERFLOW handler, same as main() does for the

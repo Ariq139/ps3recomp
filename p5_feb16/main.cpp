@@ -40,6 +40,7 @@
 #include "win32_compat.h"
 #include "../runtime/platform/ps3_frame_pacing.h"
 #include "jq_worker_defaults.h"
+#include "ps3emu/ps3_host_sched.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -223,6 +224,7 @@ static DWORD WINAPI guest_vblank_clock(LPVOID)
 
 static DWORD WINAPI frame_clock(LPVOID)
 {
+    ps3_host_sched_apply("RSX",-1);
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "XRD664";
 
@@ -431,6 +433,7 @@ int main(int argc, char** argv)
 {
     p5_feb16_set_jq_worker_default();
     p5_set_host_optimization_defaults();
+    ps3_host_sched_apply("MAIN",-1);
     const char* elf_path = (argc >= 2) ? argv[1] : NULL;
     if (!elf_path || !*elf_path) elf_path = getenv("PS3_PPU_ELF");
 #ifdef PS3RECOMP_DEFAULT_PPU_ELF
