@@ -5055,6 +5055,7 @@ static u64 d3d12_fp_ps_source_hash(const char* source, u32 size)
 static d3d12_compile_request s_fp_warm[D3D12_FP_WARM_LIMIT];
 static unsigned s_fp_warm_count,s_fp_warm_skip;
 static int s_fp_warm_collect;
+#include "rsx_fp_compile_pool.h"
 /* Immutable per-batch source packets. Only the renderer reads/publishes
  * cache entries. A speculative helper claims each packet once; the owner
  * can claim an unstarted demanded packet itself rather than wait in FIFO
@@ -5156,9 +5157,13 @@ static void d3d12_fp_warm_capture(const char* source)
 }
 static ID3DBlob* d3d12_fp_warm_take(const char* source,size_t size)
 {
+    if(d3d12_fp_pool_enabled()){
+        ID3DBlob* ready=d3d12_fp_pool_take(source,size);
+        if(ready)return ready;
+    }
     for(unsigned i=0;i<s_fp_warm_count;++i) {
         d3d12_compile_request* w=&s_fp_warm[i];
-        if(w->size!=size||memcmp(w->source,source,size))continue;
+        if(!w->source||w->size!=size||memcmp(w->source,source,size))continue;
         if(s_fp_async_worker){
             LONG state=InterlockedCompareExchange(&s_fp_async_state[i],FP_ASYNC_RUNNING,FP_ASYNC_QUEUED);
             if(state==FP_ASYNC_QUEUED)d3d12_fp_async_one(i);
@@ -5184,6 +5189,18 @@ static void d3d12_fp_warm_compile(void)
      * receive only immutable HLSL strings through the existing compiler pair. */
     /* Budget denial must not turn speculative work into a synchronous
      * prewarm on the render thread. Compile only demanded shaders instead. */
+    if(d3d12_fp_pool_enabled()){
+        for(unsigned i=0;i<s_fp_warm_count;i++){
+            d3d12_compile_request* w=&s_fp_warm[i];
+            if(d3d12_shader_cache_read(w->source,w->size,w->name,"main",w->target,0,0,&w->blob)){
+                ++s_perf_disk_shader_hits;++s_perf_fp_warm_ready;w->hr=S_OK;
+            }else{
+                ++s_perf_disk_shader_misses;
+                d3d12_fp_pool_offer(w);
+            }
+        }
+        return;
+    }
     if(d3d12_fp_async_enabled()){
         (void)d3d12_fp_async_start();
         return;
@@ -8321,7 +8338,7 @@ static void d3d12_fp_warm_prepass(void)
     static int mode=-1;
     if(mode<0) {
         const char* e=ps3_opt_env("RSX_D3D12_FP_PARALLEL_PREWARM");
-        mode=((e && !strcmp(e,"1"))||d3d12_fp_async_enabled()) && fp_buffered_constants() &&
+        mode=((e && !strcmp(e,"1"))||d3d12_fp_async_enabled()||d3d12_fp_pool_enabled()) && fp_buffered_constants() &&
             !getenv("FP_DUMP") && !getenv("FP_PICK") && !getenv("FP_ONE") &&
             !getenv("FP_KILL") && !getenv("FP_SHOW") && !getenv("FP_TEX") &&
             !getenv("FP_FORCE") && !getenv("FP_IDCOLOR") && !getenv("FP_LIST") &&
@@ -14181,6 +14198,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 void rsx_d3d12_backend_shutdown(void)
 {
     d3d12_async_stop();
+    d3d12_fp_pool_stop();
     d3d12_fp_warm_clear();
     rsx_vertex_workers_stop();
     for (u32 i = 0; i < FRAME_COUNT; ++i) rsx_raw_upload_destroy(&s_raw_upload_cache[i]);
