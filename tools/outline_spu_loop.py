@@ -15,7 +15,8 @@ import tempfile
 import struct
 import subprocess
 import sys
-from spu_kernel_replay import extract, promote_registers, SNAPSHOT_BYTES
+from spu_kernel_replay import (extract, promote_registers, SNAPSHOT_BYTES,
+                               interleave_registers, capture_interleave_matches)
 
 
 def mask(text):
@@ -32,7 +33,8 @@ def native_invocation(name):
             '    }\n')
 
 
-def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
+def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False,
+            interleave_shufb=None):
     mode = mode.upper()
     if mode not in ('OFF', 'CAPTURE', 'NATIVE'):
         raise ValueError('unsupported outline mode')
@@ -42,6 +44,8 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
     info = dict(version=1, function=function, start=start, entry=entry, exit=exit_pc,
                 mode=mode, helper=name, reference=name+'_reference',
                 source_sha256=hashlib.sha256(data).hexdigest())
+    if interleave_shufb is not None and (mode != 'NATIVE' or pair_fma):
+        raise ValueError('interleave requires NATIVE mode without FMA pairing')
     if mode == 'OFF':
         return data, info
     text = data.decode('utf-8', 'surrogateescape')
@@ -122,7 +126,12 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False):
     # extract validates calls/context escapes; promote_registers enforces the
     # canonical alias-free expression/mutation subset even in CAPTURE mode.
     extract(synthetic, name, allow_leaf=True)
-    promoted = promote_registers(synthetic, name, pair_fma=pair_fma and mode == 'NATIVE')
+    promoted = promote_registers(synthetic, name, pair_fma=pair_fma and mode == 'NATIVE',
+                                 interleave_shufb=interleave_shufb)
+    if interleave_shufb is not None:
+        info['interleave_shufb'] = list(interleave_registers(interleave_shufb))
+        info['interleave_sites'] = dict(lo=promoted.count('spu_shufb_unpacklo32('),
+                                       hi=promoted.count('spu_shufb_unpackhi32('))
     if pair_fma and mode == 'NATIVE':
         info['pair_fma'] = True
     if re.search(r'\b'+re.escape(name)+r'(?:_reference|_registers_safe)?\b', normalized):
@@ -174,10 +183,17 @@ def instrument_native(data, info):
     for helper, native in ((name, True), (name+'_reference', False)):
         body, _, span = extract(text, helper, with_span=True, validate=False)
         sig = 'void '+helper+'(spu_context* ctx)'
-        if body.count(sig) != 1 or body.count(entry+':') != 1:
+        if body.count(sig) != 1:
             raise ValueError('profile helper shape changed')
         body = body.replace(sig, 'void '+helper+'(spu_context* ctx, spu_outline_sample* sample)', 1)
-        body = body.replace(entry+':', entry+':\n    ++sample->iterations;', 1)
+        labels = [entry]
+        if native and info.get('interleave_shufb') is not None:
+            labels.append('shufb_'+entry)
+        for label in labels:
+            body, count = re.subn(r'(?m)^[ \t]*'+re.escape(label)+r':[ \t]*$',
+                                  lambda m: m[0]+'\n    ++sample->iterations;', body)
+            if count != 1:
+                raise ValueError('profile helper entry label shape changed')
         if native:
             fallback = name+'_reference(ctx);'
             jump = 'goto '+entry+';'
@@ -185,6 +201,12 @@ def instrument_native(data, info):
                 raise ValueError('profile native guard/entry shape changed')
             body = body.replace(fallback, name+'_reference(ctx, sample);', 1)
             body = body.replace(jump, 'sample->native = 1; '+jump, 1)
+            if info.get('interleave_shufb') is not None:
+                specialized_jump = 'goto shufb_'+entry+';'
+                if specialized_jump not in body:
+                    raise ValueError('profile interleave entry shape changed')
+                body = body.replace(specialized_jump,
+                                    'sample->native = 1; sample->specialized = 1; '+specialized_jump, 1)
         text = text[:span[0]] + body + text[span[1]:]
     call = native_invocation(name)
     if text.count(call) != 1:
@@ -236,6 +258,7 @@ def verify_native(data, native, info, args):
     reference, _ = outline(data, args.function, args.start, args.entry, args.exit, 'CAPTURE')
     script = Path(__file__).resolve().with_name('spu_kernel_replay.py')
     verified = []
+    specialized = []
     with tempfile.TemporaryDirectory(prefix='verified-spu-loop-') as folder:
         ref_path, native_path = Path(folder)/'reference.c', Path(folder)/'native.c'
         ref_path.write_bytes(reference)
@@ -253,10 +276,20 @@ def verify_native(data, native, info, args):
             common += ['--cflag='+flag for flag in args.replay_cflag]
             subprocess.run(common + ['--source', str(ref_path), '--function',
                            info['reference']], check=True, timeout=180)
+            extra = ['--pair-fma'] if args.pair_fma else []
+            if args.interleave_shufb is not None:
+                extra += ['--interleave-shufb', *map(str, args.interleave_shufb)]
             subprocess.run(common + ['--source', str(native_path), '--function',
-                           info['helper'], '--transformed'] + (['--pair-fma'] if args.pair_fma else []),
+                           info['helper'], '--transformed'] + extra,
                            check=True, timeout=180)
-            verified.append(hashlib.sha256(captured).hexdigest())
+            digest = hashlib.sha256(captured).hexdigest()
+            verified.append(digest)
+            if args.interleave_shufb is not None and capture_interleave_matches(captured, args.interleave_shufb):
+                specialized.append(digest)
+    if args.interleave_shufb is not None:
+        if not specialized:
+            raise ValueError('no verified capture exercises the interleave specialization')
+        info['interleave_matching_capture_sha256'] = specialized
     info['verified_capture_sha256'] = verified
     info['capture_image'] = args.capture_image
     info['replay_compiler'] = args.replay_compiler
@@ -280,6 +313,8 @@ def main():
                         help='publish native output only after real captured reference/native replay')
     parser.add_argument('--pair-fma', action='store_true',
                         help='pair independent already-unrolled FMA operations; requires verified native replay')
+    parser.add_argument('--interleave-shufb', nargs=2, type=int, metavar=('LO_GPR', 'HI_GPR'),
+                        help='guard invariant word-interleave masks; requires verified native replay')
     parser.add_argument('--verify-capture', type=Path, action='append', default=[])
     parser.add_argument('--capture-image', type=lambda s: int(s, 0))
     parser.add_argument('--replay-compiler')
@@ -298,8 +333,10 @@ def main():
             raise ValueError('capture verification requires --require-verified')
         if args.pair_fma and not args.require_verified:
             raise ValueError('--pair-fma requires --require-verified and real captures')
+        if args.interleave_shufb is not None and not args.require_verified:
+            raise ValueError('--interleave-shufb requires --require-verified and real captures')
         output, info = outline(data, args.function, args.start, args.entry, args.exit, args.mode,
-                               pair_fma=args.pair_fma)
+                               pair_fma=args.pair_fma, interleave_shufb=args.interleave_shufb)
         info['root_source_sha256'] = root_sha
         if args.require_verified:
             verify_native(data, output, info, args)

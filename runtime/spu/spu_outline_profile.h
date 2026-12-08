@@ -16,11 +16,12 @@ enum {
 };
 typedef struct {
     uint64_t iterations;
-    unsigned native;
+    unsigned native, specialized;
 } spu_outline_sample;
 typedef struct {
     atomic_flag lock;
     uint64_t calls, native, native_iterations, reference_iterations;
+    uint64_t specialized, specialized_iterations;
     uint64_t fallback[SPU_OUTLINE_REASON_COUNT];
     double native_seconds, reference_seconds;
 } spu_outline_stats;
@@ -36,6 +37,10 @@ static inline void spu_outline_record(spu_outline_stats* s, int image,
         ++s->native;
         s->native_iterations += sample->iterations;
         s->native_seconds += elapsed;
+        if (sample->specialized) {
+            ++s->specialized;
+            s->specialized_iterations += sample->iterations;
+        }
     } else {
         ++s->fallback[reason < SPU_OUTLINE_REASON_COUNT ? reason : SPU_OUTLINE_GUARD];
         s->reference_iterations += sample->iterations;
@@ -50,12 +55,14 @@ static inline void spu_outline_record(spu_outline_stats* s, int image,
             " native=%" PRIu64 " reference=%" PRIu64
             " native_iter=%" PRIu64 " reference_iter=%" PRIu64
             " guard=%" PRIu64 " ownership=%" PRIu64 " irq=%" PRIu64
-            " uninitialized=%" PRIu64 " native_s=%.9f reference_s=%.9f\n",
+            " uninitialized=%" PRIu64 " native_s=%.9f reference_s=%.9f"
+            " specialized=%" PRIu64 " specialized_iter=%" PRIu64 "\n",
             image, (unsigned)pc, s->calls, s->native, s->calls-s->native,
             s->native_iterations, s->reference_iterations,
             s->fallback[SPU_OUTLINE_GUARD], s->fallback[SPU_OUTLINE_OWNERSHIP],
             s->fallback[SPU_OUTLINE_INTERRUPT], s->fallback[SPU_OUTLINE_UNINITIALIZED],
-            s->native_seconds, s->reference_seconds);
+            s->native_seconds, s->reference_seconds,
+            s->specialized, s->specialized_iterations);
     }
     atomic_flag_clear_explicit(&s->lock, memory_order_release);
 }
