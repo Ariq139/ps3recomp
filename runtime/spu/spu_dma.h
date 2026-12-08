@@ -1173,10 +1173,9 @@ static inline unsigned mfc_try_list_get_run(spu_context* spu, uint32_t el,
         uint32_t remaining, uint32_t dest_lsa, uint64_t ea_base,
         uint32_t base_cmd, uint32_t* next_lsa)
 {
-    if (!mfc_list_runs_enabled() || base_cmd != MFC_GET_CMD || (ea_base >> 32) ||
-        mfc_fast_image() != spu->image_id || spu->image_id < 0x5000 ||
-        !spu->spurs_job_services || spu->policy_mode || spu->spu_group_id ||
-        spu->ls != spu->ls_store) return 0;
+    /* The sole caller has checked the immutable mode and private image.
+     * Keep address validation and mfc_fast_eligible's dynamic checks. */
+    if (base_cmd != MFC_GET_CMD || (ea_base >> 32)) return 0;
     spu_dma_list_run run;
     unsigned count = spu_dma_plan_get_run(spu->ls, SPU_LS_SIZE, el,
                                           remaining, dest_lsa, &run);
@@ -1235,7 +1234,8 @@ static inline unsigned mfc_try_list_put_run(spu_context* spu,uint32_t el,
         uint32_t remaining,uint32_t src_lsa,uint64_t ea_base,uint32_t* next_lsa)
 {
     extern void (*g_spu_put_hook)(uint32_t,uint32_t);
-    if(!mfc_put_list_runs_enabled() || g_spu_put_hook || (ea_base>>32))return 0;
+    /* The sole caller checks the launch-time list mode and image. */
+    if(g_spu_put_hook || (ea_base>>32))return 0;
     spu_dma_list_run run;
     unsigned count=spu_dma_plan_get_run(spu->ls,SPU_LS_SIZE,el,remaining,src_lsa,&run);
     if(!count || !mfc_fast_eligible(spu,run.lsa,run.ea,run.bytes,MFC_PUT_CMD))return 0;
@@ -1250,10 +1250,14 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
-    const int runs = base_cmd == MFC_GET_CMD && mfc_list_runs_enabled() &&
-                     mfc_fast_image() == spu->image_id;
-    const int put_runs=base_cmd==MFC_PUT_CMD && mfc_put_list_runs_enabled() &&
-                       mfc_fast_image()==spu->image_id;
+    const int get_mode = base_cmd == MFC_GET_CMD && mfc_list_runs_enabled();
+    const int put_mode = base_cmd == MFC_PUT_CMD && mfc_put_list_runs_enabled();
+    const int fast_image = (get_mode || put_mode) ? mfc_fast_image() : -1;
+    const int private_image = fast_image >= 0 && spu->image_id == fast_image &&
+        spu->spurs_job_services && !spu->policy_mode && !spu->spu_group_id &&
+        spu->ls == spu->ls_store;
+    const int runs = get_mode && private_image;
+    const int put_runs = put_mode && private_image;
     for (uint32_t i = 0; i < num_left; i++) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
         if (runs && num_left - i >= 2u) {
@@ -1491,8 +1495,9 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     uint32_t size = spu->mfc_size;
     uint32_t tag  = spu->mfc_tag & 0x1F;
     int rc = 0;
-    const int fast_submit=mfc_submit_fast_enabled() && mfc_fast_image()>=0 &&
-        spu->image_id==mfc_fast_image() && spu->spurs_job_services &&
+    const int fast_image = mfc_submit_fast_enabled() ? mfc_fast_image() : -1;
+    const int fast_submit=fast_image>=0 &&
+        spu->image_id==fast_image && spu->spurs_job_services &&
         !spu->policy_mode && !spu->spu_group_id && spu->ls==spu->ls_store &&
         (cmd==MFC_GET_CMD || cmd==MFC_PUT_CMD) &&
         ea>=0x10000u && ea<0x10000000ull;

@@ -611,7 +611,8 @@ spu_lifted_entry_fn spu_workload_find_img_masked(const void* data, size_t n,
     const uint8_t* p = (const uint8_t*)data;
     const char* opt=ps3_env_once("SPU_MASKED_HASH_CACHE");
     const int fast=opt && !strcmp(opt,"1");
-    spu_masked_hash_cache cache={0};
+    spu_masked_hash_cache cache;
+    if (fast) memset(&cache, 0, sizeof(cache));
     for (unsigned i = 0; i < s_registry_count; i++) {
         const spu_workload_entry* e = &s_registry[i];
         if (!e->var_len || e->size != n) continue;
