@@ -221,14 +221,12 @@ ps3recomp/
 ├── third_party/          # Vendored dependencies
 ├── packaging/            # Platform packaging
 ├── docs/                 # Guides, subsystem reference, performance reports
-├── archive/              # Historical review artifacts and backup snapshots
-├── scratch/              # Local test scratch space and existing fixtures
 └── wave/                 # Earlier integrated PPU boot harness
 ```
 
-**Navigate by task:** [Documentation index](docs/README.md) · [Tool index](tools/README.md) · [Test index](tests/README.md) · [Historical archive](archive/README.md). For subsystem details, see [Architecture](docs/ARCHITECTURE.md), [Runtime](docs/RUNTIME.md) and [Module Status](docs/MODULE_STATUS.md).
+**Navigate by task:** [Documentation index](docs/README.md) · [Tool index](tools/README.md) · [Test index](tests/README.md). For subsystem details, see [Architecture](docs/ARCHITECTURE.md), [Runtime](docs/RUNTIME.md) and [Module Status](docs/MODULE_STATUS.md).
 
-The title directories, shared header paths and flat Python entry points are intentional compatibility boundaries. Keep generated title files in the existing ignored locations; do not put captures, build outputs or new backup dumps into the tracked source tree.
+The title directories, shared header paths and flat Python entry points are intentional compatibility boundaries. Keep generated title files in their existing ignored locations. Local captures, diagnostic outputs, review dumps and backups are not tracked. The test scripts create the ignored `scratch/` directory as needed; persistent regression baselines belong in `tests/baselines/`.
 
 ## How It Works
 

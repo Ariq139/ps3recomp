@@ -1,6 +1,6 @@
 # Documentation
 
-[Repository](../README.md#architecture) · [Tools](../tools/README.md) · [Tests](../tests/README.md) · [Archive](../archive/README.md)
+[Repository](../README.md#architecture) · [Tools](../tools/README.md) · [Tests](../tests/README.md)
 
 Start with the user guides; use subsystem references for implementation details. Performance reports describe individual experiments and revisions, not blanket claims about the current build. Existing filenames and direct links remain stable.
 

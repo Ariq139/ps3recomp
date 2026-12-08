@@ -56,7 +56,7 @@ CLI:
     py -3 tools\\lift_audit.py [--elf game\\EBOOT.elf]
                                 [--functions functions.json]
                                 [--recomp-dir recomp]
-                                [--baseline scratch\\lift_audit_baseline.txt]
+                                [--baseline tests\\baselines\\lift_audit_baseline.txt]
                                 [--update-baseline]
 
 --elf/--functions/--recomp-dir default to the repo-root game/EBOOT.elf,
@@ -92,7 +92,7 @@ except ImportError as exc:
           file=sys.stderr)
     sys.exit(1)
 
-DEFAULT_BASELINE = os.path.join(ROOT, "scratch", "lift_audit_baseline.txt")
+DEFAULT_BASELINE = os.path.join(ROOT, "tests", "baselines", "lift_audit_baseline.txt")
 
 TODO_RE = re.compile(r"/\* TODO: (\S+)")
 UNRESOLVED_RE = re.compile(r"/\* unresolved target 0x([0-9A-Fa-f]+) \*/")

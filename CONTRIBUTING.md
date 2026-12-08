@@ -84,7 +84,7 @@ Use the [repository tree](README.md#architecture) for the current top-level layo
 - Place shared execution code under `runtime/`, HLE implementation under the matching `libs/` subsystem, and public headers under `include/ps3emu/`.
 - Keep the two Persona 5 runners and their generated-code paths stable. Shared build logic belongs in `cmake/` and port templates in `templates/project/`.
 - Preserve existing Python command names and `tools/test_*.py` discovery; test wrappers, CMake and external port scripts depend on these paths.
-- Keep new captures, ad-hoc logs and backup outputs local. The [archive](archive/README.md) is historical reference, not a source or build input.
+- Keep captures, ad-hoc logs, review dumps, backup outputs and generated test drivers local. Test scripts create the ignored `scratch/` workspace as needed. Store intentional regression baselines in `tests/baselines/`, not in `scratch/`. Diagnostic source code, regression fixtures and documented benchmark reference data are distinct from local diagnostic outputs.
 
 **Data flow:** PS3 ELF → `tools/` analyzes and lifts to C → game project links against `runtime/` + `libs/` → native executable.
 
