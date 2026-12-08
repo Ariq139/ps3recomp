@@ -126,3 +126,33 @@ Retain the draft merge gate. A real relift, complete Windows/Linux build,
 coherency/registry stress, graphics readback, audio continuity and matched
 XRD664 frame-time run are still required. Do not enable the entire
 experimental set at once when diagnosing a regression.
+
+
+## Third optimization batch
+
+| Area / activation | Implementation and constraints |
+| --- | --- |
+| `SPU_JOB_RESOLVED_CACHE=1` | Cache resolved exact/raw-region dispatch tokens on lifetime-pinned immutable job images. New registry registrations invalidate tokens via the registry epoch; current metadata is read on hits, misses are not cached, and trace mode bypasses the cache. Registration must remain a setup/quiescent operation. |
+| Existing `SPU_JOB_PLAN_CACHE=1` | Reuse reset geometry by effective list sizes, skipped entries and address-wrap validity; staging keys retain the actual list entries. Descriptor headers and unused tail bytes no longer prevent equivalent plans from hitting. Invalid descriptor shapes retain the exact original key. |
+| Existing optimized reservation bitmap | Add a sticky byte-atomic 8 KiB subgroup summary within each 64 KiB coarse group. Publish coarse and subgroup marks before the leaf reservation bit. Keep the original flat fallback for other bitmap publishers and the original writer-side notification protocol. |
+| `SPURS_JQ_IMAGE_ASSOC=1` | Four-way lookup within the existing 64-slot directory, under its resource lock. Pin before existing exact/watch validation; choose empty, then idle, then pinned victim slots. Reselect on publication to account for concurrent insertion. The default remains one-way. |
+| DMA diagnostic outlining | Separate pre/trace/post diagnostics into cold helpers and cache diagnostic presence at launch. The original repeat watchdog, transfer state machine, policy trace, title repairs and WWS accounting retain their ordering. Launch-time diagnostic configuration remains the supported contract. |
+| `spu_native_worker_pool.h` API | Explicit single-owner persistent pool (up to three background workers and caller). Synchronous completion, per-batch FP environment, partial-create/small-batch serial fallback, and explicit destruction. No automatic runtime activation: a verified independent native kernel and an owner are still needed. |
+| `RSX_D3D12_DRAW_TEMPLATE=1` | Exact-key reuse of static draw fields and per-fragment texture-derived state. Resolve addresses and per-draw resource state live. Optional `RSX_D3D12_DRAW_TEMPLATE_AUDIT=1` recomputes each hit and disables reuse on disagreement. Requires stable renderer FP environment and live graphics parity testing. |
+| `RSX_D3D12_TEX_SNAPSHOT_RECYCLE=1` | Retain sufficiently sized same-slot snapshot buffers, charge capacity to the memory budget, invalidate before capture, and release on failed capture or teardown. Decoding requires a valid logical snapshot. |
+| `RSX_D3D12_EXACT_TEX_PICKER=1` + `RSX_D3D12_TEXTURE_PICKER=1` + `RSX_D3D12_INDEX_CACHE=1` | Allow the exact/mipmapped path to use the existing valid sorted index and slot picker, preserving authoritative exact byte comparison and fallback. |
+| Existing `RSX_TEXTURE_WIDE_SIMD=1` | SSE2 4x2 Morton tiles for additional 8-bit, big-endian component and floating-point bit formats, including strict depth24 conversion. Require complete power-of-two tiles and retain scalar fallback for unsupported shapes. |
+
+### Third-batch validation
+
+Copied standalone fixture files and their dependencies were checked against the exact Git blob hashes at `fdbe87f`. GCC and Clang both ran with `-O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all` (C11; C++20 for the concurrent bitmap fixture, with required thread/math flags).
+
+- Job reset/stage plan cache: 1,000 reset and 1,000 staging comparisons per compiler, plus geometry reuse and zero/wrap rejection.
+- Associative SPURS directory: collision and pinned/idle image lifetime fixture passed on both compilers.
+- Reservation bitmap: 8,912,896 exhaustive flat-range comparisons per compiler, plus hierarchical range/boundary cases and the existing 8-thread byte-marking test. This is not a full concurrent DMA/coherency integration test.
+- Persistent worker pool: 640 repeated batches per compiler, alternating FP rounding modes, serial fallback, overlap rejection and teardown, on the POSIX implementation. Windows event handling remains untested.
+- Exact snapshot buffer lifecycle: reuse, invalidation, failed capture and capacity accounting passed on both compilers.
+- Morton tile decoder: 32,768 format comparisons per compiler (65,536 total), including unaligned source, strict depth conversion and output canaries.
+- D3D12 static template source-field audit: matched 45 scalar inputs, 33 scalar outputs, 7 per-texture inputs and 5 per-texture outputs; confirmed dynamic address isolation. This was a structural source check equivalent to the committed Python checker, not an executed D3D12 draw.
+
+The integrated dispatch-token, DMA diagnostic, SPURS queue, D3D12 slot-picker and draw-template paths are not validated by these standalone fixtures. Full checkout remains blocked by GitHub DNS; there are no CI results for this branch. No native kernel is installed, and no XRD664 FPS gain has been measured. Keep the PR draft and test changes individually before enabling combinations.
