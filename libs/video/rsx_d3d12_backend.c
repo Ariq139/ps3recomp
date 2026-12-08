@@ -13769,10 +13769,14 @@ static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
                                       u32 first, u32 count, u32 words)
 {
     ++s_perf_raw_run_attempts;
+    static int quads=-1;
+    if(quads<0){const char* e=getenv("RSX_RAW_COALESCE_QUADS");quads=e&&!strcmp(e,"1");}
+    const int quad=state&&quads&&state->primitive_type==RSX_PRIMITIVE_QUADS&&
+                   state->shade_mode!=CELL_GCM_FLAT;
     if (!state || s_d3d.current_rsx_state != state || words < 2 ||
-        !count || state->primitive_type != RSX_PRIMITIVE_TRIANGLES ||
+        !count || (!quad&&state->primitive_type != RSX_PRIMITIVE_TRIANGLES) ||
         state->restart_index_enable || state->zpass_pixel_count_enable ||
-        count % 3u) {
+        (quad?(count%4u || count/4u>UINT32_MAX/6u):count%3u)) {
         ++s_perf_raw_run_reject[RUN_REJECT_STATE]; return 0;
     }
     extern u8* vm_base;
@@ -13782,13 +13786,13 @@ static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
         const char* e = ps3_opt_env("RSX_RAW_COALESCE_PREFLIGHT");
         preflight = e && !strcmp(e, "1");
     }
-    /* Every early condition is required again by the original raw draw.
-     * For complete triangle lists output_count is exactly count. */
+    /* Quad expansion consumes six output vertices for each four inputs. */
+    const u32 output_count=quad?count/4u*6u:count;
     if (preflight && !rsx_raw_run_preflight(
             vm_base && s_d3d.pipeline_ready && s_d3d.vp_vb_mapped &&
                 s_d3d.vp_root_sig && s_d3d.draw_count < MAX_DRAWS,
             state->shader_program && state->vertex_attribs[0].enabled,
-            d3d12_raw_vertex_fetch_enabled(), count,
+            d3d12_raw_vertex_fetch_enabled(), output_count,
             s_d3d.vp_vb_vertex_count, MAX_VERTICES)) {
         ++s_perf_raw_run_reject[RUN_REJECT_PREFLIGHT]; return 0;
     }
@@ -13822,7 +13826,7 @@ static int d3d12_try_draw_indexed_run(void* ud, const rsx_state* state,
         }
 
     int accepted;
-    d3d12_draw_indexed_source(ud, RSX_PRIMITIVE_TRIANGLES, first, count, NULL, &accepted);
+    d3d12_draw_indexed_source(ud, state->primitive_type, first, count, NULL, &accepted);
     if (accepted) {
         ++s_perf_raw_run_draws;
         s_perf_raw_run_saved += words - 1u;

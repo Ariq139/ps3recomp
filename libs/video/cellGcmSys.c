@@ -3765,7 +3765,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     int try_run = !live_draw && !draw_engine && legacy_state_live &&
                         method_nonincrementing && method == NV4097_DRAW_INDEX_ARRAY &&
                         rsx_get_backend() && rsx_get_backend()->try_draw_indexed_run;
-                    if (try_run && pair_enabled && subch == 0 && !history &&
+                    /* Pair prevalidation is triangle-specific. A quad run
+                     * must never consume only part of a combined packet. */
+                    if (try_run && s_state.primitive_type==RSX_PRIMITIVE_TRIANGLES &&
+                        pair_enabled && subch == 0 && !history &&
                         !branch_history && !PS3_FT_ON() && !s_fifo_calloff &&
                         !post_flip_end && budget > 0 && s_fifo_getoff < put &&
                         count < RSX_DRAW_PAIR_MAX_WORDS) {

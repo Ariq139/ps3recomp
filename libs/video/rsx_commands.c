@@ -712,8 +712,12 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
  * these words. A rejection leaves the original FIFO dispatch in charge. */
 u32 rsx_try_indexed_draw_run(rsx_state* state, const u8* src, u32 words)
 {
+    static int quads=-1;
+    if(quads<0){const char* e=getenv("RSX_RAW_COALESCE_QUADS");quads=e&&!strcmp(e,"1");}
+    const int quad=state&&quads&&state->primitive_type==RSX_PRIMITIVE_QUADS&&
+                   state->shade_mode!=CELL_GCM_FLAT;
     if (!state || !s_backend || !s_backend->try_draw_indexed_run ||
-        !state->in_begin_end || state->primitive_type != RSX_PRIMITIVE_TRIANGLES ||
+        !state->in_begin_end || (!quad&&state->primitive_type != RSX_PRIMITIVE_TRIANGLES) ||
         state->restart_index_enable || state->conditional_render_enabled ||
         state->inline_index_count || state->inline_index_overflow ||
         !state->shader_program || state->vp_ucode_bytes < 16)
@@ -723,7 +727,8 @@ u32 rsx_try_indexed_draw_run(rsx_state* state, const u8* src, u32 words)
     if (trace) return 0;
     u32 first, vertices;
     /* Bound the speculative raw plan to 48 normal 256-element ranges. */
-    const u32 used = rsx_indexed_run_prefix(src, words, 12288u, &first, &vertices);
+    const u32 used = quad?rsx_indexed_quad_run_prefix(src,words,12288u,&first,&vertices):
+        rsx_indexed_run_prefix(src, words, 12288u, &first, &vertices);
     if (!used) return 0;
     rsx_flush_dirty_state(state);
     if (!s_backend->try_draw_indexed_run(s_backend->userdata, state,
