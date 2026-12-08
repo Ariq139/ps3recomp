@@ -2,7 +2,8 @@
 import re
 from register_regions import PureGprLine
 
-MEMORY_MNEMONICS=frozenset(("lwz","ld","stw","std","lfs","lfd","stfs","stfd"))
+_VMX_MNEMONICS=frozenset(("lvx","lvxl","stvx","stvxl"))
+MEMORY_MNEMONICS=frozenset(("lwz","ld","stw","std","lfs","lfd","stfs","stfd")) | _VMX_MNEMONICS
 _LOAD=re.compile(r"\s*ctx->gpr\[(\d+)\] = vm_read(32|64)\(ctx->gpr\[(\d+)\] \+ (-?(?:0[xX][0-9a-fA-F]+|[0-9]+))\);\s*")
 _STORE=re.compile(r"\s*vm_write(32|64)\(ctx->gpr\[(\d+)\] \+ (-?(?:0[xX][0-9a-fA-F]+|[0-9]+)), ctx->gpr\[(\d+)\]\);\s*")
 
@@ -38,10 +39,56 @@ def _memory(line):
     if line.mnemonic!={("load",32):"lwz",("load",64):"ld",("store",32):"stw",("store",64):"std"}[op,width]: return None
     return op,width,base,int(off,0),reg,"gpr"
 
+# Exact indexed VMX addresses, including rA=0's literal-zero rule.
+# No vector access widening, memory-value forwarding, or GPR updates.
+_VMX_EA=r"(ctx->gpr\[\d+\]|\(ctx->gpr\[\d+\] \+ ctx->gpr\[\d+\]\))"
+_VMX_LOAD=re.compile(r"\s*\{ uint64_t ea = \("+_VMX_EA+r"\) & ~0xFULL; vm_raw_ld16\(&ctx->vr\[(\d+)\], ea\); \}\s*")
+_VMX_STORE=re.compile(r"\s*\{ uint64_t ea = \("+_VMX_EA+r"\) & ~0xFULL; vm_raw_st16\(ea, &ctx->vr\[(\d+)\]\); \}\s*")
+
+def _vmx_access(line):
+    if not isinstance(line,PureGprLine) or line.arch!="ppu" or line.mnemonic not in _VMX_MNEMONICS:
+        return None
+    load=line.mnemonic.startswith("l")
+    m=(_VMX_LOAD if load else _VMX_STORE).fullmatch(line)
+    if not m or int(m[2])>=32 or any(int(r)>=32 for r in re.findall(r"gpr\[(\d+)\]",m[1])):
+        return None
+    return m[1],int(m[2]),load
+
+def _vmx_run(lines,i):
+    first=_vmx_access(lines[i])
+    if first is None: return None
+    ea=first[0]
+    j=i
+    body=[]
+    while j<min(i+8,len(lines)):
+        a=_vmx_access(lines[j])
+        if a is None or a[0]!=ea or lines[j].guest_pc!=lines[i].guest_pc+4*(j-i): break
+        _,reg,load=a
+        body.append(f"vm_raw_ld16(&ctx->vr[{reg}], _vmx_ea);" if load else
+                    f"vm_raw_st16(_vmx_ea, &ctx->vr[{reg}]);")
+        j+=1
+    if j-i<2: return None
+    # The guest VM is separate from the architectural context. Check
+    # that the accessed quadword does not alias it before reusing the
+    # address across stores, even in unusual host-side fixture layouts.
+    return j,["{ /* adjacent indexed VMX address reuse */",
+              "#if !defined(PPU_NO_INLINE_LOADS) && !defined(PPU_NO_INLINE_STORES)",
+              f"const uint64_t _vmx_ea=({ea}) & ~0xFULL;",
+              "const uintptr_t _vmx_p=(uintptr_t)(vm_base+(uint32_t)_vmx_ea);",
+              "const uintptr_t _vmx_c=(uintptr_t)ctx;",
+              "if ((_vmx_p>=_vmx_c && _vmx_p-_vmx_c>=sizeof(*ctx)) ||",
+              "    (_vmx_p<_vmx_c && _vmx_c-_vmx_p>=16u)) {",
+              *body,"} else","#endif","{",*[str(x).strip() for x in lines[i:j]],"}","}"]
+
 def fuse_adjacent_memory(lines):
     result=[]
     i=0
     while i<len(lines):
+        vmx=_vmx_run(lines,i)
+        if vmx is not None:
+            i,body=vmx
+            result.extend(body)
+            continue
         a=_memory(lines[i])
         if a is None: result.append(lines[i]);i+=1;continue
         op,width,base,off,reg,bank=a

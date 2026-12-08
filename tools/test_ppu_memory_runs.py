@@ -39,6 +39,19 @@ class AdjacentMemory(unittest.TestCase):
         self.assertIn("memcpy(&tmp,&ctx->fpr[4],8)",text)
         self.assertEqual(fuse_adjacent_memory([a,load(5,3,4,4)]),[a,load(5,3,4,4)])
         self.assertEqual(fuse_adjacent_memory([a,PureGprLine(str(b),"ppu",4,"lfsu")]),[a,PureGprLine(str(b),"ppu",4,"lfsu")])
+    def test_vmx_address_runs(self):
+        a=PureGprLine("{ uint64_t ea = ((ctx->gpr[3] + ctx->gpr[4])) & ~0xFULL; vm_raw_ld16(&ctx->vr[5], ea); }","ppu",0,"lvx")
+        b=PureGprLine("{ uint64_t ea = ((ctx->gpr[3] + ctx->gpr[4])) & ~0xFULL; vm_raw_st16(ea, &ctx->vr[6]); }","ppu",4,"stvx")
+        text="\n".join(fuse_adjacent_memory([a,b]))
+        self.assertIn("const uint64_t _vmx_ea=",text)
+        self.assertIn("_vmx_p-_vmx_c>=sizeof(*ctx)",text)
+        self.assertIn("vm_raw_ld16(&ctx->vr[5], _vmx_ea);",text)
+        self.assertIn("vm_raw_st16(_vmx_ea, &ctx->vr[6]);",text)
+        self.assertIn(str(a),text)
+        for broken in ([a,str(b)],[a,PureGprLine(str(b),"ppu",8,"stvx")],
+                       [a,"loc_00000004:",b],
+                       [a,PureGprLine(str(b).replace("gpr[4]","gpr[7]"),"ppu",4,"stvx")]):
+            self.assertEqual(fuse_adjacent_memory(broken),broken)
     def test_reject(self):
         for seq in ([load(3,3,0,0),load(5,3,4,4)],
                     [load(4,3,0,0),load(5,3,4,8)],

@@ -27,6 +27,13 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(c['mode'], 'CAPTURE')
         self.assertEqual(c['source_sha256'], hashlib.sha256(SOURCE).hexdigest())
 
+    def test_head_entry(self):
+        head=SOURCE.replace(b'    goto loc_00000104;',b'    ctx->gpr[3] = spu_il(1);')
+        result=discover(head,{0x100:9,0x104:7})
+        self.assertEqual(len(result),1)
+        self.assertEqual((result[0]['start'],result[0]['entry'],result[0]['exit']),(0x100,0x100,0x110))
+        self.assertEqual(result[0]['mode'],'CAPTURE')
+
     def test_no_samples_in_loop(self):
         self.assertEqual(discover(SOURCE, {0x110: 100}), [])
 
