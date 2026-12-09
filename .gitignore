@@ -102,3 +102,18 @@ scratch/
 
 # SPU differential test build products (runtime/spu/tests/build_diff_test.sh)
 runtime/spu/tests/build_diff/
+
+# Local diagnostic artifacts, review dumps and hot-path backups (never tracked)
+/.ps3recomp_hotpath_backups/
+/ps3recomp_windows_review.txt
+/tools/stderr_revert2.txt
+/tools/stderr_vt1.txt
+/captures/
+/diagnostics/
+/diags/
+/archive/reviews/
+/archive/hotpath-backups/
+*.dmp
+*.etl
+*.profraw
+*.profdata

@@ -16,8 +16,9 @@ like this catches in milliseconds. Sweep the class, don't spot-fix.
 Usage:
     py -3 tools\\test_ppu_lift.py            # generate + compile + run
     py -3 tools\\test_ppu_lift.py --emit     # just write the C file
-The compile step needs cl on PATH (the script self-launches vcvars64 like
-scratch\\dobuild2.bat when cl is absent).
+The compile step uses the installed compiler; on Windows the script can
+self-launch vcvars64 when cl is absent. Generated test drivers and build
+outputs go into the ignored scratch/ workspace.
 
 Scope (tranche 1): integer ALU/rotate/shift/carry/compare classes -- the
 proven silent-miscompile territory. Memory ops, FP, and VMX are follow-on
