@@ -250,3 +250,35 @@ For the next Windows A/B, keep the same shader-cache state and scene,
 toggle only the persistent pool, and record shader compile counts, disk
 cache probes, Present-return intervals and guest/audio correctness. Do
 not infer a speedup from the fixture.
+
+### Follow-up: avoid idle speculation and scheduler rescans
+
+Four independent launch-time experiments; defaults are unchanged.
+
+| Switch | Scope |
+| --- | --- |
+| SPURS_JQ_PREFIX_CACHE=1 | With ready-head waiter-priority scheduling, cache the ID/tag-prefix match as a per-queue bit. Invalidate on enqueue, take, waiter registration/unlink and queue-generation advance. Both head-only and 32-node prefix limits retain the original match. The pool lock still protects all state; the live runnable predicate and oldest-dispatch fairness remain authoritative. |
+| SPURS_JQ_READY_WAKE=1 | With the ready-head index enabled, suppress worker notifications if no head is ready. Shutdown bypasses the filter; without ready heads the original notification path remains. Completion and producer notifications, SPU0 lease checks and baton passing are unchanged. |
+| RSX_D3D12_FP_PREWARM_BACKOFF=1 | Requires the persistent shader pool and its existing prepass guards. Empty capture passes skip 1, 2, 4, 8, 16, then at most 32 subsequent prepasses. A nonempty capture or demand bytecode miss resets the delay, even if the miss finds a ready or disk-cached result. No change to demand compilation, cache identity or guest draw execution. An empty capture is a heuristic, not proof that future frames have no new shaders. |
+| RSX_D3D12_EMPTY_RETIRE_SKIP=1 | Skip the completion query in non-forced retirement collection when the resource list is empty. Nonempty lists and shutdown retain original collection. Signal failures and actual waits still check errors; cached completion may be older and device removal may be detected later than with the unconditional query. No fence or lifetime rule is relaxed. |
+
+Validation (Linux, 2026-12-09): Clang C17 -O2 -g -Wall -Wextra
+-Werror -fsanitize=address,undefined, tests/test_xrd664_followup_policy.c:
+3,200,000 cached/reference comparisons across 50,000 randomized queue/waiter
+mutations and both prefix limits, all 16 ready-wake truth-table combinations,
+and exponential cooldown, cap and reset tests passed. The original prefix
+header, both new headers and fixture were hash-verified. The test uses
+modeled queue/waiter records; it does not exercise the native scheduler's
+invalidation call sites, OS wakeups or D3D12. Those changes were reviewed
+against the source at the previous head. Git checkout still fails DNS.
+No Windows build, gameplay, native GPU correctness or FPS measurement.
+
+Run a paired Windows trial with the existing dependency scheduler and
+persistent pool enabled, each new switch isolated. Compare existing JQ
+wait/dispatch traces, prewarm lookup/hash/time counters, audio holes, and
+Present-return frame intervals. Exercise barrier blocking, queue reuse,
+synchronous CopyPush fallback and shutdown before enabling wake filtering
+for normal gameplay. For retirement, test device loss and resource
+replacement with a live D3D12 debug layer. The ordered resource-retirement
+queue, additional display allocators and shared-image header recycling
+remain deferred pending lifetime/integration checks.

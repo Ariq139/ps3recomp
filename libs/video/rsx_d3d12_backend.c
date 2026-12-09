@@ -2282,7 +2282,15 @@ static int wait_for_fence_value(u64 target, const char* context)
 #include "rsx_d3d12_retire.h"
 static D3D12RetiredResource* s_retired_resources;
 static void d3d12_collect_retired(int force) {
- rsx_d3d12_retire_collect(&s_retired_resources,force ? ~(u64)0 : d3d12_poll_completed_fence());
+    /* No resources to retire. The next actual wait/allocation still polls
+     * as needed; Signal errors remain checked. Detection through this
+     * otherwise redundant completion poll may be delayed. */
+    if(!force&&!s_retired_resources){
+        static int mode=-1;
+        if(mode<0){const char* e=getenv("RSX_D3D12_EMPTY_RETIRE_SKIP");mode=e&&!strcmp(e,"1");}
+        if(mode)return;
+    }
+    rsx_d3d12_retire_collect(&s_retired_resources,force ? ~(u64)0 : d3d12_poll_completed_fence());
 }
 static int d3d12_retire_resource(ID3D12Resource** resource) {
  return rsx_d3d12_retire_add(&s_retired_resources,resource,s_d3d.next_fence_value+1u);
@@ -5066,6 +5074,17 @@ static d3d12_compile_request s_fp_warm[D3D12_FP_WARM_LIMIT];
 static unsigned s_fp_warm_count,s_fp_warm_skip;
 static int s_fp_warm_collect;
 #include "rsx_fp_compile_pool.h"
+#include "rsx_fp_prewarm_backoff.h"
+static rsx_fp_prewarm_backoff s_fp_warm_backoff;
+static int d3d12_fp_prewarm_backoff_enabled(void)
+{
+    static int mode=-1;
+    if(mode<0){
+        const char* e=getenv("RSX_D3D12_FP_PREWARM_BACKOFF");
+        mode=e&&!strcmp(e,"1")&&d3d12_fp_pool_enabled();
+    }
+    return mode;
+}
 /* Immutable per-batch source packets. Only the renderer reads/publishes
  * cache entries. A speculative helper claims each packet once; the owner
  * can claim an unstarted demanded packet itself rather than wait in FIFO
@@ -5261,6 +5280,9 @@ static ID3DBlob* d3d12_fp_ps_blob(const char* source, ID3DBlob** errors,
     }
 
     s_perf_ps_blob_misses++;
+    /* A newly demanded bytecode miss ends speculative cooldown, including
+     * a miss satisfied by a ready prewarm result or disk cache. */
+    if(d3d12_fp_prewarm_backoff_enabled())rsx_fp_prewarm_reset(&s_fp_warm_backoff);
     ID3DBlob* blob = d3d12_fp_warm_take(source,source_size);
     HRESULT hr = blob ? S_OK : d3d12_compile_cached(source, source_size, "guest_fp", NULL, NULL,
                             "main", "ps_5_0", 0, 0, &blob, errors);
@@ -8396,6 +8418,8 @@ static void d3d12_fp_warm_prepass(void)
     if(!mode)return;
     d3d12_fp_warm_clear();
     if(s_fp_warm_skip){--s_fp_warm_skip;return;}
+    const int backoff=d3d12_fp_prewarm_backoff_enabled();
+    if(backoff&&rsx_fp_prewarm_skip(&s_fp_warm_backoff))return;
     const double warm_begin=perf_on()?perf_now():0.0;
     s_fp_warm_collect=1;
     /* Bounded lookahead: only final specialized source strings are reused.
@@ -8412,6 +8436,7 @@ static void d3d12_fp_warm_prepass(void)
         (void)d3d12_draw_get_pso(dr,fmt,&ignored);
     }
     s_fp_warm_collect=0;
+    if(backoff)rsx_fp_prewarm_observe(&s_fp_warm_backoff,s_fp_warm_count);
     d3d12_fp_warm_compile();
     if(warm_begin)s_perf_fp_warm_seconds+=perf_now()-warm_begin;
 }
@@ -14114,6 +14139,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     memset(&s_d3d, 0, sizeof(s_d3d));
     memset(&s_fp_metadata,0,sizeof(s_fp_metadata));
     s_fp_warm_skip=0;
+    rsx_fp_prewarm_reset(&s_fp_warm_backoff);
     s_perf_pso_input_hits=s_perf_indirect_runs=s_perf_indirect_draws=0;
     s_perf_fp_warm_lookups=s_perf_fp_warm_hashbytes=0;
     s_perf_fp_warm_ready=s_perf_fp_warm_used=s_perf_fp_warm_unused=0;

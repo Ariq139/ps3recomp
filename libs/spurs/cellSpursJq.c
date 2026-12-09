@@ -106,6 +106,7 @@ static int s_jq_spu0_busy;
 /* These counts are changed with s_jq_mutex held before/after each wait.
  * Avoid adding two needless OS broadcasts to every completion. */
 static unsigned s_jq_completion_waiters, s_jq_worker_waiters, s_jq_producer_waiters;
+static int jq_worker_wake_needed(void);
 #ifdef _WIN32
 static SRWLOCK s_jq_mutex = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_jq_cond = CONDITION_VARIABLE_INIT;
@@ -139,7 +140,7 @@ static int jq_producer_wake_enabled(void) {
 static void jq_lock(void) { AcquireSRWLockExclusive(&s_jq_mutex); }
 static void jq_unlock(void) { ReleaseSRWLockExclusive(&s_jq_mutex); }
 static void jq_notify_workers(void) {
-    if (!s_jq_worker_waiters) return;
+    if (!s_jq_worker_waiters || !jq_worker_wake_needed()) return;
     if (!jq_worker_wake_enabled()) { WakeAllConditionVariable(&s_jq_worker_cond); return; }
     if (s_pool_stopping) {
         for (unsigned i = 0; i < JQ_WORKER_MAX; ++i)
@@ -202,7 +203,9 @@ static pthread_cond_t s_jq_producer_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t s_jq_threads[JQ_WORKER_MAX];
 static void jq_lock(void) { pthread_mutex_lock(&s_jq_mutex); }
 static void jq_unlock(void) { pthread_mutex_unlock(&s_jq_mutex); }
-static void jq_notify_workers(void) { if (s_jq_worker_waiters) pthread_cond_broadcast(&s_jq_worker_cond); }
+static void jq_notify_workers(void) {
+    if (s_jq_worker_waiters && jq_worker_wake_needed()) pthread_cond_broadcast(&s_jq_worker_cond);
+}
 static void jq_notify_producers(unsigned slot) { (void)slot; if (s_jq_producer_waiters) pthread_cond_broadcast(&s_jq_producer_cond); }
 static void jq_notify(unsigned slot) {
     if (s_jq_completion_waiters) pthread_cond_broadcast(&s_jq_cond);
@@ -368,10 +371,8 @@ static int jq_completion_pending(uint32_t slot, uint32_t mask,
 /* Optional host priority donation for actual executing target jobs only.
  * The pool lock pins task, waiter generation and worker handles across
  * each transition. Synchronous CopyPush never inherits worker priority. */
-#ifdef _WIN32
-static void jq_host_boost_refresh(unsigned slot);
-#define JQ_WAITER_CHANGED(slot) jq_host_boost_refresh(slot)
-#endif
+static void jq_waiter_changed(unsigned slot);
+#define JQ_WAITER_CHANGED(slot) jq_waiter_changed(slot)
 #include "jq_completion_wait.h"
 #undef JQ_WAITER_CHANGED
 #ifdef _WIN32
@@ -798,7 +799,22 @@ static int jq_task_runnable(const JqTask* task)
 }
 #include "jq_dispatch_heads.h"
 #include "jq_dependency_prefix.h"
+#include "jq_prefix_cache.h"
 static JqDispatchHeads s_dispatch_heads;
+static JqPrefixCache s_jq_prefix_cache;
+static int jq_prefix_cache_enabled(void)
+{
+    static int mode=-1;
+    if(mode<0){const char* e=ps3_opt_env("SPURS_JQ_PREFIX_CACHE");mode=e&&!strcmp(e,"1");}
+    return mode;
+}
+static void jq_waiter_changed(unsigned slot)
+{
+    jq_prefix_cache_invalidate(&s_jq_prefix_cache,slot);
+#ifdef _WIN32
+    jq_host_boost_refresh(slot);
+#endif
+}
 
 /* All callers hold the pool lock. Launch-time choice is immutable so
  * tasks can never be split between the two dispatch representations. */
@@ -817,6 +833,13 @@ static int jq_ready_enabled(void)
     if(mode<0)mode=jq_scheduler_option("SPURS_JQ_READY_HEADS");
     return mode && jq_heads_enabled();
 }
+static int jq_worker_wake_needed(void)
+{
+    static int mode=-1;
+    if(mode<0){const char* e=ps3_opt_env("SPURS_JQ_READY_WAKE");mode=e&&!strcmp(e,"1");}
+    if(!mode||s_pool_stopping)return 1;
+    return jq_ready_wake_needed(mode,jq_ready_enabled(),s_dispatch_heads.ready,s_pool_stopping);
+}
 static void jq_ready_refresh_locked(unsigned q)
 {
     if(jq_ready_enabled())jq_heads_refresh(&s_dispatch_heads,q);
@@ -827,6 +850,7 @@ static void jq_enqueue_locked(JqTask* t)
     ++s_waiting_tasks;
     if (jq_heads_enabled()) {
         jq_heads_enqueue(&s_dispatch_heads, t);
+        jq_prefix_cache_invalidate(&s_jq_prefix_cache,t->queue_slot);
         jq_ready_refresh_locked(t->queue_slot);
     } else {
         t->next = NULL;
@@ -858,12 +882,13 @@ static JqTask* jq_take_wait_preferred(void)
             candidates &= candidates - 1u;
             JqTask* t=s_dispatch_heads.head[slot];
             if(!t || !jq_task_runnable(t))continue;
-            for(JqCompletionWaiter* w=s_jq_targeted_waiters[slot];w;w=w->next) {
-                if(w->generation!=s_jq_queue_generation[slot])continue;
-                if(jq_prefix_matches_waiter(t,w,prefix?JQ_DEPENDENCY_PREFIX_LIMIT:1u)) {
-                    mask|=1u<<slot; break;
-                }
-            }
+            const unsigned limit=prefix?JQ_DEPENDENCY_PREFIX_LIMIT:1u;
+            const JqCompletionWaiter* w=s_jq_targeted_waiters[slot];
+            const uint64_t generation=s_jq_queue_generation[slot];
+            const int matches=jq_prefix_cache_enabled()
+                ? jq_prefix_cache_match(&s_jq_prefix_cache,slot,t,w,generation,limit)
+                : jq_prefix_scan(t,w,generation,limit);
+            if(matches)mask|=1u<<slot;
         }
     }
     return jq_heads_take_preferred(&s_dispatch_heads,mask,&prefer_next);
@@ -873,7 +898,10 @@ static JqTask* jq_take_runnable(void)
 {
     if (jq_heads_enabled()) {
         JqTask* t = jq_ready_enabled()?jq_take_wait_preferred():jq_heads_take(&s_dispatch_heads);
-        if (t) { assert(s_waiting_tasks); --s_waiting_tasks; }
+        if (t) {
+            assert(s_waiting_tasks); --s_waiting_tasks;
+            jq_prefix_cache_invalidate(&s_jq_prefix_cache,t->queue_slot);
+        }
         return t;
     }
     JqTask* previous=NULL;
