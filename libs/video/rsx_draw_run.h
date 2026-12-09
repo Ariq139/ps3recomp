@@ -33,4 +33,25 @@ static inline uint32_t rsx_indexed_run_prefix(const uint8_t* src, uint32_t words
     }
     return best_words;
 }
+/* Unlike triangles, the current CPU quad path discards incomplete quads
+ * per DRAW_INDEX_ARRAY word. Only combine when EVERY original word is a
+ * whole quad list. Never concatenate incomplete words to make new quads. */
+static inline uint32_t rsx_indexed_quad_run_prefix(const uint8_t* src,
+    uint32_t words,uint32_t max_vertices,uint32_t* first,uint32_t* vertices)
+{
+    if(!src||words<2||!first||!vertices)return 0;
+    uint32_t start=0,total=0,used=0;
+    for(uint32_t i=0;i<words;i++){
+        const uint8_t* p=src+(size_t)i*4u;
+        uint32_t n=(uint32_t)p[0]+1u;
+        uint32_t at=((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
+        if(!i)start=at;
+        if((n&3u)||at!=start+total||n>max_vertices-total||
+           n>0x1000000u-at)break;
+        total+=n;used=i+1u;
+    }
+    if(used<2)return 0;
+    *first=start;*vertices=total;
+    return used;
+}
 #endif

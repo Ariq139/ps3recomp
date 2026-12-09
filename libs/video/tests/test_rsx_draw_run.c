@@ -70,6 +70,37 @@ int main(void)
         }
         check(data,words,cap,best,base,total);
     }
-    puts("draw run: 20000 randomized prefix comparisons and boundary checks passed");
+    /* Quad reference never combines a partial per-word list. */
+    for(unsigned run=0;run<20000;++run){
+        seed=seed*1664525u+1013904223u;
+        const uint32_t words=1u+seed%127u,cap=(seed>>8)%12289u;
+        uint32_t base=run%13u==0?0xfffff0u:seed&0xffffu;
+        uint32_t expected=0,total=0;
+        uint64_t next=base;
+        int valid=1;
+        for(unsigned i=0;i<words;i++){
+            seed=seed*1664525u+1013904223u;
+            uint32_t n=4u*(1u+(seed>>16)%64u);
+            if((seed&31u)==0)--n;
+            uint32_t at=(uint32_t)next&0xffffffu;
+            word(data+i*4,at,n);
+            if(valid&&(!(n&3u))&&next==at&&next+n<=0x1000000ull&&next+n-base<=cap){
+                if(i){expected=i+1u;total=(uint32_t)(next+n-base);}
+            }else valid=0;
+            next+=n;
+            if(seed%47u==0){next+=1;valid=0;}
+        }
+        uint32_t first=0xdeadbeefu,count=0xabcdefu;
+        uint32_t used=rsx_indexed_quad_run_prefix(data,words,cap,&first,&count);
+        assert(used==expected);
+        if(used)assert(first==base&&count==total);
+        else assert(first==0xdeadbeefu&&count==0xabcdefu);
+    }
+    word(data,100,4);word(data+4,104,4);word(data+8,108,3);
+    uint32_t first,count;
+    assert(rsx_indexed_quad_run_prefix(data,3,12288,&first,&count)==2&&first==100&&count==8);
+    word(data,100,3);word(data+4,103,5);
+    assert(!rsx_indexed_quad_run_prefix(data,2,12288,&first,&count));
+    puts("draw run: 20000 triangle and 20000 complete-quad randomized prefix checks passed");
     return 0;
 }

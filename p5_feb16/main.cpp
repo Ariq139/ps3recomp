@@ -40,6 +40,7 @@
 #include "win32_compat.h"
 #include "../runtime/platform/ps3_frame_pacing.h"
 #include "jq_worker_defaults.h"
+#include "ps3emu/ps3_host_sched.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -104,6 +105,8 @@ void     cellGcmTickFlip(void);
 int      cellGcm_take_flip_pending_synced(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 void     cellGcm_fifo_kick_wait(unsigned ms); /* wake immediately for a dry fence queue */
+void*    cellGcm_fifo_kick_event(void);
+void     cellGcm_host_present_hold(int hold);
 unsigned cellGcm_flip_request_count(void);
 }
 
@@ -117,6 +120,9 @@ unsigned cellGcm_flip_request_count(void);
 #if defined(_WIN32)
 extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_d3d12_backend_present(void);
+extern "C" void rsx_d3d12_backend_request_async_present(void* kick);
+extern "C" int rsx_d3d12_backend_present_async(void);
+extern "C" int rsx_d3d12_backend_async_pending(void);
 extern "C" int  rsx_d3d12_backend_pump_messages(void);
 #  define rsx_backend_init    rsx_d3d12_backend_init
 #  define rsx_backend_present rsx_d3d12_backend_present
@@ -180,16 +186,37 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 
 static ps3_frame_pacer g_guest_frame_pacer;
 
+static int s_guest_present_pending;
+static void complete_guest_present(void)
+{
+    /* Completion stays on the FIFO owner, only after actual Present returns. */
+    cellGcmTickFlip();
+    InterlockedIncrement(&g_frames_presented);
+}
+static void poll_guest_present(void)
+{
+#ifdef _WIN32
+    if(s_guest_present_pending&&!rsx_d3d12_backend_async_pending()){
+        complete_guest_present();
+        s_guest_present_pending=0;
+        cellGcm_host_present_hold(0);
+    }
+#endif
+}
 static void present_guest_frame(void)
 {
     ps3_frame_pacer_wait(&g_guest_frame_pacer);
     g_frame_phase = 3;
+#ifdef _WIN32
+    if(rsx_d3d12_backend_present_async()){
+        s_guest_present_pending=1;
+        cellGcm_host_present_hold(1);
+        return;
+    }
+#else
     rsx_backend_present();
-    /* Completion remains on the FIFO owner, after the capped frame boundary. */
-    cellGcmTickFlip();
-    /* This thread increments and guest threads read, so interlocked rather
-     * than a volatile ++, which on arm64 is neither atomic nor a fence. */
-    InterlockedIncrement(&g_frames_presented);
+#endif
+    complete_guest_present();
 }
 
 static uint32_t window_dimension_from_environment(const char* name,
@@ -223,6 +250,11 @@ static DWORD WINAPI guest_vblank_clock(LPVOID)
 
 static DWORD WINAPI frame_clock(LPVOID)
 {
+    ps3_host_sched_apply("RSX",-1);
+#ifdef _WIN32
+    const char* ap=getenv("RSX_D3D12_ASYNC_PRESENT");
+    if(ap&&!strcmp(ap,"1"))rsx_d3d12_backend_request_async_present(cellGcm_fifo_kick_event());
+#endif
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "XRD664";
 
@@ -248,7 +280,8 @@ static DWORD WINAPI frame_clock(LPVOID)
         /* Service FIFO fences independently of guest frame pacing: a frame
          * can contain many render passes and their dependencies must progress. */
         if (rsx_ok) {
-            if (cellGcm_take_flip_pending_synced()) {
+            poll_guest_present();
+            if (!s_guest_present_pending && cellGcm_take_flip_pending_synced()) {
                 present_guest_frame();
             }
             g_frame_phase = 5;
@@ -256,16 +289,18 @@ static DWORD WINAPI frame_clock(LPVOID)
 
             g_frame_phase = 6;
             if (rsx_backend_pump() != 0) {
+                poll_guest_present();
                 rsx_ok = 0;              /* window closed */
                 continue;
             }
+            poll_guest_present();
             /* Present on a guest flip. A present on a fixed clock can catch the
              * drain mid-frame and flash a partial one. Before the first flip
              * present freely, so the window is not blank during boot. */
             unsigned fc = cellGcm_flip_request_count();
-            if (cellGcm_take_flip_pending_synced()) {
+            if (!s_guest_present_pending && cellGcm_take_flip_pending_synced()) {
                 present_guest_frame();
-            } else if (fc == 0) {
+            } else if (!s_guest_present_pending && fc == 0) {
                 g_frame_phase = 3;
                 rsx_backend_present();
             }
@@ -431,6 +466,7 @@ int main(int argc, char** argv)
 {
     p5_feb16_set_jq_worker_default();
     p5_set_host_optimization_defaults();
+    ps3_host_sched_apply("MAIN",-1);
     const char* elf_path = (argc >= 2) ? argv[1] : NULL;
     if (!elf_path || !*elf_path) elf_path = getenv("PS3_PPU_ELF");
 #ifdef PS3RECOMP_DEFAULT_PPU_ELF

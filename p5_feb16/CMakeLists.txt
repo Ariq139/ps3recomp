@@ -506,6 +506,10 @@ else()
         COMPILE_OPTIONS "-w;-ffp-contract=off")
 endif()
 
+# Independent PPU code-layout campaign. Preserve the original per-source flags.
+include("${PS3RECOMP_DIR}/cmake/PS3RecompPPUHotBuild.cmake")
+ps3recomp_ppu_hot_build(${PROJECT_NAME} ${RECOMP_SOURCES})
+
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------

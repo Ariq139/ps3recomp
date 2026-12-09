@@ -154,7 +154,18 @@ static void spu_lockline_unlock_impl(void) { if (pthread_mutex_unlock(&g_locklin
  * lines), or without stable per-line holder membership. */
 #include <windows.h>
 #define SPU_COH_SHARDS 64u
-static SRWLOCK s_coh_shards[SPU_COH_SHARDS];
+/* Independent shard locks used to occupy the same cache line. Isolate
+ * their words without altering the lock domain, hash or acquisitions. */
+typedef struct {
+    SRWLOCK lock;
+    unsigned char pad[64u-sizeof(SRWLOCK)];
+} spu_coh_padded_shard;
+#if defined(_MSC_VER)
+__declspec(align(64)) static spu_coh_padded_shard s_coh_shards[SPU_COH_SHARDS];
+#else
+static _Alignas(64) spu_coh_padded_shard s_coh_shards[SPU_COH_SHARDS];
+#endif
+_Static_assert(sizeof(spu_coh_padded_shard)==64,"coherency shard size");
 static unsigned s_coh_shard_watches;
 static int spu_coh_line_enabled(void);
 #endif
@@ -259,7 +270,7 @@ unsigned spu_lockline_lock_range(uint32_t ea, size_t bytes)
          * domain before permitting concurrent notification. */
         if (!__atomic_load_n(&s_coh_shard_watches, __ATOMIC_RELAXED)) {
             const unsigned slot = (ea >> 7) & (SPU_COH_SHARDS-1u);
-            AcquireSRWLockExclusive(&s_coh_shards[slot]);
+            AcquireSRWLockExclusive(&s_coh_shards[slot].lock);
             return slot+1u;
         }
         ReleaseSRWLockShared(&s_coh_domain);
@@ -270,7 +281,7 @@ unsigned spu_lockline_lock_range(uint32_t ea, size_t bytes)
 void spu_lockline_unlock_range(unsigned token)
 {
     if (!token) { spu_lockline_unlock(); return; }
-    ReleaseSRWLockExclusive(&s_coh_shards[token-1u]);
+    ReleaseSRWLockExclusive(&s_coh_shards[token-1u].lock);
     ReleaseSRWLockShared(&s_coh_domain);
 }
 #endif

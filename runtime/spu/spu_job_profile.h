@@ -9,6 +9,8 @@ extern "C" {
  * keeps the ordinary execution path free of phase clock reads. */
 typedef struct spu_job_phase_times {
     double lookup, reset, stage, execute, teardown;
+    uint64_t execute_cpu_samples;
+    double execute_cpu_seconds, execute_cpu_wall;
 } spu_job_phase_times;
 double spu_job_profile_now(void);
 int spu_run_spurs_job_profiled(spu_lifted_entry_fn entry, int image_id,

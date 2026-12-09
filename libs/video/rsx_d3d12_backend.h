@@ -48,6 +48,12 @@ int rsx_d3d12_backend_pump_messages(void);
 
 /* Force a present (useful for debugging). */
 void rsx_d3d12_backend_present(void);
+/* Explicit XRD664 runner handoff. Request before initialization; the
+ * runner owns guest flip completion and must not consume another flip
+ * before the mailbox finishes. */
+void rsx_d3d12_backend_request_async_present(void* kick);
+int rsx_d3d12_backend_present_async(void);
+int rsx_d3d12_backend_async_pending(void);
 
 #ifdef __cplusplus
 }

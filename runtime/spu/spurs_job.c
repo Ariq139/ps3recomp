@@ -53,6 +53,7 @@
 #include <string.h>
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_ftrace.h"
+#include "ps3emu/ps3_host_sched.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 
 extern uint8_t* vm_base;
@@ -582,7 +583,33 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         ps3_ft_span(PS3_FT_JOB_PHASE, ft_tid, (uint32_t)image_id, 2, ft_phase, now);
         ft_phase = now;
     }
+    /* Only sample on a profiled call; per-thread stride avoids a shared
+     * counter, but can alias a periodic workload. Use stride 1 for exact
+     * coverage and long worker windows for Windows accounting granularity. */
+    static SPURS_JOB_TLS int cpu_configured;
+    static SPURS_JOB_TLS unsigned cpu_every,cpu_remaining;
+    int cpu_sample=0;
+    if(phases){
+        if(!cpu_configured){
+            cpu_every=ps3_host_sample_every("SPU_JOBCPU_EVERY");
+            cpu_configured=1;
+        }
+        if(cpu_every){
+            if(!cpu_remaining){cpu_sample=1;cpu_remaining=cpu_every;}
+            --cpu_remaining;
+        }
+    }
+    const double cpu_wall0=cpu_sample?spu_job_profile_now():-1.0;
+    const double cpu0=cpu_sample?ps3_host_cpu_seconds():-1.0;
     const int halted = spu_run_with_halt(entry, ctx);
+    if(cpu_sample){
+        const double cpu1=ps3_host_cpu_seconds(),wall1=spu_job_profile_now();
+        if(cpu0>=0&&cpu1>=cpu0&&cpu_wall0>0&&wall1>=cpu_wall0){
+            phases->execute_cpu_samples=1;
+            phases->execute_cpu_seconds=cpu1-cpu0;
+            phases->execute_cpu_wall=wall1-cpu_wall0;
+        }
+    }
     if (ft_phase) {
         const uint64_t now = ps3_ft_now();
         ps3_ft_span(PS3_FT_JOB_PHASE, ft_tid, (uint32_t)image_id, 3, ft_phase, now);
