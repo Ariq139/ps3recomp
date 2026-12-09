@@ -36,6 +36,23 @@ static int d3d12_fp_pool_match(const FPCompileSlot* s,const char* source,size_t 
     return s->state!=FP_POOL_FREE&&s->req.size==size&&s->req.source&&
            !memcmp(s->req.source,source,size);
 }
+/* Renderer-only speculative lookup. A positive match is only a hint:
+ * a budget denial or later eviction may remove it before demand. The
+ * exact demand path remains authoritative and never waits for compilation. */
+static int d3d12_fp_pool_contains(const char* source,size_t size)
+{
+    if(!s_fp_pool.thread||!TryAcquireSRWLockShared(&s_fp_pool.lock))return 0;
+    int found=0;
+    if(!s_fp_pool.stop){
+        for(unsigned i=0;i<FP_POOL_LIMIT;i++){
+            if(d3d12_fp_pool_match(&s_fp_pool.slots[i],source,size)){
+                found=1;break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&s_fp_pool.lock);
+    return found;
+}
 static void d3d12_fp_pool_dispose(d3d12_compile_request* r)
 {
     if(r->blob)r->blob->lpVtbl->Release(r->blob);
@@ -70,10 +87,19 @@ static DWORD WINAPI d3d12_fp_pool_main(LPVOID unused)
         if(token){
             d3d12_compile_worker(&s->req);
             ps3_host_budget_release(token);
-        }else s->req.hr=E_ABORT;
-        AcquireSRWLockExclusive(&s_fp_pool.lock);
-        s->state=FP_POOL_READY;
-        ReleaseSRWLockExclusive(&s_fp_pool.lock);
+            AcquireSRWLockExclusive(&s_fp_pool.lock);
+            s->state=FP_POOL_READY;
+            ReleaseSRWLockExclusive(&s_fp_pool.lock);
+        }else{
+            /* Budget denial is not a compile failure. Free the slot so a
+             * later prepass can retry when capacity returns. Detach under
+             * lock; release the source outside it. */
+            AcquireSRWLockExclusive(&s_fp_pool.lock);
+            d3d12_compile_request retired=s->req;
+            memset(s,0,sizeof(*s));
+            ReleaseSRWLockExclusive(&s_fp_pool.lock);
+            d3d12_fp_pool_dispose(&retired);
+        }
     }
     return 0;
 }
@@ -96,13 +122,9 @@ static void d3d12_fp_pool_offer(d3d12_compile_request* r)
         if(d3d12_fp_pool_match(p,r->source,r->size)){
             ReleaseSRWLockExclusive(&s_fp_pool.lock);return;
         }
-        if(p->state==FP_POOL_FREE){candidate=p;break;}
+        /* Remember the first free slot but still check every later slot. */
+        if(!candidate&&p->state==FP_POOL_FREE)candidate=p;
     }
-    /* Scan all slots for duplicates even if an earlier slot was free. */
-    for(unsigned i=0;i<FP_POOL_LIMIT;i++)
-        if(d3d12_fp_pool_match(&s_fp_pool.slots[i],r->source,r->size)){
-            ReleaseSRWLockExclusive(&s_fp_pool.lock);return;
-        }
     if(!candidate){
         for(unsigned i=0;i<FP_POOL_LIMIT;i++){
             FPCompileSlot* p=&s_fp_pool.slots[i];

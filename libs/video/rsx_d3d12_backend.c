@@ -5159,6 +5159,9 @@ static void d3d12_fp_warm_capture(const char* source)
     }
     for(unsigned i=0;i<s_fp_warm_count;++i)
         if(s_fp_warm[i].size==size && !memcmp(s_fp_warm[i].source,source,size))return;
+    /* Skip duplicate speculative source allocation and disk lookup. A
+     * denied lock or a later eviction cannot affect the demand fallback. */
+    if(d3d12_fp_pool_enabled()&&d3d12_fp_pool_contains(source,size))return;
     char* copy=(char*)malloc(size+1u);
     if(!copy)return;
     memcpy(copy,source,size+1u);

@@ -219,3 +219,34 @@ submission-slot replacement are not implemented. The separately stacked
 SPU kernel PRs are not merged into this branch or activated. Full Windows
 compilation, D3D12 integration, guest correctness and matched gameplay
 benchmarks remain required.
+
+### Persistent compiler follow-up
+
+With RSX_D3D12_FP_PERSISTENT_POOL=1, an exact source already in the
+persistent pool skips the speculative source copy and disk-cache probe.
+The renderer uses a nonblocking shared-lock lookup; a miss or a busy lock
+retains the original prepass path. A budget-denied worker packet is detached
+under the pool lock and disposed outside it, making the source eligible for
+future prewarm instead of retaining an empty READY slot. Offers scan for
+duplicates once. The pool remains bounded; eviction, pressure and timing
+may still cause an ordinary demand compile. No speculative worker join or
+cache publication by a worker is introduced.
+
+Validation (Linux, 2026-12-09):
+- Original deadline report: all four unittest cases passed. The report,
+  fixture and both imported modules matched their Git blob SHAs at
+  194cf7b24997e851a5628d01982b31bd8e4a714d.
+- Production pool header and new POSIX threaded fixture
+  tests/test_rsx_fp_compile_pool.c: Clang C17, -O1 -g -pthread -Wall
+  -Wextra -Werror -Wno-missing-field-initializers -fsanitize=address,undefined.
+  PASS: 100 denial/retry cycles, exact ready transfer, demand during
+  running/queued work, duplicate ownership with an earlier free slot, and
+  unused blob disposal at shutdown. Windows APIs and D3DCompile are mocked.
+- The backend capture-site integration was reviewed in source only. Full
+  checkout still fails DNS resolution; no native Windows build, D3D12
+  execution, trace or FPS benchmark was performed.
+
+For the next Windows A/B, keep the same shader-cache state and scene,
+toggle only the persistent pool, and record shader compile counts, disk
+cache probes, Present-return intervals and guest/audio correctness. Do
+not infer a speedup from the fixture.
