@@ -83,12 +83,22 @@ function(ps3recomp_outline_spu_loop target source kernel start entry exit_pc mod
     set(verification_args "")
     set(verification_deps "")
     set(verification_identity "")
+    option(P5_SPU_OUTLINE_PROFILE "Instrument NATIVE outlined SPU loops (diagnostic only)" OFF)
+    if(P5_SPU_OUTLINE_PROFILE AND mode STREQUAL "NATIVE")
+        list(APPEND verification_args --profile)
+        list(APPEND verification_deps "${PS3RECOMP_DIR}/runtime/spu/spu_outline_profile.h")
+        set(output "${CMAKE_CURRENT_BINARY_DIR}/cache/spu/loops/${kernel}_${start}_${exit_pc}_${mode}_profile/${filename}")
+    endif()
     if(ARGC GREATER 8)
-        cmake_parse_arguments(PARSE_ARGV 8 VERIFY "" "SOURCE_SHA;IMAGE;COMPILER" "CAPTURES;CFLAGS")
+        cmake_parse_arguments(PARSE_ARGV 8 VERIFY "" "SOURCE_SHA;IMAGE;COMPILER;PARENT_OUTLINE" "CAPTURES;CFLAGS")
         if(VERIFY_UNPARSED_ARGUMENTS OR NOT VERIFY_SOURCE_SHA)
             message(FATAL_ERROR "Invalid verified SPU loop arguments")
         endif()
         list(APPEND verification_args --source-sha256 "${VERIFY_SOURCE_SHA}")
+        if(VERIFY_PARENT_OUTLINE)
+            list(APPEND verification_args --parent-outline "${VERIFY_PARENT_OUTLINE}")
+            list(APPEND verification_deps "${VERIFY_PARENT_OUTLINE}")
+        endif()
         if(mode STREQUAL "NATIVE")
             if(NOT VERIFY_CAPTURES OR "${VERIFY_IMAGE}" STREQUAL "")
                 message(FATAL_ERROR "Native release loop requires image ID and capture files")
@@ -114,7 +124,7 @@ function(ps3recomp_outline_spu_loop target source kernel start entry exit_pc mod
             list(APPEND verification_deps
                 "${PS3RECOMP_DIR}/runtime/spu/spu_context.h"
                 "${PS3RECOMP_DIR}/runtime/spu/spu_kernel_capture.h"
-                "${PS3RECOMP_DIR}/runtime/spu/tests/spu_ls_watch_fixture.h"
+                "${PS3RECOMP_DIR}/tests/spu_ls_watch_fixture.h"
                 "${PS3RECOMP_DIR}/include/ps3emu/ps3types.h")
         endif()
         # Makefile generators may not rebuild solely on a changed command

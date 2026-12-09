@@ -295,6 +295,7 @@ int main(int argc, char** argv) {
     g_spu_ls_probe=g_spu_smc_watch=g_spu_wws_probe=0;
     g_spu_ls_rdiag=g_spu_ls_wdiag=0;
     g_spu_trampoline_fn=before_tramp ? @FIRST_CONTINUATION@ : NULL;
+    @BEFORE_CHECKS@
     @NAME@(actual); /* exactly one native function: never drain its continuation */
     int failed=!fields_equal(actual,gold) ||
         ((g_spu_trampoline_fn!=NULL)!=(after_tramp!=0));
@@ -425,6 +426,9 @@ def main():
         targets = ['spu_kernel_leaf_continuation']
     continuations = '\n'.join('void '+t+'(spu_context* ctx){(void)ctx;abort();}' for t in targets)
     harness = HARNESS.replace('@CONTINUATIONS@', continuations).replace('@FUNCTION@', body)
+    harness = harness.replace('@BEFORE_CHECKS@',
+                              'if (!@NAME@_registers_safe(actual)) { fputs("native replay guard rejected input\\n", stderr); return 2; }'
+                              if promoted_variant else '')
     harness = harness.replace('@GUARD_CHECKS@', GUARD_CHECKS if promoted_variant else '')
     harness = harness.replace('@BENCHMARK@', BENCHMARK.replace('@ITERATIONS@', str(args.benchmark_iterations))
                               .replace('@RUNS@', str(args.benchmark_runs))
