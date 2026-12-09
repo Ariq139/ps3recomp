@@ -605,6 +605,32 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
 #define spu_shufb_ref spu_shufb
 #endif
 
+/* Exact two-source word interleaves for guarded invariant SHUFB controls.
+ * Compare both full architectural controls before entering the specialized
+ * loop. LS contents alone are not evidence for the live GPR values. */
+static inline int spu_shufb_interleave_match(u128 lo, u128 hi) {
+    return lo._u32[0] == 0x00010203u && lo._u32[1] == 0x10111213u &&
+           lo._u32[2] == 0x04050607u && lo._u32[3] == 0x14151617u &&
+           hi._u32[0] == 0x08090A0Bu && hi._u32[1] == 0x18191A1Bu &&
+           hi._u32[2] == 0x0C0D0E0Fu && hi._u32[3] == 0x1C1D1E1Fu;
+}
+static inline u128 spu_shufb_unpacklo32(u128 a, u128 b) {
+#if SPU_X86
+    return spu__xs(_mm_unpacklo_epi32(spu__xl(a), spu__xl(b)));
+#else
+    u128 r; r._u32[0]=a._u32[0]; r._u32[1]=b._u32[0];
+    r._u32[2]=a._u32[1]; r._u32[3]=b._u32[1]; return r;
+#endif
+}
+static inline u128 spu_shufb_unpackhi32(u128 a, u128 b) {
+#if SPU_X86
+    return spu__xs(_mm_unpackhi_epi32(spu__xl(a), spu__xl(b)));
+#else
+    u128 r; r._u32[0]=a._u32[2]; r._u32[1]=b._u32[2];
+    r._u32[2]=a._u32[3]; r._u32[3]=b._u32[3]; return r;
+#endif
+}
+
 /* Compile-time selectors are already converted to host byte order.
  * High bit disables a PSHUFB lane (and is out of range for NEON TBL).
  * The scalar / baseline-profile macro retains the original control register. */

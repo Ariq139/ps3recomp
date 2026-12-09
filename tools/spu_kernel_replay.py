@@ -96,7 +96,53 @@ def pair_promoted_fma(code):
     return ''.join(output), pairs
 
 
-def promote_registers(body, name, *, pair_fma=False):
+INTERLEAVE_LO = (0x00010203, 0x10111213, 0x04050607, 0x14151617)
+INTERLEAVE_HI = (0x08090A0B, 0x18191A1B, 0x0C0D0E0F, 0x1C1D1E1F)
+
+
+def interleave_registers(regs):
+    if len(regs) != 2 or any(type(r) is not int or not 0 <= r < 128 for r in regs) or regs[0] == regs[1]:
+        raise ValueError('interleave requires two distinct GPR indices in [0,127]')
+    return tuple(regs)
+
+
+def capture_interleave_matches(data, regs):
+    lo, hi = interleave_registers(regs)
+    if len(data) != 40 + 2 * SNAPSHOT_BYTES:
+        raise ValueError('invalid capture size')
+    return (struct.unpack_from('<4I', data, 40+13*4+16*lo) == INTERLEAVE_LO and
+            struct.unpack_from('<4I', data, 40+13*4+16*hi) == INTERLEAVE_HI)
+
+
+def specialize_interleave(code, regs, written):
+    """Clone the already validated promoted body, never a mutable control.
+    Replace only canonical whole-register calls outside comments.
+    """
+    lo, hi = interleave_registers(regs)
+    if {lo, hi} & written:
+        raise ValueError('interleave control register is modified in the block')
+    pattern = re.compile(r'(?m)^([ \t]*kr\d+[ \t]*=[ \t]*)spu_shufb\('
+                         r'(kr\d+),[ \t]*(kr\d+),[ \t]*kr(\d+)\)(;[ \t]*)$')
+    counts = {lo: 0, hi: 0}
+    def replace(m):
+        r = int(m[4])
+        if r not in counts:
+            return m[0]
+        counts[r] += 1
+        op = 'lo' if r == lo else 'hi'
+        return m[1]+'spu_shufb_unpack'+op+'32('+m[2]+', '+m[3]+')'+m[5]
+    masked = re.sub(r'/\*.*?\*/|//[^\n]*', lambda m: ' '*len(m[0]), code, flags=re.S)
+    for m in reversed(list(pattern.finditer(masked))):
+        original = code[m.start():m.end()]
+        match = pattern.fullmatch(original)
+        if match:
+            code = code[:m.start()] + replace(match) + code[m.end():]
+    if not all(counts.values()):
+        raise ValueError('both invariant interleave controls must have canonical SHUFB sites')
+    return re.sub(r'\bloc_[0-9A-Fa-f]+\b', lambda m: 'shufb_'+m[0], code)
+
+
+def promote_registers(body, name, *, pair_fma=False, interleave_shufb=None):
     """Temporary pure-leaf candidate; the production generated file is untouched.
 
     Only constant-index vector-register accesses are promoted. All referenced
@@ -199,7 +245,18 @@ static int @SAFE@(const spu_context* ctx) {
     loads = ''.join('    u128 kr%d = ctx->gpr[%d];\n' % (r, r)
                     for r in sorted({int(m[1]) for m in refs}))
     opening = promoted.index('{')+1
-    promoted = promoted[:opening] + guard + loads + promoted[opening:]
+    dispatch = ''
+    if interleave_shufb is not None:
+        if pair_fma:
+            raise ValueError('verify interleave and FMA pairing separately')
+        lo, hi = interleave_registers(interleave_shufb)
+        if re.search(r'\bshufb_loc_[0-9A-Fa-f]+\b', plain):
+            raise ValueError('interleave label names collide')
+        specialized = specialize_interleave(promoted[opening:promoted.rfind('}')],
+                                            (lo, hi), written)
+        dispatch = ('    if (spu_shufb_interleave_match(ctx->gpr[%d], ctx->gpr[%d])) {\n'
+                    % (lo, hi)) + loads + specialized + '\n    return;\n    }\n'
+    promoted = promoted[:opening] + guard + dispatch + loads + promoted[opening:]
     if pair_fma:
         promoted, pairs = pair_promoted_fma(promoted)
         if not pairs:
@@ -207,12 +264,13 @@ static int @SAFE@(const spu_context* ctx) {
     return reference+'\n'+predicate+'\n'+promoted
 
 
-def extract_transformed(source, name, *, allow_leaf=False, pair_fma=False):
+def extract_transformed(source, name, *, allow_leaf=False, pair_fma=False, interleave_shufb=None):
     """Accept only the exact guarded transform reproduced from its pure baseline."""
     baseline, targets, ref_span = extract(source, name+'_reference', with_span=True, allow_leaf=allow_leaf)
     original = re.sub(r'\bvoid\s+'+re.escape(name+'_reference')+r'\b',
                       'void '+name, baseline, count=1)
-    expected = promote_registers(original.replace('\r\n', '\n'), name, pair_fma=pair_fma)
+    expected = promote_registers(original.replace('\r\n', '\n'), name, pair_fma=pair_fma,
+                                 interleave_shufb=interleave_shufb)
     _, _, public_span = extract(source, name, with_span=True, validate=False)
     actual = source[ref_span[0]:public_span[1]]
     if actual.replace('\r\n', '\n') != expected:
@@ -389,6 +447,8 @@ def main():
                         help='verify/replay a full source emitted by promote_spu_kernel.py')
     parser.add_argument('--pair-fma', action='store_true',
                         help='reproduce exact independent FMA pairing in a promoted block')
+    parser.add_argument('--interleave-shufb', nargs=2, type=int, metavar=('LO_GPR', 'HI_GPR'),
+                        help='reproduce the guarded invariant word-interleave transform')
     parser.add_argument('--leaf-block', action='store_true',
                         help='explicitly allow a pure outlined block with no trampoline write')
     parser.add_argument('--benchmark-iterations', type=int, default=0,
@@ -401,6 +461,13 @@ def main():
     promoted_variant = args.promote_registers or args.transformed
     if args.pair_fma and not promoted_variant:
         parser.error('--pair-fma requires promotion or transformed replay')
+    if args.interleave_shufb is not None:
+        if not promoted_variant or not args.leaf_block or args.pair_fma:
+            parser.error('interleave requires promoted leaf replay without FMA pairing')
+        try:
+            interleave_registers(args.interleave_shufb)
+        except ValueError as e:
+            parser.error(str(e))
     if args.benchmark_iterations < 0 or args.benchmark_iterations > 1000000:
         parser.error('benchmark iterations must be between 0 and 1000000')
     if args.benchmark_iterations and not promoted_variant:
@@ -415,11 +482,13 @@ def main():
         raise SystemExit('unsupported capture version/layout')
     text = args.source.read_text()
     if args.transformed:
-        body, targets = extract_transformed(text, args.function, allow_leaf=args.leaf_block, pair_fma=args.pair_fma)
+        body, targets = extract_transformed(text, args.function, allow_leaf=args.leaf_block, pair_fma=args.pair_fma,
+                                            interleave_shufb=args.interleave_shufb)
     else:
         body, targets = extract(text, args.function, allow_leaf=args.leaf_block)
         if args.promote_registers:
-            body = promote_registers(body, args.function, pair_fma=args.pair_fma)
+            body = promote_registers(body, args.function, pair_fma=args.pair_fma,
+                                     interleave_shufb=args.interleave_shufb)
     if not targets:
         # Only used to preserve a pre-existing TLS value in leaf replay. It is
         # never executed or written into the real capture.
@@ -429,6 +498,15 @@ def main():
     harness = harness.replace('@BEFORE_CHECKS@',
                               'if (!@NAME@_registers_safe(actual)) { fputs("native replay guard rejected input\\n", stderr); return 2; }'
                               if promoted_variant else '')
+    if args.interleave_shufb is not None:
+        lo, hi = args.interleave_shufb
+        matches = int(capture_interleave_matches(data, args.interleave_shufb))
+        invocation = '    @NAME@(actual); /* exactly one native function: never drain its continuation */'
+        check = ('    if (spu_shufb_interleave_match(actual->gpr[%d], actual->gpr[%d]) != %d) return 2;\n'
+                 '    puts("interleave mask match=%d");\n' % (lo, hi, matches, matches))
+        if harness.count(invocation) != 1:
+            raise ValueError('unexpected replay invocation shape')
+        harness = harness.replace(invocation, check+invocation, 1)
     harness = harness.replace('@GUARD_CHECKS@', GUARD_CHECKS if promoted_variant else '')
     harness = harness.replace('@BENCHMARK@', BENCHMARK.replace('@ITERATIONS@', str(args.benchmark_iterations))
                               .replace('@RUNS@', str(args.benchmark_runs))
