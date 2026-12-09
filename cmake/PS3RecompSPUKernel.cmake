@@ -81,7 +81,11 @@ function(ps3recomp_outline_spu_loop target source kernel start entry exit_pc mod
     # Optional release-build verification arguments. Existing beta callers
     # continue using the original interface and build-cache transformation.
     set(verification_args "")
-    set(verification_deps "")
+    set(verification_deps
+        "${PS3RECOMP_DIR}/tools/spu_geometry_opts.py"
+        "${PS3RECOMP_DIR}/tools/spu_const_shuffle.py"
+        "${PS3RECOMP_DIR}/runtime/spu/spu_geometry_helpers.h"
+        "${PS3RECOMP_DIR}/runtime/spu/spu_pair_fma.h")
     set(verification_identity "")
     option(P5_SPU_OUTLINE_PROFILE "Instrument NATIVE outlined SPU loops (diagnostic only)" OFF)
     if(P5_SPU_OUTLINE_PROFILE AND mode STREQUAL "NATIVE")
@@ -90,7 +94,7 @@ function(ps3recomp_outline_spu_loop target source kernel start entry exit_pc mod
         set(output "${CMAKE_CURRENT_BINARY_DIR}/cache/spu/loops/${kernel}_${start}_${exit_pc}_${mode}_profile/${filename}")
     endif()
     if(ARGC GREATER 8)
-        cmake_parse_arguments(PARSE_ARGV 8 VERIFY "" "SOURCE_SHA;IMAGE;COMPILER;PARENT_OUTLINE" "CAPTURES;CFLAGS;INTERLEAVE_SHUFB")
+        cmake_parse_arguments(PARSE_ARGV 8 VERIFY "" "SOURCE_SHA;IMAGE;COMPILER;PARENT_OUTLINE;GEOMETRY_PLAN" "CAPTURES;CFLAGS;INTERLEAVE_SHUFB")
         if(VERIFY_UNPARSED_ARGUMENTS OR NOT VERIFY_SOURCE_SHA)
             message(FATAL_ERROR "Invalid verified SPU loop arguments")
         endif()
@@ -101,6 +105,16 @@ function(ps3recomp_outline_spu_loop target source kernel start entry exit_pc mod
                 message(FATAL_ERROR "Interleave SHUFB requires two registers and verified NATIVE mode")
             endif()
             list(APPEND verification_args --interleave-shufb ${VERIFY_INTERLEAVE_SHUFB})
+        endif()
+        if(VERIFY_GEOMETRY_PLAN)
+            if(NOT mode STREQUAL "NATIVE" OR NOT EXISTS "${VERIFY_GEOMETRY_PLAN}")
+                message(FATAL_ERROR "Geometry plan needs a local file and verified NATIVE mode")
+            endif()
+            file(SHA256 "${VERIFY_GEOMETRY_PLAN}" plan_sha)
+            list(APPEND verification_identity "${VERIFY_GEOMETRY_PLAN}=${plan_sha}")
+            list(APPEND verification_args --geometry-plan "${VERIFY_GEOMETRY_PLAN}")
+            list(APPEND verification_deps "${VERIFY_GEOMETRY_PLAN}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${VERIFY_GEOMETRY_PLAN}")
         endif()
         if(VERIFY_PARENT_OUTLINE)
             list(APPEND verification_args --parent-outline "${VERIFY_PARENT_OUTLINE}")

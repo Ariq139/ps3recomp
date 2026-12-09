@@ -18,6 +18,8 @@ import struct
 import subprocess
 import tempfile
 
+from spu_geometry_opts import load_plan, optimize as optimize_geometry
+
 ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOT_BYTES = 13 * 4 + 128 * 16 + 256 * 1024
 
@@ -142,7 +144,7 @@ def specialize_interleave(code, regs, written):
     return re.sub(r'\bloc_[0-9A-Fa-f]+\b', lambda m: 'shufb_'+m[0], code)
 
 
-def promote_registers(body, name, *, pair_fma=False, interleave_shufb=None):
+def promote_registers(body, name, *, pair_fma=False, interleave_shufb=None, geometry=None):
     """Temporary pure-leaf candidate; the production generated file is untouched.
 
     Only constant-index vector-register accesses are promoted. All referenced
@@ -246,6 +248,11 @@ static int @SAFE@(const spu_context* ctx) {
                     for r in sorted({int(m[1]) for m in refs}))
     opening = promoted.index('{')+1
     dispatch = ''
+    if geometry is not None:
+        if 'division' in geometry[0] and interleave_shufb is not None:
+            raise ValueError('division and interleave are separate experiments')
+        end = promoted.rfind('}')
+        promoted = promoted[:opening] + optimize_geometry(promoted[opening:end], geometry) + promoted[end:]
     if interleave_shufb is not None:
         if pair_fma:
             raise ValueError('verify interleave and FMA pairing separately')
@@ -257,20 +264,20 @@ static int @SAFE@(const spu_context* ctx) {
         dispatch = ('    if (spu_shufb_interleave_match(ctx->gpr[%d], ctx->gpr[%d])) {\n'
                     % (lo, hi)) + loads + specialized + '\n    return;\n    }\n'
     promoted = promoted[:opening] + guard + dispatch + loads + promoted[opening:]
-    if pair_fma:
+    if pair_fma or (geometry is not None and 'pair' in geometry[0]):
         promoted, pairs = pair_promoted_fma(promoted)
-        if not pairs:
+        if pair_fma and not pairs:
             raise ValueError('no adjacent independent FMA pairs in selected block')
     return reference+'\n'+predicate+'\n'+promoted
 
 
-def extract_transformed(source, name, *, allow_leaf=False, pair_fma=False, interleave_shufb=None):
+def extract_transformed(source, name, *, allow_leaf=False, pair_fma=False, interleave_shufb=None, geometry=None):
     """Accept only the exact guarded transform reproduced from its pure baseline."""
     baseline, targets, ref_span = extract(source, name+'_reference', with_span=True, allow_leaf=allow_leaf)
     original = re.sub(r'\bvoid\s+'+re.escape(name+'_reference')+r'\b',
                       'void '+name, baseline, count=1)
     expected = promote_registers(original.replace('\r\n', '\n'), name, pair_fma=pair_fma,
-                                 interleave_shufb=interleave_shufb)
+                                 interleave_shufb=interleave_shufb, geometry=geometry)
     _, _, public_span = extract(source, name, with_span=True, validate=False)
     actual = source[ref_span[0]:public_span[1]]
     if actual.replace('\r\n', '\n') != expected:
@@ -449,6 +456,7 @@ def main():
                         help='reproduce exact independent FMA pairing in a promoted block')
     parser.add_argument('--interleave-shufb', nargs=2, type=int, metavar=('LO_GPR', 'HI_GPR'),
                         help='reproduce the guarded invariant word-interleave transform')
+    parser.add_argument('--geometry-plan', type=Path, help='local geometry optimization plan')
     parser.add_argument('--leaf-block', action='store_true',
                         help='explicitly allow a pure outlined block with no trampoline write')
     parser.add_argument('--benchmark-iterations', type=int, default=0,
@@ -468,6 +476,9 @@ def main():
             interleave_registers(args.interleave_shufb)
         except ValueError as e:
             parser.error(str(e))
+    geometry = load_plan(args.geometry_plan) if args.geometry_plan else None
+    if geometry is not None and (not promoted_variant or not args.leaf_block):
+        parser.error('geometry plan requires promoted outlined-leaf replay')
     if args.benchmark_iterations < 0 or args.benchmark_iterations > 1000000:
         parser.error('benchmark iterations must be between 0 and 1000000')
     if args.benchmark_iterations and not promoted_variant:
@@ -483,18 +494,26 @@ def main():
     text = args.source.read_text()
     if args.transformed:
         body, targets = extract_transformed(text, args.function, allow_leaf=args.leaf_block, pair_fma=args.pair_fma,
-                                            interleave_shufb=args.interleave_shufb)
+                                            interleave_shufb=args.interleave_shufb, geometry=geometry)
     else:
         body, targets = extract(text, args.function, allow_leaf=args.leaf_block)
         if args.promote_registers:
             body = promote_registers(body, args.function, pair_fma=args.pair_fma,
-                                     interleave_shufb=args.interleave_shufb)
+                                     interleave_shufb=args.interleave_shufb, geometry=geometry)
     if not targets:
         # Only used to preserve a pre-existing TLS value in leaf replay. It is
         # never executed or written into the real capture.
         targets = ['spu_kernel_leaf_continuation']
     continuations = '\n'.join('void '+t+'(spu_context* ctx){(void)ctx;abort();}' for t in targets)
     harness = HARNESS.replace('@CONTINUATIONS@', continuations).replace('@FUNCTION@', body)
+    if geometry is not None:
+        harness = '#include "spu_geometry_helpers.h"\n' + harness
+        if 'loads' in geometry[0]:
+            # Snapshot v1 does not serialize ownership. Model the private
+            # host-job context for isolated replay; reject IRQ/policy inputs.
+            harness = harness.replace('    spu_context* seed=',
+                '    if(actual->int_enable || actual->policy_mode) return 2;\n'
+                '    actual->spurs_job_services=1;\n    spu_context* seed=', 1)
     harness = harness.replace('@BEFORE_CHECKS@',
                               'if (!@NAME@_registers_safe(actual)) { fputs("native replay guard rejected input\\n", stderr); return 2; }'
                               if promoted_variant else '')

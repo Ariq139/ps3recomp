@@ -17,6 +17,7 @@ import subprocess
 import sys
 from spu_kernel_replay import (extract, promote_registers, SNAPSHOT_BYTES,
                                interleave_registers, capture_interleave_matches)
+from spu_geometry_opts import load_plan
 
 
 def mask(text):
@@ -34,7 +35,7 @@ def native_invocation(name):
 
 
 def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False,
-            interleave_shufb=None):
+            interleave_shufb=None, geometry=None):
     mode = mode.upper()
     if mode not in ('OFF', 'CAPTURE', 'NATIVE'):
         raise ValueError('unsupported outline mode')
@@ -46,6 +47,8 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False,
                 source_sha256=hashlib.sha256(data).hexdigest())
     if interleave_shufb is not None and (mode != 'NATIVE' or pair_fma):
         raise ValueError('interleave requires NATIVE mode without FMA pairing')
+    if geometry is not None and mode != 'NATIVE':
+        raise ValueError('geometry plan requires NATIVE mode')
     if mode == 'OFF':
         return data, info
     text = data.decode('utf-8', 'surrogateescape')
@@ -127,7 +130,15 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False,
     # canonical alias-free expression/mutation subset even in CAPTURE mode.
     extract(synthetic, name, allow_leaf=True)
     promoted = promote_registers(synthetic, name, pair_fma=pair_fma and mode == 'NATIVE',
-                                 interleave_shufb=interleave_shufb)
+                                 interleave_shufb=interleave_shufb, geometry=geometry)
+    if geometry is not None:
+        info['geometry_features'] = sorted(geometry[0])
+        info['geometry_sites'] = {key: promoted.count(token) for key,token in (
+            ('word_masks','SPU_GEOM_WORD('),('byte_masks','spu_geom_mask('),
+            ('fusion','spu_geom_fuse('),('half_packs','spu_geom_pack('),
+            ('loads','spu_ls_forward_allowed(ctx) ?'),('division','spu_geom_divide('),
+            ('zero_fma','/* zero addend */'),('rotate_reuse','/* repeated rotate */'),
+            ('fma_pairs','spu_fma_pair('))}
     if interleave_shufb is not None:
         info['interleave_shufb'] = list(interleave_registers(interleave_shufb))
         info['interleave_sites'] = dict(lo=promoted.count('spu_shufb_unpacklo32('),
@@ -148,6 +159,8 @@ def outline(data, function, start, entry, exit_pc, mode, *, pair_fma=False,
     output = normalized[:span[0]] + helper+'\n\n'+updated_body + normalized[span[1]:]
     if mode == 'CAPTURE':
         output = '#include "spu_kernel_capture_api.h"\n'+output
+    if geometry is not None and '#include "spu_geometry_helpers.h"' not in output:
+        output = '#include "spu_geometry_helpers.h"\n'+output
     return output.replace('\n', newline).encode('utf-8', 'surrogateescape'), info
 
 
@@ -180,7 +193,8 @@ def instrument_native(data, info):
     newline = '\r\n' if '\r\n' in text else '\n'
     text = text.replace('\r\n', '\n')
     entry = 'loc_%08X' % info['entry']
-    for helper, native in ((name, True), (name+'_reference', False)):
+    # Locate the native helper after instrumenting the preceding reference.
+    for helper, native in ((name+'_reference', False), (name, True)):
         body, _, span = extract(text, helper, with_span=True, validate=False)
         sig = 'void '+helper+'(spu_context* ctx)'
         if body.count(sig) != 1:
@@ -201,6 +215,12 @@ def instrument_native(data, info):
                 raise ValueError('profile native guard/entry shape changed')
             body = body.replace(fallback, name+'_reference(ctx, sample);', 1)
             body = body.replace(jump, 'sample->native = 1; '+jump, 1)
+            if 'division' in info.get('geometry_features', []):
+                fast = 'if (geom_div_iterations) goto geom_div_done;'
+                if body.count(fast) != 1:
+                    raise ValueError('profile division entry shape changed')
+                body = body.replace(fast, 'if (geom_div_iterations) { sample->native=1; '
+                    'sample->specialized=1; sample->iterations+=geom_div_iterations; goto geom_div_done; }')
             if info.get('interleave_shufb') is not None:
                 specialized_jump = 'goto shufb_'+entry+';'
                 if specialized_jump not in body:
@@ -208,6 +228,8 @@ def instrument_native(data, info):
                 body = body.replace(specialized_jump,
                                     'sample->native = 1; sample->specialized = 1; '+specialized_jump, 1)
         text = text[:span[0]] + body + text[span[1]:]
+        if native:
+            native_end = span[0] + len(body)
     call = native_invocation(name)
     if text.count(call) != 1:
         raise ValueError('profile caller shape changed')
@@ -234,8 +256,7 @@ static void @NAME@_profile_invoke(spu_context* ctx) {
                        reason, spu_job_profile_now() - begin);
 }
 '''.replace('@NAME@', name).replace('@ENTRY@', hex(info['entry']))
-    _, _, span = extract(text, name, with_span=True, validate=False)
-    text = text[:span[1]] + '\n' + wrapper + text[span[1]:]
+    text = text[:native_end] + '\n' + wrapper + text[native_end:]
     text = text.replace(call, '    '+name+'_profile_invoke(ctx);\n', 1)
     if '#include "spu_outline_profile.h"' not in text:
         text = '#include "spu_outline_profile.h"\n' + text
@@ -252,7 +273,7 @@ def validate_capture(data, image, entry):
         raise ValueError('capture image/logical PC does not match selected release loop')
 
 
-def verify_native(data, native, info, args):
+def verify_native(data, native, info, args, plan_bytes=None):
     if args.capture_image is None or not args.verify_capture:
         raise ValueError('verified native mode requires an image ID and real capture(s)')
     reference, _ = outline(data, args.function, args.start, args.entry, args.exit, 'CAPTURE')
@@ -263,6 +284,9 @@ def verify_native(data, native, info, args):
         ref_path, native_path = Path(folder)/'reference.c', Path(folder)/'native.c'
         ref_path.write_bytes(reference)
         native_path.write_bytes(native)
+        if plan_bytes is not None:
+            plan_path = Path(folder)/'geometry.json'
+            plan_path.write_bytes(plan_bytes)
         for i, capture in enumerate(args.verify_capture):
             captured = capture.read_bytes()
             validate_capture(captured, args.capture_image, args.entry)
@@ -279,6 +303,8 @@ def verify_native(data, native, info, args):
             extra = ['--pair-fma'] if args.pair_fma else []
             if args.interleave_shufb is not None:
                 extra += ['--interleave-shufb', *map(str, args.interleave_shufb)]
+            if plan_bytes is not None:
+                extra += ['--geometry-plan', str(plan_path)]
             subprocess.run(common + ['--source', str(native_path), '--function',
                            info['helper'], '--transformed'] + extra,
                            check=True, timeout=180)
@@ -315,6 +341,7 @@ def main():
                         help='pair independent already-unrolled FMA operations; requires verified native replay')
     parser.add_argument('--interleave-shufb', nargs=2, type=int, metavar=('LO_GPR', 'HI_GPR'),
                         help='guard invariant word-interleave masks; requires verified native replay')
+    parser.add_argument('--geometry-plan', type=Path, help='local plan; verified native only')
     parser.add_argument('--verify-capture', type=Path, action='append', default=[])
     parser.add_argument('--capture-image', type=lambda s: int(s, 0))
     parser.add_argument('--replay-compiler')
@@ -335,11 +362,23 @@ def main():
             raise ValueError('--pair-fma requires --require-verified and real captures')
         if args.interleave_shufb is not None and not args.require_verified:
             raise ValueError('--interleave-shufb requires --require-verified and real captures')
+        if args.geometry_plan and not args.require_verified:
+            raise ValueError('--geometry-plan requires --require-verified')
+        plan_bytes = args.geometry_plan.read_bytes() if args.geometry_plan else None
+        geometry = None
+        if plan_bytes is not None:
+            with tempfile.TemporaryDirectory(prefix='spu-geometry-plan-') as folder:
+                frozen = Path(folder)/'plan.json'
+                frozen.write_bytes(plan_bytes)
+                geometry = load_plan(frozen)
         output, info = outline(data, args.function, args.start, args.entry, args.exit, args.mode,
-                               pair_fma=args.pair_fma, interleave_shufb=args.interleave_shufb)
+                               pair_fma=args.pair_fma, interleave_shufb=args.interleave_shufb,
+                               geometry=geometry)
+        if plan_bytes is not None:
+            info['geometry_plan_sha256'] = hashlib.sha256(plan_bytes).hexdigest()
         info['root_source_sha256'] = root_sha
         if args.require_verified:
-            verify_native(data, output, info, args)
+            verify_native(data, output, info, args, plan_bytes)
         if args.profile:
             # The exact ordinary helper has passed replay above. The additional
             # diagnostic-only instrumentation is independently fixture-tested.
