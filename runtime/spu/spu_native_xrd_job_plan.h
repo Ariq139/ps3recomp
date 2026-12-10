@@ -3,13 +3,13 @@
 #include "spu_native_job_registry.h"
 #include "spu_native_xrd_a96_job28.h"
 
-/* Strict offline adapter for the two recovered descriptor shapes. This does
+/* Strict offline adapter for the three recovered image formats. This does
  * not authorize direct production memory accesses. A production caller must
  * separately establish immutable job/descriptor lifetime, committed ordinary
  * memory, DMA ownership, reservation invalidation, hooks and completion. */
 typedef int (*xrd_range_fn)(void *user,uint32_t ea,uint32_t bytes,int writing);
 typedef struct xrd_native_plan {
-    uint32_t src,dst,count,worker_slot,get_tag,put_tag;
+    uint32_t src,dst,count,worker_slot,get_tag,put_tag,stride;
     uint32_t matrix[16],palette[256*16];
     int weighted;
 } xrd_native_plan;
@@ -37,8 +37,9 @@ static inline int xrd_native_prepare(xrd_native_plan *out,
     if(!out||!job||!job->image||!job->descriptor||!xrd_span(job->job_ea,256)||
        job->descriptor_size!=256||worker_slot>3||!range||!stage_read)return 0;
     const int weighted=job->fingerprint==UINT64_C(0xA96F7BFCEB376D57)&&job->image_size==29408;
-    const int rigid=job->fingerprint==UINT64_C(0x6E7DE3E6FC4F280F)&&job->image_size==26592;
-    if(!weighted&&!rigid)return 0;
+    const int rigid24=job->fingerprint==UINT64_C(0x6E7DE3E6FC4F280F)&&job->image_size==26592;
+    const int rigid28=job->fingerprint==UINT64_C(0x3459B0866D6A73E2)&&job->image_size==26592;
+    if(!weighted&&!rigid24&&!rigid28)return 0;
     const uint8_t *d=job->descriptor;
     /* Restrict to the explicitly replayed header geometry, one input list
      * entry, one/two cache entries and no descriptor user-data extensions. */
@@ -66,7 +67,7 @@ static inline int xrd_native_prepare(xrd_native_plan *out,
     if(stage_read(user,cache_ea,cache,64)||
        (weighted&&stage_read(user,pal_ea,out->palette,16384))||
        stage_read(user,param_ea,params,256))return 0;
-    uint32_t stride=weighted?28u:24u,format=(stride<<16)|stride;
+    uint32_t stride=rigid24?24u:28u,format=(stride<<16)|stride;
     if(xrd6_be_word(params+0x60)!=format||xrd6_be_word(params+0x64)!=format)return 0;
     memset(allowed,0,sizeof allowed);
     memset(allowed,1,0x48); memset(allowed+0x5c,1,12);
@@ -74,7 +75,7 @@ static inline int xrd_native_prepare(xrd_native_plan *out,
     out->src=xrd6_be_word(params+0x40);out->dst=xrd6_be_word(params+0x44);
     out->count=xrd6_be_word(params+0x5c);out->worker_slot=worker_slot;
     if(!out->count||out->count>XRD6_MAX_REPLAY_VERTICES)return 0;
-    uint32_t chunk=weighted?XRDA_CHUNK_VERTICES:XRD6_CHUNK_VERTICES;
+    uint32_t chunk=weighted?XRDA_CHUNK_VERTICES:rigid28?XRD3459_CHUNK_VERTICES:XRD6_CHUNK_VERTICES;
     uint64_t bytes=(uint64_t)out->count*stride;
     uint64_t reads=out->count<chunk?(bytes+15u)&~UINT64_C(15):
         (uint64_t)(out->count/chunk+1)*chunk*stride;
@@ -86,7 +87,7 @@ static inline int xrd_native_prepare(xrd_native_plan *out,
     if(weighted)for(unsigned i=0;i<256*16;++i)
         out->palette[i]=xrd6_be_word((const uint8_t*)&out->palette[i]);
     static const uint32_t tags[4]={3,12,21,0};
-    out->get_tag=tags[worker_slot];out->put_tag=worker_slot;out->weighted=weighted;
+    out->get_tag=tags[worker_slot];out->put_tag=worker_slot;out->weighted=weighted;out->stride=stride;
     return 1;
 }
 /* Only call after successful prepare and identity verification. No fallback
@@ -96,6 +97,6 @@ static inline int xrd_native_execute(const xrd_native_plan *p,
 {
     if(!p)return -1;
     return p->weighted?xrdA_job28(p->src,p->dst,p->count,p->palette,256,read,write,user):
-                       xrd6_job24(p->src,p->dst,p->count,p->matrix,read,write,user);
+                       xrd6_job(p->src,p->dst,p->count,p->stride,p->matrix,read,write,user);
 }
 #endif
