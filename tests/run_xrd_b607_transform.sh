@@ -32,7 +32,7 @@ for name in ('spu_recomp.c', 'spu_recomp.h', 'spujob_B60721C9C1AA64F2_18320.bin'
 print(f'{len(verified)} archive checksums verified')
 PY
 d="$archive/p5_feb16/spu/spu_job_B60721C9C1AA64F2"
-cp "$repo/runtime/spu/spu_native_xrd_b607_transform.h" "$work/"
+cp "$repo/runtime/spu/spu_native_xrd_b607_transform.h" "$repo/runtime/spu/spu_job_capture.h" "$work/"
 # Keep the archived lift unchanged. Reference runs at -O0 for compile time;
 # this is a correctness test, deliberately not a speed comparison.
 "$cc" -std=gnu17 -O0 -mavx2 -ffp-contract=off \
