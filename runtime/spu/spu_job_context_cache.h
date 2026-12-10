@@ -5,6 +5,7 @@
 #include <string.h>
 #ifdef _WIN32
 #include "../../include/ps3emu/ps3_opt_env.h"
+#include "spu_job_watch_clear.h"
 #include <windows.h>
 static DWORD s_job_context_key = FLS_OUT_OF_INDEXES;
 static INIT_ONCE s_job_context_once = INIT_ONCE_STATIC_INIT;
@@ -52,9 +53,12 @@ static void* job_context_new(size_t bytes)
 }
 /* The previous execution's native writes (including staging, DMA and
  * interpreter stores) are tracked by Windows for this allocation. Clear
- * all dirty pages' intersections with LS; clean pages are still zero from
- * the previous successful reset. The caller must reset the watch only
- * AFTER clearing the non-LS context fields and BEFORE staging any bytes. */
+ * all dirty pages' intersections with the requested LS interval. Any
+ * omitted image prefix must be overwritten in its entirety after resetting
+ * the watch, so that those staged bytes are tracked for the next lifetime.
+ * Clean LS pages are still zero from the previous successful reset.
+ * Reset the watch only AFTER clearing the non-LS context fields and
+ * BEFORE staging any bytes. */
 static int job_context_clear_watched_ls(void* p,void* ls,size_t bytes)
 {
  job_context_alloc* a=job_context_header(p);
@@ -67,12 +71,8 @@ static int job_context_clear_watched_ls(void* p,void* ls,size_t bytes)
     !granularity || count>512) {
   a->tracking=0;return 0;
  }
- const uintptr_t lo=(uintptr_t)ls,hi=lo+bytes;
- for(ULONG_PTR i=0;i<count;++i) {
-  const uintptr_t start=(uintptr_t)pages[i],end=start+granularity;
-  if(end<start){a->tracking=0;return 0;}
-  const uintptr_t first=start>lo?start:lo,last=end<hi?end:hi;
-  if(first<last)memset((void*)first,0,last-first);
+ if(!spu_job_watch_clear(ls,bytes,pages,count,granularity)) {
+  a->tracking=0;return 0;
  }
  return 1;
 }

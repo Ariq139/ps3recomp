@@ -270,9 +270,12 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         plan_cache_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
     spu_job_plan_cache* plans = plan_cache_mode == 2 ? &plan_cache : NULL;
-    /* Write-watch already clears every dirty LS page. Do not calculate a
-     * separate overwritten-range plan unless that reset actually fails. */
-    const int watched_reset=job_context_clear_watched_ls(ctx,ctx->ls_store,sizeof(ctx->ls_store));
+    /* Write-watch clears the dirty LS suffix. The validated image prefix
+     * is unconditionally overwritten below, after resetting the watch;
+     * even a smaller next image will then see the previous prefix as dirty.
+     * Do not calculate a separate range plan unless this reset fails. */
+    const int watched_reset=job_context_clear_watched_ls(ctx,ctx->ls_store+size_bin,
+                                                        sizeof(ctx->ls_store)-size_bin);
     spu_job_reset_plan reset_plan;
     int planned = !watched_reset && reset_mode == 2 && image_copy && desc_copy &&
         spu_job_reset_cached(plans, &reset_plan, desc_copy, job_desc_size, size_bin,

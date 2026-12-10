@@ -69,6 +69,12 @@ by the resolver):
   SPU_JOB_RESET_WRITE_WATCH (the existing Windows-only path)
 - SPU_JOB_DIRECT_STAGE (complete immutable 128/256-byte descriptor lists)
 
+The Windows write-watch reset now clears only the dirty LS suffix after
+the next image's exact, validated prefix. That prefix is fully staged
+after resetting the watch, so its writes participate in the next reset.
+No new runtime flag; SPU_JOB_RESET_WRITE_WATCH=0 still disables the entire
+write-watch experiment.
+
 An explicit individual environment value (including empty) wins. The
 existing SPURS_JQ_IMAGE_CACHE group also wins for its mapped image switches.
 Next comes the environment PS3RECOMP_XRD_OPTIMIZE=1 or =0; if absent,

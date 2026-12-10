@@ -1046,3 +1046,81 @@ Git ls-remote still fails DNS; no full checkout, native Windows
 build, actual job replay, matched phase profile or gameplay FPS
 measurement. No game files modified or committed. These are
 preparation-loop microbenchmarks, not frame-rate predictions.
+
+
+## Follow-up: skip overwritten image prefix in write-watch reset (Dec 10)
+
+The write-watch path clears all dirty LS bytes from the preceding job,
+then clears non-LS context state, resets the watch and stages the next
+image. The exact image prefix is already known and is always overwritten.
+It need not be zeroed first, just as in the existing non-watch prefix
+initializer. Request only the dirty LS suffix after that validated
+prefix. Keep the original full-allocation GetWriteWatch query and
+per-page clipped memset, the full non-LS reset, watch reset before any
+staging and all existing failure fallbacks. The omitted prefix becomes
+dirty again when staging occurs, so a later smaller image correctly
+clears any exposed suffix. No guest state is retained at entry.
+New allocations remain zero-filled; an invalid watch extent disables
+tracking and uses the existing reset fallback. No change to MFC,
+synchronization, completion, job lifetime or image copy order.
+
+The supplied raw binaries for image 20483 (6E7DE3E6FC4F280F) and
+20489 (A96F7BFCEB376D57) have exact sizes 26,592 and 29,408 bytes.
+Those sizes are used in the isolated reset benchmark; actual dirty
+page distributions are not available from the title.
+
+No additional flag. The existing SPU_JOB_RESET_WRITE_WATCH option,
+which inherits the XRD profile, controls the Windows-only path.
+No re-lift. The native kernel APIs and FLS allocation policy are
+unchanged. The MFC engine (520 bytes on x64) retains full initialization;
+its queue state was not proven safe to omit across all consumers.
+
+### Validation and measurement
+
+Clang C17 -O2 -Wall -Wextra -Werror -UNDEBUG ASan/UBSan: the portable
+dirty-range helper passed 6,000 full-buffer comparisons with random
+clipped intervals and arbitrary reported page ranges, including
+unsorted/duplicate entries, plus 4,000 consecutive modeled job
+lifetimes with growing/shrinking/full image prefixes, sparse writes,
+simulated full-suffix fallback and overflow guards. Entire modeled
+allocation compared, including bytes outside the LS interval.
+The model tracks writes and clears its page set before staging;
+it is not an implementation of Windows write-watch or its failure
+state. The three tested source blobs match the published hashes.
+
+Pinned virtual AMD EPYC 9V74 logical CPU 0, Clang -O3, 12,000
+clear-plus-image-copy iterations per timed call, seven paired
+alternating-order medians. Resident 256 KiB LS with a 2,112-byte
+allocation offset and modeled 4 KiB pages. Includes page clipping,
+actual zeroing and the next full image copy; excludes GetWriteWatch,
+ResetWriteWatch, context allocation, non-LS reset, DMA and job execution.
+
+| Image prefix (bytes) | Reported pages | Previous ns/job | Prefix only ns/job | Reduction |
+| ---: | ---: | ---: | ---: | ---: |
+| 26,592 | 12 | 900.169 | 667.052 | 25.9% |
+| 26,592 | 33 | 1760.940 | 1607.289 | 8.7% |
+| 26,592 | 67 | 2963.344 | 2691.646 | 9.2% |
+| 29,408 | 12 | 933.408 | 667.851 | 28.5% |
+| 29,408 | 33 | 1731.333 | 1489.824 | 13.9% |
+| 29,408 | 67 | 3123.090 | 2810.635 | 10.0% |
+
+An adjacent-dirty-range merging candidate also passed the portable
+fixture, but did not reliably beat prefix-only per-page clearing;
+the initial full-page cases regressed versus prefix-only. It is
+not included. These are isolated resident-buffer measurements,
+not native Windows reset timings or measured FPS improvements.
+
+```sh
+clang -std=c17 -O2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_job_watch_clear.c -o /tmp/test_watch
+/tmp/test_watch
+clang -std=c17 -O3 -Wall -Wextra -Werror -UNDEBUG tests/bench_spu_job_watch_clear.c -o /tmp/bench_watch
+/tmp/bench_watch
+```
+
+CTest registers the portable fixture and a Windows-only regression
+using real GetWriteWatch/ResetWriteWatch and FLS context reuse for
+256 successive lifetimes (skips if write-watch allocation is
+unavailable). The latter is source-reviewed and unrun in this
+Linux environment. Full checkout remains DNS-blocked. No Windows
+SDK build, actual title replay, live phase profile or FPS claim.
+No supplied game files modified or committed.
