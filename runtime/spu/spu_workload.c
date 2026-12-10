@@ -13,6 +13,7 @@
 #include "spu_job_profile.h"
 #include "spu_image_fingerprint_tls.h"
 #include "spu_immutable_fingerprint.h"
+#include "spu_native_jobs_xrd.h"
 #include "spu_masked_hash.h"
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
@@ -1953,14 +1954,32 @@ static int spu_workload_dispatch_job_internal(const uint8_t* image,
     spu_job_phase_times phases;
     const int phase_enabled = profile_period && spu_job_phase_enabled();
     const double phase_dispatch_end = phase_enabled ? spu_job_profile_now() : 0.0;
-    int rc = phase_enabled
-        ? spu_run_spurs_job_profiled(fn, image_id, job_ea, job_desc_size,
-                                     &job_abi, desc_copy ? image : NULL, desc_copy, &phases)
-        : desc_copy
-        ? spu_run_spurs_job_with_abi_snapshot(
-            fn, image_id, job_ea, job_desc_size, &job_abi, image, desc_copy)
-        : spu_run_spurs_job_with_abi(
-            fn, image_id, job_ea, job_desc_size, &job_abi);
+    enum spu_native_job_result native = SPU_NATIVE_JOB_DECLINED;
+    /* Only snapshot JQ jobs can bypass LS staging. Keep legacy chain
+     * publication and full diagnostic/phase profiling on the lifted path
+     * until replacements supply equivalent observation contracts. */
+    if (SPU_XRD_NATIVE_JOB_COUNT && desc_copy && !phase_enabled &&
+        !PS3_FT_ON() && !ps3_env_once("SPU_PCSAMPLE")) {
+        const spu_native_job_invocation invocation = {
+            fp, image, image_size, job_ea, desc_copy, job_desc_size, image_id
+        };
+        native = spu_native_job_try(spu_xrd_native_jobs, SPU_XRD_NATIVE_JOB_COUNT,
+            &invocation, ps3_env_once, SPU_XRD_NATIVE_COMPILED_PROFILE);
+    }
+    int rc;
+    if (native != SPU_NATIVE_JOB_DECLINED) {
+        /* Never execute the lifted job after a native execution has started. */
+        rc = native == SPU_NATIVE_JOB_COMPLETED ? 0 : -1;
+    } else {
+        rc = phase_enabled
+            ? spu_run_spurs_job_profiled(fn, image_id, job_ea, job_desc_size,
+                                         &job_abi, desc_copy ? image : NULL, desc_copy, &phases)
+            : desc_copy
+            ? spu_run_spurs_job_with_abi_snapshot(
+                fn, image_id, job_ea, job_desc_size, &job_abi, image, desc_copy)
+            : spu_run_spurs_job_with_abi(
+                fn, image_id, job_ea, job_desc_size, &job_abi);
+    }
     if (phase_enabled) phases.lookup = phase_dispatch_end - profile_start;
     if (profile_period)
         spu_job_profile_record(fp, image_size, image_id, 1, rc == 0,
