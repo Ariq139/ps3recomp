@@ -2,6 +2,7 @@
  * Recorded reads are the oracle, not a live VM; writes must match the oracle.
  * No production memory, scheduling, reservation, or completion effects. */
 #include "spu_native_xrd_job_plan.h"
+#include "spu_native_xrd_11c_ack.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,6 +110,8 @@ static void step(spu_context*c)
 }
 void spu_drain_call(spu_context*c,uint32_t ret)
 { while((c->pc&SPU_LS_MASK)!=ret)step(c);g_spu_trampoline_fn=NULL; }
+void p5_job_11C79FF8_spu_recomp_register(void);
+void p5_job_11C79FF8_spu_func_00000000(spu_context*);
 void p5_job_6E7DE3E6_spu_recomp_register(void);
 void p5_job_6E7DE3E6_spu_func_00000000(spu_context*);
 void p5_job_3459B086_spu_recomp_register(void);
@@ -155,7 +158,8 @@ int main(int argc,char**argv)
     uint64_t fp=(uint64_t)h[6]<<32|h[5];
     const int weighted=fp==UINT64_C(0xA96F7BFCEB376D57)&&h[7]==29408;
     const int rigid28=fp==UINT64_C(0x3459B0866D6A73E2)&&h[7]==26592;
-    if(!weighted&&!rigid28&&(fp!=UINT64_C(0x6E7DE3E6FC4F280F)||h[7]!=26592))return 4;
+    const int graphics=fp==UINT64_C(0x11C79FF8C1948A26)&&h[7]==55824;
+    if(!graphics&&!weighted&&!rigid28&&(fp!=UINT64_C(0x6E7DE3E6FC4F280F)||h[7]!=26592))return 4;
     if(read_file(argv[2],image,sizeof image)!=h[7])return 2;
     uint64_t hash=UINT64_C(1469598103934665603);
     for(unsigned i=0;i<h[7];++i)hash=(hash^image[i])*UINT64_C(1099511628211);
@@ -172,11 +176,13 @@ int main(int argc,char**argv)
     for(unsigned r=0;r<128;++r)for(unsigned k=0;k<4;++k)ctx.gpr[r]._u32[k]=le(raw+HEADER+16*r+4*k);
     if(ctx.gpr[3]._u32[0]!=h[11]||ctx.gpr[4]._u32[0]!=h[10])return 2;
     g_spu_ls_rdiag=g_spu_ls_wdiag=0;
-    if(weighted)p5_job_A96F7BFC_spu_recomp_register();
+    if(graphics)p5_job_11C79FF8_spu_recomp_register();
+    else if(weighted)p5_job_A96F7BFC_spu_recomp_register();
     else if(rigid28)p5_job_3459B086_spu_recomp_register();
     else p5_job_6E7DE3E6_spu_recomp_register();
     reset_events();if(!setjmp(jb)){
-        g_spu_trampoline_fn=weighted?p5_job_A96F7BFC_spu_func_00000000:
+        g_spu_trampoline_fn=graphics?p5_job_11C79FF8_spu_func_00000000:
+                            weighted?p5_job_A96F7BFC_spu_func_00000000:
                             rigid28?p5_job_3459B086_spu_func_00000000:p5_job_6E7DE3E6_spu_func_00000000;
         while(1)step(&ctx);
     }
@@ -184,8 +190,15 @@ int main(int argc,char**argv)
     puts("reference: exact channel sequence and PUT payloads matched");
     /* ABI context tag, not host worker number, selects the DMA tags. */
     uint32_t selector=xrd6_be_word(initial+h[11]+0x24);
-    if(h[9]!=256||selector!=h[14]||h[13]!=3||h[17]!=0x3ff10)return 3;
     const spu_native_job_invocation job={fp,image,h[7],h[8],desc,h[9],(int)h[4]};
+    if(graphics){
+        xrd11c_ack_plan ack;
+        if(!xrd11c_ack_prepare(&ack,&job,initial,h[11],h[13],h[14],h[15],h[16],h[17]))return 3;
+        plan.put_tag=ack.tag;reset_events();
+        if(xrd11c_ack_execute(&ack,native_write,NULL)||next_transfer()||!done())return 1;
+        puts("native: flag-publication mode matched; full graphics workload not replaced");return 0;
+    }
+    if(h[9]!=256||selector!=h[14]||h[13]!=3||h[17]!=0x3ff10)return 3;
     unsigned reads=0;
     if(!xrd_native_prepare(&plan,&job,selector,range,stage_read,&reads))return 3;
     reset_events();if(xrd_native_execute(&plan,native_read,native_write,NULL)||next_transfer()||!done()){
