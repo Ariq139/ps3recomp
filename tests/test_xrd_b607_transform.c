@@ -1,8 +1,17 @@
 #include "spu_native_xrd_b607_transform.h"
+#include "spu_job_capture.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <setjmp.h>
 #include <stdint.h>
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+uint64_t spu_workload_fingerprint(const void* data,size_t n)
+{
+    const uint8_t*p=data;uint64_t h=1469598103934665603ULL;
+    while(n--)h=(h^*p++)*1099511628211ULL;
+    return h;
+}
+#endif
 static spu_context ctx;
 static void (*map[SPU_LS_SIZE/4])(spu_context*);
 SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
@@ -44,6 +53,7 @@ void spu_drain_call(spu_context*c,uint32_t ret)
 void spu_wrch(spu_context*c,uint32_t ch,u128 v)
 {
     uint32_t x=v._u32[0];
+    SPU_CAP_CHANNEL(c,1,ch,x);
     switch(ch){
     case MFC_LSA:c->mfc_lsa=x;break;
     case MFC_EAH:c->mfc_eah=x;break;
@@ -61,13 +71,18 @@ void spu_wrch(spu_context*c,uint32_t ch,u128 v)
         if(x==0x40)memcpy(c->ls+l,guest+a,z);
         else if(x==0x20)memcpy(guest+a,c->ls+l,z);
         else spu_halt(c);
+        SPU_CAP_TRANSFER(c,x,l,a,z,c->ls+l);
+        SPU_CAP_CMD_DONE(c);
         break;
     }
     default:fprintf(stderr,"unknown write %u\n",ch);spu_halt(c);
     }
 }
 u128 spu_rdch(spu_context*c,uint32_t ch)
-{ if(ch==MFC_RdTagStat)return spu_make_preferred_u32(c->mfc_tag_mask);spu_halt(c);return spu_make_preferred_u32(0); }
+{
+    if(ch==MFC_RdTagStat){SPU_CAP_CHANNEL(c,2,ch,c->mfc_tag_mask);return spu_make_preferred_u32(c->mfc_tag_mask);}
+    spu_halt(c);return spu_make_preferred_u32(0);
+}
 uint32_t spu_rchcnt(spu_context*c,uint32_t ch){(void)ch;spu_halt(c);return 0;}
 void p5_job_B60721C9_spu_recomp_register(void);
 void p5_job_B60721C9_spu_func_00000000(spu_context*);
@@ -126,7 +141,12 @@ int main(int argc,char**argv)
         ls[dp+0x10]=0;ls[io+192+92]=1;
         if(xrd_b607_prepare_snapshot(&p,hash,(uint32_t)bytes,0x20000,ls,dp,256,cp,3,0,0,0,0x3ff10))return 1;
         ls[io+192+92]=0;
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+        const spu_job_abi abi={3,0,0,0,0x3ff10};
+        SPU_CAP_BEGIN(&ctx,image,(uint32_t)bytes,0x20000,256,dp,cp,0,&abi);
+#endif
         if(!run())return 1;
+        SPU_CAP_END(&ctx,1,1,0,0,0,0);
         event=0;int rc=xrd_b607_execute(&p,native_read,native_write,NULL);
         if(rc||n!=5||event!=n||memcmp(guest,expected,sizeof guest)){
             fprintf(stderr,"case %u mismatch rc=%d event=%u n=%u\n",test,rc,event,n);
