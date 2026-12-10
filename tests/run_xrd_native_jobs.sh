@@ -39,6 +39,7 @@ done
 cp "$repo/runtime/spu/spu_native_xrd_6e7_vertex.h" "$repo/runtime/spu/spu_native_xrd_6e7_job24.h" "$work/"
 cp "$repo/runtime/spu/spu_native_xrd_a96_vertex.h" "$repo/runtime/spu/spu_native_xrd_a96_job28.h" "$work/"
 cp "$repo/runtime/spu/spu_native_xrd_job_plan.h" "$repo/runtime/spu/spu_native_job_registry.h" "$work/"
+cp "$repo/runtime/spu/spu_job_capture.h" "$work/"
 "$cc" -std=gnu17 -O1 -mavx2 -ffp-contract=off \
     -I"$work" -I"$headers/runtime/spu" -I"$headers/include" \
     "$repo/tests/test_xrd_native_jobs.c" "$work/A96F7BFCEB376D57.o" \
