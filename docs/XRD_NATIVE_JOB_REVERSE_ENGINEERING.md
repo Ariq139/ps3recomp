@@ -351,3 +351,97 @@ FPS claim. Full current-runtime build remains blocked by clone DNS.
 The native adapter has no live VM/coherence/publication implementation
 and cannot be enabled simply by setting the profile. Prioritize a
 bounded real-job capture/replay path before enabling either image.
+
+## Batch 6: image 20484 (3459B0866D6A73E2), rigid 28-byte variant
+
+The December 1 battle trace ranked 20484 above 20483 by summed recorded
+run-phase wall time (474.430 ms vs 465.080 ms). This is not exclusive CPU
+time or a current-build critical-path measurement. The archive manifest
+identifies 20484 as fingerprint 3459B0866D6A73E2, size 26592 bytes.
+
+Direct comparison of the 20483 and 20484 raw images found 26580 identical
+bytes (6642 of 6648 identical 32-bit words). The only differing words are
+at 0x0, 0x4, 0x8, 0xC (the entry overwrites r2 with different immediate
+values), 0x180 (8160 vs 7840 chunk bytes), and 0x218 (24 vs 28 stride
+comparison). The lifted C comparison after replacing symbol prefixes
+shows the same changes, plus an additional function boundary at 0x1EA0.
+The numerical core at 0x830 is shared; this is not a claim that every
+possible job mode is equivalent.
+
+The recovered rigid 28/28-byte record is distinct from 20489's weighted
+28-byte record:
+
+| Offset | Image 20484 field |
+|---|---|
+| 0x00..0x0B | xyz position words |
+| 0x0C..0x0F | First packed 11/11/10 direction |
+| 0x10..0x13 | Second packed 11/11/10 direction |
+| 0x14..0x1B | Two preserved words (opaque; no inferred meaning) |
+
+Use the same rigid matrix transform, exact direction arithmetic and
+normalization/quantization as the recovered 20483 mode. The input
+parameters use the 28/28 stride words, a single 64-byte cache and no
+palette or secondary output. The full transfer chunk is 280 vertices
+(7840 bytes); short reads are rounded to 16 bytes and tail writes are
+16/8/4-byte pieces, with the original lookahead order preserved.
+
+Shared rigid arithmetic and transfer routines now accept the two
+explicitly validated strides; the original 24-byte wrappers remain.
+Descriptor preparation selects the stride by fingerprint AND raw image
+size, independently of the weighted 20489 path. Unknown modes still
+decline. Capture reporting and offline replay include the third fingerprint.
+
+### Validation
+
+Clang 17 AVX2 -O1 -ffp-contract=off with the archived November baseline
+headers. All 95 archive SHA-256 checksums verified during the attempted
+fresh replay script build. The script exceeded the tool execution limit
+while recompiling the three lifts. The remaining tests used the already
+compiled unmodified lifts (including a newly compiled 20484 object),
+with the same compiler flags and archived headers.
+
+| Image | Cases | Vertices | Result |
+|---|---:|---:|---|
+| 20489 | 2048 | 1037083 | Match |
+| 20483 | 2048 | 1039697 | Match |
+| 20484 | 2048 | 1059222 | Match |
+| Total | 6144 | 3136002 | Match |
+
+The 20484 fixture includes randomized finite positions and matrices,
+arbitrary packed directions and preserved words, 1..1024 vertices,
+all four Context2 selectors, exact chunk boundaries and half in-place
+output. Whole guest arena and ordered DMA commands, sizes, addresses
+and tags match. Zero count, displaced overlap, wraparound, invalid
+stride and unknown descriptor/parameter shapes are rejected.
+
+The capture round-trip self-test was completed with prebuilt unmodified
+lift objects: all 96 synthetic captures (32 per image) matched the
+reference and native paths; all six corruption/negative cases classified
+correctly. ASan/UBSan instrumented the fixture, capture writer and native
+replay; not the original lifted objects. The two existing modes passed
+their previous deterministic workloads with unchanged vertex totals.
+
+One isolated unsanitized 20484 run: 337.835 ms staged lifted versus
+285.955 ms descriptor preparation plus native model, approximately
+1.18x. This is one synthetic aggregate timing, not a paired controlled
+benchmark, integration gain or FPS measurement. Shared dynamic stride
+dispatch performance has not been separately benchmarked.
+
+Exact committed blob IDs checked against local tested files:
+- rigid vertex: c4628cea44a4288ebc9c2a10cb6413e210999240
+- rigid job: b652489a930d2f40945b2f2b523321ba1044825f
+- descriptor plan: faa45e7156e0598eee7cf7ae12b4c51b235152b3
+- differential fixture: 3ae6f2e32589d626990c0c85853cb5193ec12322
+- capture replay: f3aa908a6349ee006db9b7c062283713a59a3e53
+- replay runner: 0ced393e4c07615df16a6c86cbf054f0d66d98d1
+- differential script: c524d0259e09d8550610319ee0a18f2cbd9241cf
+- capture report: 8cf2f51906903d50d0d2348336747a90d6c1c26c
+
+The actual title descriptors and ordinary DMA payload captures are still
+missing. The capture hook's image pointer and size arguments were checked
+against the current spurs_job.c snapshot/staging variables; full
+current-runtime Windows build and live capture remain unverified.
+The registry still has zero active native replacements. Other strides,
+secondary output, live synchronization and per-job CPU costs remain
+unverified. The next independent high-cost image is 103
+(11C79FF8C1948A26); the 20484 native model does not apply to that image.
