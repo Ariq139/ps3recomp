@@ -183,6 +183,10 @@ endif()
 if(PS3RECOMP_XRD664_SSE_FLOAT_COMPARE)
     target_compile_definitions(ps3recomp_runtime PUBLIC SPU_SSE_FAST_FLOAT_COMPARE=1)
 endif()
+if(PS3RECOMP_XRD664_AVX2_FLOAT_MUL)
+    # Only an existing AVX2 non-scalar TU selects the integer FM helper.
+    target_compile_definitions(ps3recomp_runtime PUBLIC SPU_AVX2_FLOAT_MUL=1)
+endif()
 if(PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT)
     # Only AVX2 translation units select the alternate helper. No ISA flag
     # is forced, including on scalar/ARM builds and dual-ISA variants.

@@ -1252,6 +1252,12 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
 }
 SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
 SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
+#if defined(SPU_AVX2_FLOAT_MUL) && SPU_AVX2_FLOAT_MUL
+#include "spu_avx2_float_mul.h"
+SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
+    return spu__x8_st(spu_avx2_fm_exact(spu__x8_ld(a),spu__x8_ld(b)));
+}
+#else
 SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
     __m128i ok, zm;
@@ -1259,6 +1265,7 @@ SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
     ok = _mm_and_si128(ok, _mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)));
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fm_fix(spu__x8_st(r), ok, a, b);
 }
+#endif
 /* (+-a*b) + (+-c): a binary32 product is exact in binary64. Rounding the
  * double addition cannot alter the final 24-bit truncation unless its result
  * lands on a 24-bit boundary (29 low bits zero). Only those sums need the

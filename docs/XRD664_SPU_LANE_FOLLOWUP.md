@@ -395,3 +395,77 @@ full checkout. No Windows build, combined runtime integration tests,
 actual re-lift, title replay, or matched gameplay benchmark performed.
 The combined XRD profile is still opt-in and needs target validation.
 No FPS gain inferred from static call counts or synthetic timing.
+
+
+## Follow-up: exact four-lane integer FM (Dec 10)
+
+The supplied XRD664 archive contains 5,472 direct FM helper calls in the
+23 job C lifts (excluding the separate ELF lift), including 192 in image
+20483 and 196 in image 20489. The two images also contain 660 direct FMA
+calls combined. These are static source counts; no per-instruction CPU
+share or actual execution frequency is established.
+
+The new SPU_AVX2_FLOAT_MUL helper implements the complete four-lane
+SPU single multiply using integer significands. Two 24-bit significands
+multiply exactly into a 48-bit value; its top bit is 46 or 47.
+Discard 23 low bits, normalize the resulting 24/25-bit value by one
+more bit if necessary, and re-bias the exponent. The two discarded
+parts together implement truncation toward zero. Sign, exponent-zero
+payloads, positive zero on underflow, exponent 255 as a finite binade,
+and saturation are explicitly handled. No scalar fixup is necessary.
+The new path neither executes host floating arithmetic nor depends on
+MXCSR rounding/FTZ/DAZ. It intentionally does not reproduce incidental
+host FP exception flags raised by the old path. The guest helper contract
+is unchanged (not a new FPSCR emulation implementation).
+
+The build option PS3RECOMP_XRD664_AVX2_FLOAT_MUL inherits
+PS3RECOMP_XRD_OPTIMIZE. An individual OFF override restores the previous
+AVX2 double-width FM helper. The existing ISA and scalar guards remain;
+no SSE-only/ARM/FA/FS/FMA/FMS/FNMS path changes, and no ISA flag is forced.
+Rebuild existing lifts; no re-lift needed.
+
+### Isolated validation
+
+Clang C17 -O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG with ASan/UBSan:
+14,788,608 lane comparisons passed against an independent integer
+split/pack reference and the previous double-width vector algorithm
+(with exact reference fallback for its rejected lanes). Exhausted
+all 512 x 512 pairs of sign/exponent encodings with four selected
+fraction patterns and 200,000 random vectors per MXCSR configuration,
+four rounding modes and FTZ/DAZ both on and off. Not an exhaustive
+test of all possible pairs of 32-bit input words.
+
+Synthetic pinned AMD EPYC 9V74 AVX2, Clang -O3, 1,024 resident
+input-vector pairs and 12,000 passes per timed call; seven paired
+measurements with alternating old/new order. Operands have exponent
+112..143, random signs/fractions, and the second workload replaces
+approximately one eighth of each operand's lanes with signed zero.
+The old fast path accepts all these products, so no slow-reference
+fallback is included in the timed path. Median ns per four-lane vector,
+including loop and accumulation:
+
+| Workload | Previous | New | Time reduction |
+| --- | ---: | ---: | ---: |
+| Ordinary normals | 3.649 | 2.894 | 20.7% |
+| Normals and signed zeros | 3.631 | 2.861 | 21.2% |
+
+All benchmark accumulators match. Reproduce on AVX2-capable x86:
+
+```sh
+clang -std=c17 -O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_avx2_float_mul.c -o /tmp/test_fm
+/tmp/test_fm
+clang -std=c17 -O3 -mavx2 -UNDEBUG tests/bench_spu_avx2_float_mul.c -o /tmp/bench_fm
+/tmp/bench_fm
+python tools/test_xrd_lane_cmake.py
+```
+
+The updated real CMake policy fixture passed all six configure/reconfigure
+checks with the new fourth SIMD option, including explicit OFF and
+cache-override removal. Exact tested helper, fixture, benchmark and
+CMake policy/fixture blob hashes checked. The isolated AVX2 tests are
+not registered in default CTest so SSE-only hosts are not asked to run
+AVX2 code. Production helper wrapper and target definitions are
+source-reviewed, not native title compiled. Git checkout still fails
+DNS. Windows integration, full SPU float regression suite, captured job
+replay and gameplay/FPS remain unverified. Neither instruction counts
+nor helper timings establish a frame-rate improvement.
