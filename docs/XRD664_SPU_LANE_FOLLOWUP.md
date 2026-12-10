@@ -469,3 +469,96 @@ source-reviewed, not native title compiled. Git checkout still fails
 DNS. Windows integration, full SPU float regression suite, captured job
 replay and gameplay/FPS remain unverified. Neither instruction counts
 nor helper timings establish a frame-rate improvement.
+
+
+## Follow-up: full-range FMA packing and boundary correction (Dec 10)
+
+Recounted direct calls in the supplied 23 job C lifts, excluding the
+separate ELF lift. There are 6,869 FMA, 46 FMS and 1,646 FNMS call sites
+(8,561 total). Image 20483 contains 264/4/20 respectively; image 20489
+contains 396/4/16 respectively, 704 combined. These are static counts,
+not a dynamic instruction or CPU profile.
+
+The existing AVX2 FMA-family path forms an exact binary64 product of
+ordinary binary32 operands and adds the third operand. On any inexact
+binary32 truncation boundary, it rejected the result and invoked the
+per-lane path. It also rejected finite results outside the ordinary
+IEEE binary32 range. The new helper retains the exact widened product
+and existing ordinary-or-true-zero operand guards. It does not relax
+extended/nonordinary input fallback.
+
+For ordinary finite SPU operands, neither product nor sum can overflow
+binary64 or underflow its normal range. Away from a 24-bit boundary,
+double rounding cannot alter the SPU truncation. On a boundary, subtract
+the larger-magnitude addend from the rounded sum. This difference is
+exact by Sterbenz (same sign or non-close cancellation), or because
+close cancellation itself is exact. Comparing that difference to the
+smaller addend in the sum's sign direction detects rounding away from
+zero. Only such boundary lanes step one binary64 ULP toward zero before
+packing. No assumption of round-to-nearest is needed. The packer extracts
+significand and exponent bits directly, re-biases, flushes underflow to
+positive zero, preserves exponent 255 as an ordinary SPU binade, and
+saturates overflow. Nonfinite results and rejected input encodings retain
+the existing exact fallback. No intermediate rounding to IEEE binary32
+or separate FM truncation is introduced.
+
+The build switch PS3RECOMP_XRD664_AVX2_FMA_PACK inherits the consolidated
+PS3RECOMP_XRD_OPTIMIZE profile. An individual OFF override restores the
+previous FMA path. Only AVX2 non-scalar TUs without fast math select it.
+FA/FS are deliberately unchanged: the initial pack-only experiment
+did not show a consistent improvement for ordinary adds. FM retains its
+independent earlier option; SSE-only, ARM, scalar, and AVX-512 paired
+fast paths are unchanged (the pair fallback may use the single helper).
+Rebuild, no re-lift. As with previous exact helpers, this is about
+guest results, not matching incidental host FP status flags.
+
+### Isolated validation and benchmark
+
+Linux Clang 17 C17 -O2 -mavx2 -ffp-contract=off -Wall -Wextra -Werror
+-UNDEBUG ASan/UBSan: 6,531,072 binary64 packing lane checks (all sign/
+exponent encodings, selected fraction boundaries and random words),
+and 19,968,000 FMA/FMS/FNMS lane comparisons against an integer
+sum/pack reference and copied previous vector algorithm with exact
+reference fallback. Eight MXCSR configurations: four rounding modes
+with FTZ/DAZ both off and on. Directed cancellation, wide exponent
+gaps, saturation, underflow, zero payloads and extended inputs
+included. The isolated test uses the production operand guard and
+equivalent integer reference fallback; it is not a full production
+wrapper build or exhaustive 96-bit operand enumeration.
+
+Pinned virtual AMD EPYC 9V74 logical CPU 0, Clang 17 -O3 -mavx2
+-ffp-contract=off, 1,024 resident input triples and 8,000 passes per
+timed call. Seven alternating-order paired measurements with matching
+accumulated results. Normal workload uses random signs/fractions and
+biased exponents 120..135; mixed workload additionally replaces
+approximately one eighth of first-operand exponents with 254 and one
+eighth of second-operand exponents with 1. The mixed workload is
+deliberately fallback-heavy. Timings include accumulation, loop and
+any scalar reference fallback; they do not measure the production
+wrapper, actual title operand distribution or FPS.
+
+| Workload | Previous ns/vector | New ns/vector | Time reduction |
+| --- | ---: | ---: | ---: |
+| Ordinary FMA | 5.340 | 4.970 | 6.9% |
+| Mixed extreme exponents | 13.827 | 5.552 | 59.8% |
+
+Reproduce on AVX2-capable POSIX x86:
+
+```sh
+clang -std=c17 -O2 -mavx2 -ffp-contract=off -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_avx2_float_pack.c -o /tmp/test_pack
+/tmp/test_pack
+clang -std=c17 -O3 -mavx2 -ffp-contract=off -UNDEBUG tests/bench_spu_avx2_float_pack.c -o /tmp/bench_pack
+/tmp/bench_pack
+python tools/test_xrd_lane_cmake.py
+```
+
+The updated CMake fixture passed all six configuration/reconfiguration
+checks with the fifth SIMD option, including explicit OFF and cache
+override removal. Exact tested helper, test, benchmark and CMake
+policy/fixture hashes verified. The AVX2 fixture is not registered in
+default CTest on potentially SSE-only hosts. Full checkout still fails
+DNS; production call site integration is source-reviewed, not compiled.
+Native Windows build, the full production float suite, captured job
+replay, actual title activation and matched FPS measurements remain
+required. No complete native job replacement or guest synchronization
+change is included.

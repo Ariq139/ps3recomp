@@ -1279,10 +1279,17 @@ SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
  * error expansion assumed round-to-nearest and could accept a wrong boundary
  * under directed rounding. Non-finite/extended operands still use the exact
  * per-lane fallback via plain0, as before. */
+#if defined(SPU_AVX2_FMA_PACK) && SPU_AVX2_FMA_PACK && !defined(__FAST_MATH__)
+#include "spu_avx2_float_pack.h"
+#endif
 SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
     const __m128i x = _mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp)), y = spu__x8_ld(b);
     const __m128i z = _mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc));
     const __m256d p = _mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), zz = spu__x8_wide(z);
+#if defined(SPU_AVX2_FMA_PACK) && SPU_AVX2_FMA_PACK && !defined(__FAST_MATH__)
+    __m128i ok;
+    const __m128i r = spu_avx2_pack_fma(p, zz, &ok);
+#else
     const __m256d sum = _mm256_add_pd(p, zz);
     const __m256i boundary = _mm256_cmpeq_epi64(
         _mm256_and_si256(_mm256_castpd_si256(sum), _mm256_set1_epi64x(0x1FFFFFFF)),
@@ -1296,6 +1303,7 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
         ok = _mm_andnot_si128(spu__x8_narrow(_mm256_and_si256(
             boundary, _mm256_castpd_si256(inexact))), ok);
     }
+#endif
     ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)), spu__x8_plain0(z)));
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
 }

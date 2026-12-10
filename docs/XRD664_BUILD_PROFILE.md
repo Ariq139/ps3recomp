@@ -23,6 +23,7 @@ optimizations. The profile remains experimental.
 | PS3RECOMP_XRD664_SSE_FLOAT_COMPARE | OFF | ON (SSE2 TUs only) |
 | PS3RECOMP_XRD664_X86_BYTE_MASKS | OFF | ON (SSE4.1 TUs only) |
 | PS3RECOMP_XRD664_AVX2_FLOAT_MUL | OFF | ON (AVX2 TUs only) |
+| PS3RECOMP_XRD664_AVX2_FMA_PACK | OFF | ON (AVX2 TUs without fast math) |
 | PS3RECOMP_XRD664_LOCK_SHARDS | OFF | ON on Windows |
 | PS3RECOMP_D3D12_FRAME_COUNT | 2 | 3 on Windows |
 
