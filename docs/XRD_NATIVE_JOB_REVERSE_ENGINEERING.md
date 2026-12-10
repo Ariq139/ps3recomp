@@ -250,3 +250,104 @@ by DNS; current-runtime native integration has not run. The production
 registry remains empty, and no new profile activation is claimed.
 PR #63 is independent; its exact arithmetic helpers can be tested
 against the same workload replay in a combined test build.
+
+## Batch 3: descriptor-driven replay, tails and context slots
+
+Both native workload models now accept 1..1024 vertices, rather than only
+counts divisible by four. They handle exact source/destination aliasing
+(in-place) and separate nonoverlapping spans; displaced overlaps still
+decline. This is not a relaxation of any production memory-ownership rule.
+
+Observed short GET size is align16(count * input_stride). A full-chunk
+path still fetches the next full chunk before publishing the current
+chunk, including the unused lookahead at exact multiples. Output is
+NOT rounded up: publish the largest multiple-of-16 prefix, then an
+8-byte remainder if present, then a 4-byte remainder if present.
+The native arithmetic pads the last SIMD batch internally and publishes
+only the real records. Example 20489 count=1: GET 32, PUT 16, PUT 8,
+PUT 4. Example 20483 count=1: GET 32, PUT 16, PUT 8.
+
+The following Context2 +0x24 selector values were exercised in the
+synthetic runner. These are context selector values, not a claim about
+actual worker scheduling or the runtime's current slot assignment.
+
+| Selector | Ordinary GET tag | Ordinary PUT tag |
+|---:|---:|---:|
+| 0 | 3 | 0 |
+| 1 | 12 | 1 |
+| 2 | 21 | 2 |
+| 3 | 0 | 3 |
+
+A new strict adapter, spu_native_xrd_job_plan.h, prepares a native plan
+from an immutable 256-byte job descriptor, fingerprint/size, explicitly
+supplied selector, side-effect-free range predicate and ordinary-memory
+read callback. It models the original cache0/cache1/IO snapshot order,
+validates the full aligned/prefetched input footprint and output span,
+and decodes matrix/palette byte order before synchronous execution.
+The new replay constructs a descriptor and stages the original lift
+from that same descriptor, independently of the native decoder.
+
+The adapter accepts only the replayed descriptor geometry:
+one 256-byte input-list entry, 64-byte first cache, optional 16384-byte
+palette (256 matrices), 24576-byte output region, 8192-byte stack,
+32768-byte scratch, 24/24 or 28/28 format words, and zero in unmodeled
+descriptor/parameter fields. These exact sizes are synthetic-fixture
+constraints, not inferred requirements of every real title job.
+The adapter rejects invalid selectors, unknown fields, malformed
+ranges, unrecognized formats and displaced overlap before workload
+writes. Read-only preparation can decline; once execution starts,
+errors are terminal. Exact image verification remains the external
+registry's responsibility, not the 64-bit fingerprint check alone.
+
+### Reproducible validation
+
+The existing archive replay script now includes the descriptor adapter.
+Clang 17 AVX2 -O1 -ffp-contract=off, unmodified supplied lifts, archived
+November baseline headers (not current master). Fresh script verified
+95 checksums, and each runner checked its raw fingerprint and byte size.
+
+| Image | Cases | Vertices | Stage + lifted (ms) | Prepare + model (ms) |
+|---|---:|---:|---:|---:|
+| 20489 | 2048 | 1037083 | 1012.793 | 820.901 |
+| 20483 | 2048 | 1039697 | 289.400 | 240.069 |
+
+Every case matched the entire synthetic guest arena and ordered
+transfer commands, sizes, addresses and selector-specific tags.
+Half of the cases per image used in-place output. Tail counts and
+near-chunk-boundary counts were included. Both images also passed
+the ASan/UBSan-instrumented harness and native model linked against
+unsanitized lifted objects. Negative preflight checks covered unsupported
+selector, reserved descriptor field, denied range, nonzero unmodeled
+parameter field and 32-byte stride. These are isolated synthetic timings,
+including descriptor preparation and palette decode in the native model.
+Ratios are about 1.23x and 1.21x respectively; not gameplay speedup.
+
+Committed blobs verified against the exact locally tested files:
+- 6e7 job: abee917055969edbf7a8f22302a8cc57d24a9955
+- a96 job: 22cd189ba1742e941b6af8c267b9c3ec3c4d4e4e
+- descriptor adapter: e2dcd028da84631437c0018aae9f4fc417562405
+- harness: 64be74b08503dfabe774a65e91d226a6c9b46050
+- script: bb8183ca0f8a2ace84a5914cc21026ac774b15b4
+
+### Unresolved modes and production gate
+
+A separate 20489 32/32 stride probe with eight distinct input records,
+identity palette and one nonzero weight showed repeated output records
+in pairs. The 28-byte model does not explain that result; do not silently
+replace the behavior or label it a confirmed lifter bug. The source
+contains a rolling shuffle/load path and a special 32-byte chunk-size
+branch, but the actual 32-byte input/output contract remains unknown.
+
+Nonzero parameter word +0x54 enters a different branch. Setting it and
+a synthetic +0x6C EA did not produce a validated secondary-output
+invocation: small values halted in the lifted path (20489 PC 0x5290,
+20483 PC 0x4870). This does not establish the complete flag/EA contract.
+Unknown variants continue to decline. Actual live descriptors,
+staged parameters, palette data and ordered transfer/channel evidence
+are needed to establish which variants occur and how often.
+
+Production registry remains empty; no gameplay bypass, AVX-512 or
+FPS claim. Full current-runtime build remains blocked by clone DNS.
+The native adapter has no live VM/coherence/publication implementation
+and cannot be enabled simply by setting the profile. Prioritize a
+bounded real-job capture/replay path before enabling either image.
