@@ -2,6 +2,7 @@
  * This is deliberately NOT the production scheduler, MFC or SPURS runtime. */
 #include "spu_native_xrd_6e7_job24.h"
 #include "spu_native_xrd_job_plan.h"
+#include "spu_job_capture.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,14 @@ static spu_context ctx;
 static uint8_t guest[1<<18], expected[sizeof guest], binary[SPU_LS_SIZE];
 static size_t bin_size;
 static uint32_t lsa, eah, eal, size, tag, mask;
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+uint64_t spu_workload_fingerprint(const void* data,size_t n)
+{
+    const uint8_t*p=data;uint64_t h=1469598103934665603ULL;
+    while(n--)h=(h^*p++)*1099511628211ULL;
+    return h;
+}
+#endif
 static unsigned dma_n, event, worker_slot;
 static const unsigned get_tags[4]={3,12,21,0};
 static struct { uint32_t cmd, ea, size, tag; } dma[16];
@@ -54,13 +63,14 @@ void spu_drain_call(spu_context*c,uint32_t ret)
 void spu_wrch(spu_context*c,uint32_t ch,u128 v)
 {
     uint32_t x=v._u32[0];
+    SPU_CAP_CHANNEL(c,1,ch,x);
     switch (ch) {
-    case MFC_LSA: lsa=x; break;
-    case MFC_EAH: eah=x; break;
-    case MFC_EAL: eal=x; break;
-    case MFC_Size: size=x; break;
-    case MFC_TagID: tag=x; break;
-    case MFC_WrTagMask: mask=x; break;
+    case MFC_LSA: lsa=c->mfc_lsa=x; break;
+    case MFC_EAH: eah=c->mfc_eah=x; break;
+    case MFC_EAL: eal=c->mfc_eal=x; break;
+    case MFC_Size: size=c->mfc_size=x; break;
+    case MFC_TagID: tag=c->mfc_tag=x; break;
+    case MFC_WrTagMask: mask=c->mfc_tag_mask=x; break;
     case MFC_WrTagUpdate: if (x>2) spu_halt(c); break;
     case MFC_Cmd:
         if (dma_n>=16 || eah || eal>sizeof guest || size>sizeof guest-eal ||
@@ -71,6 +81,8 @@ void spu_wrch(spu_context*c,uint32_t ch,u128 v)
         if (x==0x40) memcpy(c->ls+lsa,guest+eal,size);
         else if (x==0x20) memcpy(guest+eal,c->ls+lsa,size);
         else spu_halt(c);
+        SPU_CAP_TRANSFER(c,x,lsa,eal,size,c->ls+lsa);
+        SPU_CAP_CMD_DONE(c);
         break;
     default: spu_halt(c);
     }
@@ -80,6 +92,7 @@ u128 spu_rdch(spu_context*c,uint32_t ch)
     u128 v={0};
     if (ch==MFC_RdTagStat) v._u32[0]=mask;
     else if (ch!=SPU_RdDec) spu_halt(c);
+    SPU_CAP_CHANNEL(c,2,ch,v._u32[0]);
     return v;
 }
 void p5_job_6E7DE3E6_spu_recomp_register(void);
@@ -250,7 +263,14 @@ int main(int argc,char**argv)
         }
         memcpy(expected,guest,sizeof guest);
         uint64_t start=ns(); stage(image);
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+        /* Test-only capture of the synthetic reference; never title evidence. */
+        const spu_job_abi abi={3,worker_slot,0,0,0x3ff10};
+        SPU_CAP_BEGIN(&ctx,binary,(uint32_t)bin_size,DESC_EA,sizeof descriptor,
+                      0x3fc00,0x3fbc0,worker_slot,&abi);
+#endif
         if (run(image)) return 1;
+        SPU_CAP_END(&ctx,1,1,0,0,0,0);
         ref_ns+=ns()-start;
         event=stage_reads=0; start=ns();
         if(!xrd_native_prepare(&plan,&invocation,worker_slot,replay_range,replay_stage_read,NULL)||
