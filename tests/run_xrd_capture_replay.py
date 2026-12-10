@@ -105,7 +105,7 @@ def self_test_b607(exe, binaries, cc, flags, objects, src, work):
     directory.mkdir()
     env = clean_env()
     env.update(SPU_NATIVE_CAPTURE='1', SPU_NATIVE_CAPTURE_IMAGES='20493',
-               SPU_NATIVE_CAPTURE_LIMIT='32', SPU_NATIVE_CAPTURE_STRIDE='64',
+               SPU_NATIVE_CAPTURE_LIMIT='32', SPU_NATIVE_CAPTURE_STRIDE='63',
                SPU_NATIVE_CAPTURE_DIR=str(directory))
     subprocess.run([str(fixture), str(binaries[B607])], env=env, check=True)
     files = sorted(directory.rglob('*.spcap'))
@@ -119,14 +119,17 @@ def self_test_b607(exe, binaries, cc, flags, objects, src, work):
     initial = HEADER.size + 2048 + 262144
     pos = initial
     put = None
+    metadata = None
     while pos < len(raw):
         k, _, code, _, _, _, _, _, _, n = EVENT.unpack_from(raw, pos)
+        if k == 4 and code == 0x40 and n == 16 and metadata is None:
+            metadata = pos + EVENT.size
         if k == 4 and code == 0x20:
             put = pos + EVENT.size
             break
         pos += EVENT.size + n
-    if put is None:
-        raise AssertionError('no B607 PUT')
+    if put is None or metadata is None:
+        raise AssertionError('missing B607 transfer')
     bad_put = bytearray(raw)
     bad_put[put] ^= 1
     bad_channel = bytearray(raw)
@@ -139,7 +142,11 @@ def self_test_b607(exe, binaries, cc, flags, objects, src, work):
     struct.pack_into('<I', flagged, 8+3*4, 1)
     bad_binary = bytearray(raw)
     bad_binary[HEADER.size+2048] ^= 1
-    cases = [(bad_put, 'mismatch'), (bad_channel, 'mismatch'), (abi, 'native-declined'),
+    # Byte zero of the metadata is unobserved by this reference fixture.
+    # The stricter candidate still declines it, before any native write.
+    nonzero_metadata = bytearray(raw)
+    nonzero_metadata[metadata] = 1
+    cases = [(nonzero_metadata, 'native-declined'), (bad_put, 'mismatch'), (bad_channel, 'mismatch'), (abi, 'native-declined'),
              (alias, 'matched'), (flagged, 'unsupported'), (bad_binary, 'unsupported'),
              (raw[:-1], 'malformed')]
     for i, (data, expected) in enumerate(cases):
@@ -148,7 +155,7 @@ def self_test_b607(exe, binaries, cc, flags, objects, src, work):
         status, detail = replay(exe, binaries, path)
         if status != expected:
             raise AssertionError(f'B607 case {i}: {status} != {expected}: {detail}')
-    print('32 B607 synthetic captures matched; synthetic Release ID alias and 6 negative cases passed')
+    print('32 B607 synthetic captures matched; synthetic Release ID alias and 7 negative cases passed')
 
 
 def self_test(exe, binaries, cc, flags, objects, src, work, only_b607=False):
