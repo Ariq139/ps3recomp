@@ -177,6 +177,11 @@ endif()
 if(PS3RECOMP_XRD664_SSE_ESTIMATES)
     target_compile_definitions(ps3recomp_runtime PUBLIC SPU_SSE_ESTIMATES=1)
 endif()
+if(PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT)
+    # Only AVX2 translation units select the alternate helper. No ISA flag
+    # is forced, including on scalar/ARM builds and dual-ISA variants.
+    target_compile_definitions(ps3recomp_runtime PUBLIC SPU_AVX2_INT_TO_FLOAT=1)
+endif()
 if(WIN32 AND PS3RECOMP_XRD664_LOCK_SHARDS)
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_XRD664_LOCK_SHARDS=1)
 endif()

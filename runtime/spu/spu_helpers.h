@@ -1980,6 +1980,15 @@ SPU__XE_INLINE __m128i spu__xe_cfl(u128 a, int i8, int is_unsigned) {
 }
 SPU__XE_INLINE u128 spu_cflts(u128 a, int i8) { return spu__xe_st(spu__xe_cfl(a, i8, 0)); }
 SPU__XE_INLINE u128 spu_cfltu(u128 a, int i8) { return spu__xe_st(spu__xe_cfl(a, i8, 1)); }
+#if defined(SPU_AVX2_INT_TO_FLOAT) && SPU_AVX2_INT_TO_FLOAT
+#include "spu_avx2_int_to_float.h"
+SPU__XE_INLINE u128 spu_csflt(u128 a, int i8) {
+    return spu__xe_st(spu_avx2_csflt(spu__xe_ld(a), i8));
+}
+SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
+    return spu__xe_st(spu_avx2_cuflt(spu__xe_ld(a), i8));
+}
+#else
 /* csflt/cuflt: |v| as an exact double gives top = its exponent and the next 23 bits truncated;
  * the result exponent is top + i8 - 28 (= top + 127 - (155 - i8)), saturated / flushed. */
 SPU__XE_INLINE __m128i spu__xe_cxflt(__m256d d, __m128i sign, __m128i nz, int i8) {
@@ -2008,6 +2017,7 @@ SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
     const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
     return spu__xe_st(spu__xe_cxflt(d, _mm_setzero_si128(), nz, i8));
 }
+#endif /* SPU_AVX2_INT_TO_FLOAT */
 #elif defined(SPU_SSE_ESTIMATES) && SPU_SSE_ESTIMATES && !defined(SPU_SCALAR_HELPERS) && \
     !defined(__ARM_NEON) && !defined(_M_ARM64EC) && (defined(__SSE2__) || defined(_M_X64))
 #include "spu_sse_estimates.h"

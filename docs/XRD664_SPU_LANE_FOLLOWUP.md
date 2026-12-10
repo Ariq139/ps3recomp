@@ -156,3 +156,65 @@ call sites reviewed in source only. Full Git checkout still fails DNS,
 and native Windows build, OS priority behavior, DMA integration, gameplay
 and measured performance remain unverified. No FPS gain inferred from
 synthetic results.
+
+
+## Follow-up: exact 128-bit AVX2 integer-to-single conversion
+
+The Dec 10 native stack/disassembly report contains AVX shuffles, blends and
+conversions in the hot lifted SPU images. This motivates testing a narrower
+conversion path; it does not establish that CSFLT/CUFLT dominate either image.
+
+`-DPS3RECOMP_XRD664_AVX2_INT_TO_FLOAT=ON` (default OFF, independent of the
+consolidated XRD profile) selects the new helper for existing AVX2 TUs.
+It does not force an ISA or change non-AVX2/scalar/ARM paths. Rebuild the
+native title; no re-lift is needed for ordinary calls to these helpers.
+
+Instead of converting all four original integers to doubles, select either
+the upper 24 bits or the original low-byte value (for a magnitude below
+256). Conversion of that selected value to float is exact regardless of
+MXCSR rounding. Its exponent recovers the highest set bit; a variable
+integer shift of the original unsigned magnitude produces the truncated
+fraction. The signed path uses PABSD's unsigned magnitude, including
+INT_MIN. Constant RI8 scales outside the saturation/underflow boundaries
+allow the compiler to remove the corresponding checks. Exponent 255 remains
+a normal extended-range SPU binade; zero and underflow remain positive
+zero. The previous implementation remains available when the switch is off.
+
+### Isolated validation (Linux, Dec 10)
+
+Clang 17 C17 -O2 -mavx2 -Wall -Wextra -Werror with ASan/UBSan:
+4,726,784 lane comparisons passed against an independent integer reference
+and a copy of the previous double-width AVX2 path. All 256 scales, all four
+MXCSR rounding modes, signed/unsigned extrema, powers of two and adjacent
+values, and randomized magnitudes included. Exact helper and test blobs
+verified. This is an isolated helper test, not a generated-title replay.
+
+Reproducible commands on an AVX2-capable POSIX host:
+
+```sh
+clang -std=c17 -O2 -mavx2 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_spu_avx2_int_to_float.c -o /tmp/test_cxflt
+/tmp/test_cxflt
+clang -std=c17 -O3 -mavx2 tests/bench_spu_avx2_int_to_float.c -o /tmp/bench_cxflt
+/tmp/bench_cxflt
+```
+
+Synthetic microbenchmark on virtualized AMD EPYC 9V74, Clang 17, pinned
+to one logical CPU, 1,024 resident random input vectors, 18,000 passes
+per timed call, scale 155, alternating old/new measurement order across
+seven pairs. Final run medians (ns per four-lane vector, including loop
+and accumulation overhead):
+
+| Helper | Previous | Experimental | Time reduction |
+| --- | ---: | ---: | ---: |
+| CSFLT | 2.326 | 1.719 | 26.1% |
+| CUFLT | 2.416 | 1.522 | 37.0% |
+
+Both implementations produced matching accumulated results. This is a
+host microbenchmark, not a game speedup, and varies with processor,
+compiler, operand distribution, scale, register pressure and surrounding
+code. Full checkout remains unavailable (GitHub DNS resolution failure).
+CMake/production wrapper integration source-reviewed only; no native
+Windows build, differential title replay, image activation or FPS result.
+Run the existing full SPU float-estimate/exact tests with the switch enabled
+and disabled on the target CPU before recommending the experiment for
+normal gameplay.
