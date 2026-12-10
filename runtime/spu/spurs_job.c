@@ -534,7 +534,7 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
      * Retain the registry path for PC-sampling, which enumerates its slots. */
     static SPURS_JOB_TLS int private_mfc_mode;
     if (!private_mfc_mode) {
-        const char* e = getenv("SPU_MFC_PRIVATE_ENGINE");
+        const char* e = ps3_opt_env("SPU_MFC_PRIVATE_ENGINE");
         private_mfc_mode = e && !strcmp(e, "1") && !getenv("SPU_PCSAMPLE") ? 2 : 1;
     }
     mfc_engine private_mfc;
@@ -748,7 +748,7 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
      * Other contexts (including PC-sampled jobs) retain the locked path. */
     static SPURS_JOB_TLS int skip_empty_coh;
     if(!skip_empty_coh){
-        const char* e=getenv("SPU_JOB_SKIP_EMPTY_COH_UNREGISTER");
+        const char* e=ps3_opt_env("SPU_JOB_SKIP_EMPTY_COH_UNREGISTER");
         skip_empty_coh=e&&!strcmp(e,"1")?2:1;
     }
     if(!spu_job_empty_coh_cleanup(skip_empty_coh==2,private_mfc_active,

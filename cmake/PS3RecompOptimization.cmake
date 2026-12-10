@@ -52,17 +52,16 @@ macro(ps3recomp_resolve_runtime_optimizations)
         ps3recomp_optimization_value(PS3RECOMP_SPU_LOCKLINE_SRW OFF)
         ps3recomp_optimization_value(PS3RECOMP_SPU_LOCKLINE_DEFER_CLOCK "${PS3RECOMP_OPTIMIZE}")
     endif()
-    # Separate native SIMD experiment; do not inherit the XRD profile
-    # until title-level activation/replay and A/B measurements exist.
-    ps3recomp_optimization_value(PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT OFF)
-    ps3recomp_optimization_value(PS3RECOMP_XRD664_SSE_FLOAT_COMPARE OFF)
     # This is compiled when the SDK supports it, but still gated at runtime.
     ps3recomp_optimization_value(PS3RECOMP_D3D12_GPU_UPLOAD ON)
     foreach(_ps3_feature IN ITEMS
             PS3RECOMP_XRD664_WIDE_VMX
             PS3RECOMP_XRD664_SPU_HALFWORD
             PS3RECOMP_XRD664_SMALL_DMA
-            PS3RECOMP_XRD664_SSE_ESTIMATES)
+            PS3RECOMP_XRD664_SSE_ESTIMATES
+            PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT
+            PS3RECOMP_XRD664_SSE_FLOAT_COMPARE
+            PS3RECOMP_XRD664_X86_BYTE_MASKS)
         ps3recomp_optimization_value(${_ps3_feature} "${PS3RECOMP_XRD_OPTIMIZE}")
     endforeach()
     if(WIN32)

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #ifdef _WIN32
+#include "../../include/ps3emu/ps3_opt_env.h"
 #include <windows.h>
 static DWORD s_job_context_key = FLS_OUT_OF_INDEXES;
 static INIT_ONCE s_job_context_once = INIT_ONCE_STATIC_INIT;
@@ -19,7 +20,7 @@ static int job_context_watch_enabled(void)
  static int mode=-1;
  int on=__atomic_load_n(&mode,__ATOMIC_ACQUIRE);
  if(on<0) {
-  const char* e=getenv("SPU_JOB_RESET_WRITE_WATCH");
+  const char* e=ps3_opt_env("SPU_JOB_RESET_WRITE_WATCH");
   on=e && !strcmp(e,"1");
   __atomic_store_n(&mode,on,__ATOMIC_RELEASE);
  }

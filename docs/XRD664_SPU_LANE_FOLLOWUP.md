@@ -300,3 +300,98 @@ lifter/title integration, same-scene image activation, audio or FPS
 benchmark. Per-image timing is still needed to determine the frame
 impact of these experiments. Do not infer a title speedup from helper
 benchmarks.
+
+
+## Follow-up: consolidated flags and byte-mask tables (Dec 10)
+
+The XRD profile now includes the previously independent CSFLT/CUFLT and
+float comparison experiments plus the new variable-count byte-mask
+experiment. The earlier individual activation instructions remain valid
+as overrides; their default-OFF statements apply to an XRD-OFF build.
+See [XRD build profile](XRD664_BUILD_PROFILE.md) for exact build/runtime/
+generation precedence and independent switches. Nine runtime lane defaults
+include the direct prerequisites for header recycling, lazy priority
+donation, empty private coherence teardown and the existing Windows
+write-watch reset. No worker-count, dependency-scheduler, renderer,
+diagnostic or title-loop switch is implicitly selected.
+
+### Archive evidence (not a dynamic profile)
+
+User-supplied XRD664-SPU-images-and-lifts-20261210.zip: verified all 95
+listed SHA-256 checksums, 23 registered job lifts and 17 present raw job
+images. All 17 raw lengths and legacy FNV-1a fingerprints match their
+manifest entries. Six raw images are absent; the 23 lifts are existing
+source, not newly generated or replayed. No archive files are committed.
+
+Counted direct spu_* helper calls in the 23 job C lifts (excludes the
+separate ELF lift). 15,855 SHUFB calls, 3,285 with identical source
+registers; the existing dynamic SHUFB path is retained. The six variable
+quadword byte operations below account for 9,492 static call sites:
+
+| Image | ROTQBY | ROTQBYBI | SHLQBY | SHLQBYBI | ROTQMBY | ROTQMBYBI | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20483 / 6E7DE3E6FC4F280F | 99 | 0 | 83 | 0 | 192 | 0 | 374 |
+| 20489 / A96F7BFCEB376D57 | 101 | 0 | 84 | 0 | 194 | 0 | 379 |
+| All 23 job lifts | 6840 | 2 | 817 | 0 | 1833 | 0 | 9492 |
+
+The earlier passive stacks attribute execution to the 0x40 functions
+of both images and 0x910 of 20489. The archive's matching named functions
+contain 135, 104 and 4 of these call sites respectively. The prior
+running executable was a dirty local build; matching image fingerprints
+and function names do not establish identical emitted native code or
+that these operations account for any measured fraction of execution.
+
+### Implementation and validation
+
+The new SPU_X86_BYTE_MASKS implementation (individual CMake override
+PS3RECOMP_XRD664_X86_BYTE_MASKS) predecodes the 16 rotate and 32 left/right
+shift counts into 1,280 bytes of read-only shuffle controls, potentially
+duplicated across translation units. Each register-count operation uses
+one indexed mask load and PSHUFB rather than broadcast, adjust, clamp,
+endian conversion and shuffle. Zero padding, count masking, BI forms
+and unsigned negated count semantics are preserved. The existing immediate
+helpers and scalar/ARM paths are unchanged. No ISA flag is forced and
+no re-lift is required for these six helpers. The data-load dependency and
+table cache footprint may offset the improvement on other CPUs or in
+different surrounding code.
+
+Linux Clang 17 C17 -O2 with ASan/UBSan, SSE4.1-only and AVX2 builds:
+2,240,000 vector comparisons (35,840,000 output bytes) passed per build
+against both the copied previous SIMD mask calculation and an independent
+scalar byte-index reference. Every effective count, random high bits and
+the BI/negated count mappings tested. Production wrapper integration is
+source-reviewed, not full-title-compiled.
+
+Pinned virtual AMD EPYC 9V74 logical CPU 0, Clang 17 -O3 -mavx2,
+1,024 resident random vectors and counts, 15,000 passes per timed call,
+seven alternating-order pairs; median ns/vector including accumulation
+and loop overhead:
+
+| Operation | Previous | New | Time reduction |
+| --- | ---: | ---: | ---: |
+| Rotate | 0.463 | 0.431 | 6.9% |
+| Left shift | 0.809 | 0.406 | 49.8% |
+| Right shift | 0.945 | 0.458 | 51.5% |
+
+Reproduce on a suitable x86 host:
+```sh
+clang -std=c17 -O2 -msse4.1 -mno-avx -UNDEBUG -fsanitize=address,undefined tests/test_spu_x86_byte_masks.c -o /tmp/test_masks
+/tmp/test_masks
+clang -O3 -mavx2 tests/bench_spu_x86_byte_masks.c -o /tmp/bench_masks
+/tmp/bench_masks
+python tools/test_spu_xrd_flags.py
+python tools/test_xrd_lane_cmake.py
+```
+
+The exact runtime resolver and CMake policy base hashes were checked before
+editing. New runtime policy fixture passed under ASan/UBSan with the
+compiled XRD macro at both 0 and 1; 100 generation precedence combinations
+and diagnostic isolation passed; real CMake configure/reconfigure fixture
+passed six configurations (profile, legacy, override, removal and
+disable). Exact tested helper/policy/fixture blobs checked. CMake target
+wiring, runtime call sites, lifter and fresh pipeline provenance changes
+are source-reviewed only. Git ls-remote again fails DNS, preventing a
+full checkout. No Windows build, combined runtime integration tests,
+actual re-lift, title replay, or matched gameplay benchmark performed.
+The combined XRD profile is still opt-in and needs target validation.
+No FPS gain inferred from static call counts or synthetic timing.

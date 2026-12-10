@@ -692,7 +692,7 @@ static int jq_recycle_enabled(void)
     static atomic_int cached;
     int value = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!value) {
-        const char* e = getenv("SPURS_JQ_ALLOC_RECYCLE");
+        const char* e = ps3_opt_env("SPURS_JQ_ALLOC_RECYCLE");
         value = e && !strcmp(e, "1") ? 2 : 1;
         atomic_store_explicit(&cached, value, memory_order_relaxed);
     }

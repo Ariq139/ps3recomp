@@ -96,6 +96,31 @@ static inline int ps3_opt_mask(enum ps3_opt_kind kind, const char* value)
     return -1;
 }
 
+/* PR #63 lane housekeeping and its direct prerequisites only. Do not
+ * implicitly select worker counts, dependency scheduling, renderer modes,
+ * title-specific loops or diagnostics. Existing explicit group values win. */
+static const char* const ps3_opt_xrd_lane[] = {
+    "SPURS_JQ_SHARE_IMAGES", "SPURS_JQ_ALLOC_RECYCLE",
+    "SPURS_JQ_WORKER_MAILBOX", "SPURS_JQ_HEADER_MAILBOX",
+    "SPURS_JQ_WAIT_BOOST", "SPURS_JQ_LAZY_BOOST",
+    "SPU_MFC_PRIVATE_ENGINE", "SPU_JOB_SKIP_EMPTY_COH_UNREGISTER",
+    "SPU_JOB_RESET_WRITE_WATCH",
+};
+static inline const char* ps3_opt_xrd_lane_value(const char* name,
+                                                const char* (*lookup)(const char*))
+{
+    for (size_t i = 0; i < sizeof(ps3_opt_xrd_lane) / sizeof(ps3_opt_xrd_lane[0]); ++i) {
+        if (strcmp(name, ps3_opt_xrd_lane[i])) continue;
+        const char* group = lookup("PS3RECOMP_XRD_OPTIMIZE");
+#if defined(PS3RECOMP_XRD_OPTIMIZE) && PS3RECOMP_XRD_OPTIMIZE
+        if (!group) group = "1";
+#endif
+        int mode = ps3_opt_mask(PS3_OPT_BOOL, group);
+        return mode < 0 ? NULL : mode ? "1" : "0";
+    }
+    return NULL;
+}
+
 static inline const char* ps3_opt_resolve(const char* name,
                                            const char* (*lookup)(const char*))
 {
@@ -104,11 +129,13 @@ static inline const char* ps3_opt_resolve(const char* name,
     for (size_t i = 0; i < sizeof(ps3_opt_rules) / sizeof(ps3_opt_rules[0]); ++i) {
         const ps3_opt_rule* rule = &ps3_opt_rules[i];
         if (strcmp(rule->legacy, name)) continue;
-        const int mask = ps3_opt_mask(rule->kind, lookup(rule->group));
+        const char* group = lookup(rule->group);
+        if (!group) break; /* absent specific group: allow XRD fallback */
+        const int mask = ps3_opt_mask(rule->kind, group);
         if (mask < 0) return NULL;
         return ((unsigned)mask & rule->bit) ? "1" : "0";
     }
-    return NULL;
+    return ps3_opt_xrd_lane_value(name, lookup);
 }
 
 static inline const char* ps3_opt_getenv(const char* name) { return getenv(name); }

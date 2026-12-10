@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 from spu_elf import fnv1a64, scan_spu_candidates
+from spu_xrd_flags import XRD_REGION_FLAGS, xrd_region_enabled
 
 
 def sha256(buf):
@@ -91,7 +92,8 @@ def build_programs(args, registry_writer):
         # Hash every tool contributing to generation; fresh execution means changed
         # source/options/input can never validate an old registration implicitly.
         tool_names = ['spu_program_pipeline.py', 'build_spu_workloads.py', 'spu_elf.py',
-                      'find_spu_functions.py', 'spu_disasm.py']
+                      'find_spu_functions.py', 'spu_disasm.py', 'spu_xrd_flags.py',
+                      'register_regions.py', 'spu_cfg_entry_loads.py']
         tool_paths = [Path(__file__).with_name(n) for n in tool_names] + [Path(args.lifter).resolve()]
         handled = json.loads(Path(args.handled).read_text()) if getattr(args, 'handled', None) else {}
         pinned_ids = json.loads(Path(args.image_ids).read_text()) if getattr(args, 'image_ids', None) else None
@@ -104,7 +106,9 @@ def build_programs(args, registry_writer):
         report['provenance'] = dict(tools={str(p): sha256(p.read_bytes()) for p in tool_paths},
                                     python=sys.version, options=dict(register_fn=args.register_fn, constructor=args.constructor,
                                                  extra_funcs=args.extra_funcs, allow_partial=args.allow_partial,
-                                                 handled=handled, image_ids=pinned_ids))
+                                                 handled=handled, image_ids=pinned_ids,
+                                                 xrd_register_regions={n: xrd_region_enabled(n)
+                                                                       for n in sorted(XRD_REGION_FLAGS)}))
         unique = {}
         blobs = {}
         layouts = {}

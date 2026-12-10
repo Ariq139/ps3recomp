@@ -88,6 +88,9 @@ static inline uint8x16_t spu__iota(void) {
     !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 #define SPU_X86 1
 #include <immintrin.h>
+#if defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
+#include "spu_x86_byte_masks.h"
+#endif
 #define SPU__XI static inline __attribute__((always_inline))
 SPU__XI __m128i spu__xl(u128 a) { __m128i v; memcpy(&v, &a, 16); return v; }
 SPU__XI u128 spu__xs(__m128i v) { u128 r; memcpy(&r, &v, 16); return r; }
@@ -1759,7 +1762,11 @@ static inline u128 spu_shlqby(u128 a, u128 b) {
 }
 #elif SPU_X86
 static inline u128 spu_shlqby(u128 a, u128 b) {
+#if defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
+    return spu__xs(spu_bm_shift_left(spu__xl(a), b._u32[0]));
+#else
     return spu__xperm(a, spu__xshl((int)(b._u32[0] & 0x1F)));
+#endif
 }
 #else
 static inline u128 spu_shlqby(u128 a, u128 b) { return spu_shlqby_ref(a, b); }
@@ -1771,7 +1778,11 @@ static inline u128 spu_rotqby(u128 a, u128 b) {
 }
 #elif SPU_X86
 static inline u128 spu_rotqby(u128 a, u128 b) {
+#if defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
+    return spu__xs(spu_bm_rotate(spu__xl(a), b._u32[0]));
+#else
     return spu__xperm(a, spu__xrot((int)b._u32[0]));
+#endif
 }
 #else
 static inline u128 spu_rotqby(u128 a, u128 b) { return spu_rotqby_ref(a, b); }
@@ -1783,7 +1794,11 @@ static inline u128 spu_shlqbybi(u128 a, u128 b) {
 }
 #elif SPU_X86
 static inline u128 spu_shlqbybi(u128 a, u128 b) {
+#if defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
+    return spu__xs(spu_bm_shift_left(spu__xl(a), b._u32[0] >> 3));
+#else
     return spu__xperm(a, spu__xshl((int)((b._u32[0] >> 3) & 0x1F)));
+#endif
 }
 #else
 static inline u128 spu_shlqbybi(u128 a, u128 b) { return spu_shlqbybi_ref(a, b); }
@@ -1795,7 +1810,11 @@ static inline u128 spu_rotqbybi(u128 a, u128 b) {
 }
 #elif SPU_X86
 static inline u128 spu_rotqbybi(u128 a, u128 b) {
+#if defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
+    return spu__xs(spu_bm_rotate(spu__xl(a), b._u32[0] >> 3));
+#else
     return spu__xperm(a, spu__xrot((int)(b._u32[0] >> 3)));
+#endif
 }
 #else
 static inline u128 spu_rotqbybi(u128 a, u128 b) { return spu_rotqbybi_ref(a, b); }
@@ -2234,7 +2253,11 @@ static inline u128 spu_rotqmby(u128 a, u128 b) {
 }
 #elif SPU_X86
 static inline u128 spu_rotqmby(u128 a, u128 b) {
+#if defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
+    return spu__xs(spu_bm_shift_right(spu__xl(a), 0u - b._u32[0]));
+#else
     return spu__xperm(a, spu__xshr((0 - (int)b._u32[0]) & 0x1F));
+#endif
 }
 #else
 static inline u128 spu_rotqmby(u128 a, u128 b) { return spu_rotqmby_ref(a, b); }
@@ -2246,7 +2269,11 @@ static inline u128 spu_rotqmbybi(u128 a, u128 b) {
 }
 #elif SPU_X86
 static inline u128 spu_rotqmbybi(u128 a, u128 b) {
+#if defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
+    return spu__xs(spu_bm_shift_right(spu__xl(a), 0u - (b._u32[0] >> 3)));
+#else
     return spu__xperm(a, spu__xshr((0 - ((int)b._u32[0] >> 3)) & 0x1F));
+#endif
 }
 #else
 static inline u128 spu_rotqmbybi(u128 a, u128 b) { return spu_rotqmbybi_ref(a, b); }
