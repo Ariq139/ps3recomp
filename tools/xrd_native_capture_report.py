@@ -88,7 +88,7 @@ def variant(h, ls):
             (len(d), be32(d, 0x14), be32(d, 0x18),
              int.from_bytes(d[0x0a:0x0c], 'big'), be32(d, 0x24)))
     fp = h['fp_lo'] | h['fp_hi'] << 32
-    if fp in (0xA96F7BFCEB376D57, 0x6E7DE3E6FC4F280F) and io+0x70 <= len(ls) and be32(d, 0x14) >= 0x70:
+    if fp in (0xA96F7BFCEB376D57, 0x6E7DE3E6FC4F280F, 0x3459B0866D6A73E2) and io+0x70 <= len(ls) and be32(d, 0x14) >= 0x70:
         desc += (' selector=%d count=%d words54/60/64=%08X/%08X/%08X' %
                  (be32(ls, c+0x24), be32(ls, io+0x5c), be32(ls, io+0x54),
                   be32(ls, io+0x60), be32(ls, io+0x64)))
