@@ -445,3 +445,91 @@ The registry still has zero active native replacements. Other strides,
 secondary output, live synchronization and per-job CPU costs remain
 unverified. The next independent high-cost image is 103
 (11C79FF8C1948A26); the 20484 native model does not apply to that image.
+
+## Batch 7: image 103 / release image 152 (11C79FF8C1948A26)
+
+The archive registration table identifies this 55,824-byte fingerprint as
+the deferred graphics worker, also registered as image 152 in Release.
+Its ABI is Context2 without the kernel-context overlay, context tag 0,
+fixed manager table 0x3FB80, entry slot 0x3FB84, service entry 0x3FF10.
+This differs from the three previously recovered vertex-job ABIs. Image
+IDs alone are not sufficient identity.
+
+The December 1 trace ranked image 103 second by summed SPU run-phase
+wall time (560.026 ms, 3310 records). That is historical overlapping
+wall time, not exclusive CPU cost or a current critical-path measurement.
+The supplied lift has 854 generated function bodies, 107 static MFC
+command writes, 156 static tag-status reads, and 68 decrementer reads.
+These are source counts, not executed frequencies. Entry at 0 jumps to
+0xC970, calls initialization at 0xCA00, then dispatches through 0xC1B8
+and finishes via 0xC9C0. The graphics computation and command modes
+are not equivalent to the packed-vertex models.
+
+### Narrow recovered flag-publication mode
+
+The synthetic reference reaches the 0xC340/0xC390 path with a 256-byte
+descriptor, two consecutive staged IO entries of 192 and 64 bytes,
+8192-byte stack, no cache, scratch or separate output region, and
+fixed manager interface. The first block has word +0x14 equal to 1
+and an odd flag word at +0xBC; all other bytes are zero. The second
+block contains an aligned 32-bit guest base EA at +0x00, with all
+remaining bytes zero. These are deliberately restricted fixture
+conditions, not a claim about the full graphics descriptor.
+
+The lifted path clears bit zero of the flag, then performs exactly
+one ordinary four-byte PUT of that big-endian word to base EA + 188,
+with the Context2 tag. It completes at the job return sentinel.
+The purpose of the flag in the actual title protocol is not yet
+established. The new replay-only model calculates that output
+directly and rejects every unmodeled field, incompatible ABI, invalid
+tag, and out-of-range or wrapping destination. It uses an already
+captured LS snapshot for validation; it is not a live VM dispatch
+implementation.
+
+The other branches remain open, including the 1104-byte PUT at
+0xC2F4 onward, the data-dependent path at 0xC448, the tracing-related
+manager initialization/finalization paths, and the graphics math and
+command construction they reach. No assumption is made that the
+flag-publication branch represents the performance bottleneck.
+
+### Tests
+
+All 95 archive checksums verified. The 103 lift was compiled unchanged
+with Clang AVX2 -O0 -ffp-contract=off for this batch. The three older
+unmodified lift objects were reused at their prior -O1 settings.
+The new fixture, candidate and replay were built at -O1 with the
+archived November baseline headers, and instrumented with ASan/UBSan.
+No end-to-end fresh four-image script build was run in this environment;
+the same regression logic ran with those compiled lift objects.
+
+- 1024 deterministic flag-publication cases matched the complete
+  synthetic guest arena and exact command, EA, size and tag; all 32
+  DMA tag values were exercised. This does not establish that all 32
+  values occur in the live title.
+- Four decline checks per case (invalid tag, unexpected first-block
+  field, unexpected second-block field, destination wrap) passed.
+- The three previous vertex workloads still pass all 6144 cases /
+  3,136,002 vertices. The 1024 flag cases are separate; they are
+  not additional vertices.
+- 128 synthetic capture round trips matched, including 32 for 103.
+  Replacing the diagnostic image ID with 152 while retaining the
+  identical fingerprint passed. Seven negative replay classifications
+  passed, including an invalid captured graphics ABI tag. The runner
+  now attempts the original lift for supported 103/152 recordings,
+  and declines native execution if the narrow flag shape does not
+  match. Unsupported channel paths can still fail reference replay.
+
+Exact tested/committed blobs:
+- ack model 6c7e46249ae0a7d9d410af081ccc9b1c8e52478e
+- fixture c764bed4a09eed67d193b52689032ed7a204bc9d
+- replay 4a665a8c6b818c07e4544a582a131e5ff77197eb
+- replay script 265b6ebf2476175e29ac3cd5cc150707af50540a
+- differential script d17647aa6f7bdd4696e9fa36b028f6764fa95ada
+
+There is no timing claim for the narrow mode, and no new live-job
+replacement or FPS claim. The production registry remains empty.
+The next evidence required for the deferred graphics worker is actual
+103/152 captures with full staged descriptors and ordered DMA payloads.
+The capture instructions include both registration IDs. Image 20493
+( B60721C9C1AA64F2 ) and 20482 ( C2810FE1F32B0D47 ) remain other high-cost
+targets; their native algorithms have not been validated in this batch.
