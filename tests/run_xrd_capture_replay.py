@@ -16,7 +16,8 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from xrd_native_capture_report import load, HEADER, EVENT
 
 IMAGES = {0xA96F7BFCEB376D57: (20489, 29408), 0x6E7DE3E6FC4F280F: (20483, 26592),
-          0x3459B0866D6A73E2: (20484, 26592)}
+          0x3459B0866D6A73E2: (20484, 26592),
+          0x11C79FF8C1948A26: (103, 55824)}
 LABELS = {0: 'matched', 1: 'mismatch', 2: 'malformed', 3: 'native-declined', 4: 'unsupported'}
 
 
@@ -39,7 +40,7 @@ def build(archive, headers, work, sanitize):
     for name in ('spu_native_job_registry.h', 'spu_native_xrd_6e7_vertex.h',
                  'spu_native_xrd_6e7_job24.h', 'spu_native_xrd_a96_vertex.h',
                  'spu_native_xrd_a96_job28.h', 'spu_native_xrd_job_plan.h',
-                 'spu_job_capture.h', 'spu_job_capture.c'):
+                 'spu_job_capture.h', 'spu_job_capture.c', 'spu_native_xrd_11c_ack.h'):
         shutil.copyfile(ROOT / 'runtime/spu' / name, src / name)
     shutil.copyfile(headers / 'include/ps3emu/ps3_env_once.h', inc / 'ps3_env_once.h')
     cc = os.environ.get('CC', 'clang')
@@ -92,18 +93,18 @@ def self_test(exe, binaries, cc, flags, objects, src, work):
     directory = work / 'synthetic'
     directory.mkdir()
     env = clean_env()
-    env.update(SPU_NATIVE_CAPTURE='1', SPU_NATIVE_CAPTURE_IMAGES='20489,20483,20484',
+    env.update(SPU_NATIVE_CAPTURE='1', SPU_NATIVE_CAPTURE_IMAGES='20489,20483,20484,103',
                SPU_NATIVE_CAPTURE_LIMIT='32', SPU_NATIVE_CAPTURE_STRIDE='1', SPU_NATIVE_CAPTURE_DIR=str(directory))
     for fp, (image, _) in IMAGES.items():
         subprocess.run([str(fixture), str(binaries[fp]), str(image)], env=env, check=True)
     files = sorted(directory.rglob('*.spcap'))
-    if len(files) != 96:
-        raise AssertionError(f'expected 96 synthetic captures, got {len(files)}')
+    if len(files) != 128:
+        raise AssertionError(f'expected 128 synthetic captures, got {len(files)}')
     for p in files:
         status, detail = replay(exe, binaries, p)
         if status != 'matched':
             raise AssertionError(f'{p.name}: {status}: {detail}')
-    raw = bytearray(files[0].read_bytes())
+    raw = bytearray(next(p for p in files if p.name.startswith("job-20489-")).read_bytes())
     initial = HEADER.size + 2048 + 262144
     put = None
     pos = initial
@@ -133,7 +134,21 @@ def self_test(exe, binaries, cc, flags, objects, src, work):
         actual, detail = replay(exe, binaries, path)
         if actual != expected:
             raise AssertionError(f'negative {i}: {actual} != {expected}: {detail}')
-    print('96 synthetic captures matched both reference and native; 6 negative cases classified correctly')
+    # Registration IDs can differ between Debug and Release. Identity is fp/size.
+    graphics = bytearray(next(p for p in files if p.name.startswith('job-00103-')).read_bytes())
+    struct.pack_into('<I', graphics, 8+4*4, 152)
+    alias = work / 'release-alias.spcap'
+    alias.write_bytes(graphics)
+    status, detail = replay(exe, binaries, alias)
+    if status != 'matched':
+        raise AssertionError(f'release image 152 alias: {status}: {detail}')
+    # Change only the captured ABI tag, not the reference LS/channel data.
+    struct.pack_into('<I', graphics, 8+14*4, 32)
+    alias.write_bytes(graphics)
+    status, detail = replay(exe, binaries, alias)
+    if status != 'native-declined':
+        raise AssertionError(f'graphics ABI guard: {status}: {detail}')
+    print('128 synthetic captures matched; release-ID alias passed; 7 negative cases classified correctly')
 
 
 def main():
