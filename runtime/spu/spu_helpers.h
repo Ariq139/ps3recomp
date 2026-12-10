@@ -1451,6 +1451,17 @@ SPU__SF_V2(spu_fcmeq_ref, spu__sf_mag(x) == spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 SPU__SF_V2(spu_fcmgt_ref, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 #if (defined(__SSE2__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
 #include <emmintrin.h>
+#if defined(SPU_SSE_FAST_FLOAT_COMPARE) && SPU_SSE_FAST_FLOAT_COMPARE
+#include "spu_sse_float_compare.h"
+#define SPU__SSE_CMP_FAST(name, impl) static inline u128 name(u128 a, u128 b) { \
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16); \
+    const __m128i r = impl(A, B); u128 out; memcpy(&out, &r, 16); return out; }
+SPU__SSE_CMP_FAST(spu_fceq, spu_sse_fceq)
+SPU__SSE_CMP_FAST(spu_fcgt, spu_sse_fcgt)
+SPU__SSE_CMP_FAST(spu_fcmeq, spu_sse_fcmeq)
+SPU__SSE_CMP_FAST(spu_fcmgt, spu_sse_fcmgt)
+#undef SPU__SSE_CMP_FAST
+#else
 /* SSE2 forms (tests/test_spu_helpers.c checks them against the _ref loops,
  * which compilers leave scalar and branchy). A magnitude is at most
  * 0x7FFFFFFF and its negation fits too, so the keys compare as int32. */
@@ -1471,6 +1482,7 @@ SPU__SSE_CMP(spu_fcgt,  _mm_cmpgt_epi32, spu__sse_key)
 SPU__SSE_CMP(spu_fcmeq, _mm_cmpeq_epi32, spu__sse_mag)
 SPU__SSE_CMP(spu_fcmgt, _mm_cmpgt_epi32, spu__sse_mag)
 #undef SPU__SSE_CMP
+#endif /* SPU_SSE_FAST_FLOAT_COMPARE */
 #else
 static inline u128 spu_fceq(u128 a, u128 b)  { return spu_fceq_ref(a, b); }
 static inline u128 spu_fcgt(u128 a, u128 b)  { return spu_fcgt_ref(a, b); }

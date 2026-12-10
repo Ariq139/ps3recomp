@@ -218,3 +218,85 @@ Windows build, differential title replay, image activation or FPS result.
 Run the existing full SPU float-estimate/exact tests with the switch enabled
 and disabled on the target CPU before recommending the experiment for
 normal gameplay.
+
+
+## Follow-up: extended straight-line GPR regions and SSE2 comparisons
+
+Both experiments default off and are independent.
+
+- Build-time `-DPS3RECOMP_XRD664_SSE_FLOAT_COMPARE=ON` uses a narrower
+  integer SIMD implementation for FCEQ, FCGT, FCMEQ and FCMGT in existing
+  SSE2-capable non-scalar translation units. No ISA flag is forced.
+  Rebuild; no re-lift is required for ordinary helper calls. A magnitude
+  comparison with 0x007fffff identifies every exponent-zero encoding.
+  Equality compares canonicalized original bits (or magnitudes);
+  signed ordering complements the magnitude bits only on negative
+  operands, keeping their sign. This preserves all comparison masks,
+  including exponent 255 as a normal extended-range value. No host
+  floating arithmetic or rounding-state changes.
+- Generation-time `PS3RECOMP_SPU_EXTRA_REGIONS=1` with
+  `PS3RECOMP_PROMOTE_SPU_GPRS=1` (or existing float-region promotion)
+  admits 18 further exact by-value helpers into the straight-line pass:
+  dynamic SHUFB, immediate compares, selected word/halfword/quad shifts
+  and rotates, and the four bitwise SPU single comparisons. The original
+  decoded provenance, exact helper name, operand spelling and register
+  bounds remain required. Re-lift using a clean generated output.
+  PC discontinuities now materialize locals in the extended mode,
+  even without an emitted label. All written GPRs are still committed.
+  Specialized constant/guarded SHUFB macros, conversion instructions
+  (including forms that may halt), context/memory/channel/trace effects
+  and unknown text remain barriers. Closed CFG, leaf inlining, LS
+  forwarding and MFC passes retain their previous whitelists. This may
+  expose more native register reuse and common shuffle-mask decoding
+  to the compiler; the dynamic SHUFB helper itself is not replaced.
+  There is no measured whole-image register-promotion speedup.
+
+### Validation (Linux, December 10)
+
+- Clang 17 C17 -O2 -Wall -Wextra -Werror -UNDEBUG with ASan/UBSan:
+  tests/test_spu_sse_float_compare.c passed 7,394,304 lane comparisons
+  per build (SSE2-only `-msse2 -mno-avx`, and `-mavx2`).
+  Compared all four operations with an independent scalar reference and
+  copies of the previous SIMD operations. Exhausted pairs of sign and
+  exponent values with selected fraction patterns, plus 200,000 mixed
+  randomized vectors. Not exhaustive over all fraction pairs.
+- Existing tools/test_register_regions.py and both
+  tools/test_spu_cfg_entry_loads.py unittests passed. Two new
+  tools/test_spu_extra_regions.py tests passed, including 20,000
+  randomized register-dataflow sequences with aliases, variable region
+  length and gaps. Abstract pure functions test substitution and
+  materialization, not individual instruction semantics. New shape tests
+  cover dynamic shuffle/compare chains and rejected barrier cases.
+- Exact tested helper, generator pass, fixtures and benchmark blob hashes
+  verified. Production wrapper, CMake test registration and lifter
+  integration are source-reviewed only. No actual generated-image replay.
+
+Synthetic microbenchmark (virtualized AMD EPYC 9V74, pinned logical
+CPU 0, Clang 17 -O3 -mavx2, 1,024 resident vector pairs, 12,000 passes
+per timed call, seven alternating-order pairs). Inputs include equal,
+opposite-sign and independent random lanes. Medians in ns per four-lane
+comparison, including loop/accumulation overhead:
+
+| Operation | Previous | Experimental | Time reduction |
+| --- | ---: | ---: | ---: |
+| FCEQ | 1.198 | 0.585 | 51.2% |
+| FCGT | 1.221 | 1.084 | 11.2% |
+| FCMEQ | 0.746 | 0.580 | 22.3% |
+| FCMGT | 0.813 | 0.568 | 30.1% |
+
+All benchmark accumulators matched; individual timing pairs vary with
+host scheduling. Reproduce on the target CPU using:
+
+```sh
+clang -std=c17 -O2 -msse2 -mno-avx -UNDEBUG -fsanitize=address,undefined tests/test_spu_sse_float_compare.c -o /tmp/test_cmp
+/tmp/test_cmp
+clang -std=c17 -O3 -mavx2 -UNDEBUG tests/bench_spu_sse_float_compare.c -o /tmp/bench_cmp
+/tmp/bench_cmp
+python tools/test_spu_extra_regions.py
+```
+
+Full checkout still fails GitHub DNS. No Windows build, CTest campaign,
+lifter/title integration, same-scene image activation, audio or FPS
+benchmark. Per-image timing is still needed to determine the frame
+impact of these experiments. Do not infer a title speedup from helper
+benchmarks.

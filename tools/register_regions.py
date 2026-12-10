@@ -26,6 +26,17 @@ _SPU_PURE = frozenset("spu_" + n for n in (
 # Preserve statement order and materialize at all existing barriers.
 _SPU_FLOAT_PURE = frozenset("spu_" + n for n in ("fa","fs","fm","fma","fms","fnms"))
 SPU_FLOAT_GPR = frozenset(n[4:] for n in _SPU_FLOAT_PURE)
+# Optional straight-line extension. These by-value helpers do not touch
+# guest context, memory, channels or host FP status. Float comparisons use
+# integer bit patterns even for SPU exponent-255 values. Do not admit
+# conversion instructions (some emitted forms can halt) or synthesized
+# SHUFB macros. The latter keep the original materialization boundary.
+SPU_EXTRA_GPR = frozenset((
+    "shufb", "ceqi", "cgti", "clgti", "shli", "shlhi", "roti", "rothi",
+    "rotmi", "rotmhi", "shlqbyi", "rotqbyi", "shlqbii", "rotqbii",
+    "fceq", "fcgt", "fcmeq", "fcmgt",
+))
+_SPU_EXTRA_PURE = frozenset("spu_" + n for n in SPU_EXTRA_GPR)
 
 
 # Instruction-effect declarations: only non-record, non-OE PPU integer
@@ -58,7 +69,7 @@ class PureGprLine(str):
         return str(self), self.arch, self.guest_pc, self.mnemonic
 
 
-def _candidate(line, arch, float_regions=False):
+def _candidate(line, arch, float_regions=False, extra_spu=False):
     m = _ASSIGN.fullmatch(line)
     if not m:
         return None
@@ -83,7 +94,13 @@ def _candidate(line, arch, float_regions=False):
             return None
     else:
         call = _SPU_CALL.fullmatch(rhs)
-        if not call or call[1] not in (_SPU_PURE | (_SPU_FLOAT_PURE if float_regions else frozenset())):
+        allowed = (_SPU_PURE | (_SPU_FLOAT_PURE if float_regions else frozenset())
+                   | (_SPU_EXTRA_PURE if extra_spu else frozenset()))
+        if not call or call[1] not in allowed:
+            return None
+        if call[1] in _SPU_EXTRA_PURE and not (
+                isinstance(line, PureGprLine) and line.arch == "spu"
+                and call[1] == "spu_" + line.mnemonic):
             return None
         args = [a.strip() for a in call[2].split(",")]
         if not all(_REG.fullmatch(a) or _INT.fullmatch(a) for a in args):
@@ -91,7 +108,7 @@ def _candidate(line, arch, float_regions=False):
     return dest, rhs
 
 
-def promote_register_regions(lines, arch, *, float_regions=False, max_run=8):
+def promote_register_regions(lines, arch, *, float_regions=False, max_run=8, extra_spu=False):
     """Promote runs of 2–8 assignments; always commit every written GPR.
 
     Only original PureGprLine occurrences from whitelisted decoded
@@ -104,7 +121,7 @@ def promote_register_regions(lines, arch, *, float_regions=False, max_run=8):
     """
     if arch not in ("ppu", "spu"):
         raise ValueError(arch)
-    if not 2 <= max_run <= 32 or (float_regions and arch!="spu"):
+    if not 2 <= max_run <= 32 or ((float_regions or extra_spu) and arch!="spu"):
         raise ValueError("invalid register region options")
     typ = "uint64_t" if arch == "ppu" else "u128"
     out, run = [], []
@@ -126,16 +143,21 @@ def promote_register_regions(lines, arch, *, float_regions=False, max_run=8):
             out.append("    }")
         run.clear()
 
+    whitelist = PPU_PURE_GPR if arch == "ppu" else (
+        SPU_PURE_GPR | (SPU_FLOAT_GPR if float_regions else frozenset())
+        | (SPU_EXTRA_GPR if extra_spu else frozenset()))
     for line in lines:
-        whitelist = PPU_PURE_GPR if arch == "ppu" else (
-            SPU_PURE_GPR | (SPU_FLOAT_GPR if float_regions else frozenset()))
         eligible = (isinstance(line, PureGprLine) and line.arch == arch
                     and line.mnemonic in whitelist)
-        candidate = _candidate(line, arch, float_regions) if eligible else None
+        candidate = _candidate(line, arch, float_regions, extra_spu) if eligible else None
         if candidate is None:
             flush()
             out.append(line)
         else:
+            # The extension also makes decoded PC discontinuities explicit
+            # boundaries, even when adjacent emitted text has no label.
+            if extra_spu and run and line.guest_pc != run[-1][0].guest_pc + 4:
+                flush()
             run.append((line, *candidate))
             if len(run) == max_run:
                 flush()

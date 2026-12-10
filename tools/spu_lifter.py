@@ -51,7 +51,7 @@ import sys
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from register_regions import (_candidate, SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine,
+from register_regions import (_candidate, SPU_PURE_GPR, SPU_FLOAT_GPR, SPU_EXTRA_GPR, PureGprLine,
                               promote_register_regions, promote_spu_cfg_loops)
 from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
 from spu_const_shuffle import ShuffleFacts
@@ -590,6 +590,10 @@ class SPULifter:
         promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1"
                         or os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1") and not self.trace
         pure = SPU_PURE_GPR | (SPU_FLOAT_GPR if self.float_regions else frozenset())
+        # Extended helpers are admitted only to the straight-line pass;
+        # leaf inlining, closed CFG and LS/MFC transforms retain their gates.
+        if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and os.environ.get("PS3RECOMP_SPU_EXTRA_REGIONS") == "1":
+            pure |= SPU_EXTRA_GPR
         leaf_inline = os.environ.get("PS3RECOMP_SPU_INLINE_LEAVES") == "1" and not self.trace
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
@@ -1264,7 +1268,8 @@ class SPULifter:
                     body, elide_entry_loads=os.environ.get("PS3RECOMP_SPU_CFG_ENTRY_LIVENESS") == "1")
             if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:
                 body = promote_register_regions(body, "spu", float_regions=self.float_regions,
-                                                max_run=self.gpr_region_length)
+                    max_run=self.gpr_region_length,
+                    extra_spu=os.environ.get("PS3RECOMP_SPU_EXTRA_REGIONS") == "1")
             for b in body:
                 lines.append(b if b.endswith(":") else f"    {b}")
             lines.append("}")

@@ -177,6 +177,9 @@ endif()
 if(PS3RECOMP_XRD664_SSE_ESTIMATES)
     target_compile_definitions(ps3recomp_runtime PUBLIC SPU_SSE_ESTIMATES=1)
 endif()
+if(PS3RECOMP_XRD664_SSE_FLOAT_COMPARE)
+    target_compile_definitions(ps3recomp_runtime PUBLIC SPU_SSE_FAST_FLOAT_COMPARE=1)
+endif()
 if(PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT)
     # Only AVX2 translation units select the alternate helper. No ISA flag
     # is forced, including on scalar/ARM builds and dual-ISA variants.
@@ -611,6 +614,9 @@ if(PS3RECOMP_BUILD_TESTS)
     # An ISA-specific fixture must not silently test the scalar fallback.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$"
        AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND NOT MSVC)
+        add_executable(test_spu_sse_float_compare tests/test_spu_sse_float_compare.c)
+        target_compile_options(test_spu_sse_float_compare PRIVATE -msse2 -mno-avx -mno-avx2 -UNDEBUG)
+        add_test(NAME spu_sse_float_compare COMMAND test_spu_sse_float_compare)
         add_executable(test_spu_sse_estimates runtime/spu/tests/test_spu_float_est.c)
         target_include_directories(test_spu_sse_estimates PRIVATE include runtime/spu)
         target_compile_definitions(test_spu_sse_estimates PRIVATE
