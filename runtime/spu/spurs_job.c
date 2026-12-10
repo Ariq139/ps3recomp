@@ -346,22 +346,38 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
     uint32_t io_cur = io_ls, io_used = 0;
-    static SPURS_JOB_TLS int coalesce_mode;
+    static SPURS_JOB_TLS int coalesce_mode, direct_stage_mode;
     if (!coalesce_mode) {
         const char* e = ps3_opt_env("SPU_JOB_COALESCE_DMA");
         coalesce_mode = e && !strcmp(e, "1") ? 2 : 1;
+        e = ps3_opt_env("SPU_JOB_DIRECT_STAGE");
+        direct_stage_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
+    /* Both optimized paths require the whole immutable list to be in
+     * the snapshot. No cached guest payloads or altered DMA ordering. */
+    const uint8_t* stage_list = image_copy && desc_copy &&
+        (coalesce_mode == 2 || direct_stage_mode == 2) ?
+        spu_stage_snapshot_list(desc_copy, job_ea, job_desc_size, n_dma, n_cache) : NULL;
     spu_stage_plan copies;
-    if (coalesce_mode == 2 && image_copy && desc_copy &&
-        spu_stage_cached(plans, &copies, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p)) {
-        spu_stage_execute(&copies, ls, vm_base);
-        memcpy(cache_ls, copies.cache_ls, sizeof(cache_ls));
-        p = copies.cache_end;
-        io_cur = copies.io_end;
+    const spu_stage_plan* stage = NULL;
+    if (coalesce_mode == 2 && stage_list) {
+        if (plans)
+            stage = spu_stage_cached_view(plans, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p);
+        else if (spu_stage_make(&copies, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p))
+            stage = &copies;
+    }
+    if (stage) {
+        spu_stage_execute(stage, ls, vm_base);
+        memcpy(cache_ls, stage->cache_ls, sizeof(cache_ls));
+        p = stage->cache_end;
+        io_cur = stage->io_end;
         io_used = io_cur - io_ls;
     } else {
+        const uint8_t* direct_list = direct_stage_mode == 2 ? stage_list : NULL;
         for (uint32_t i = 0; i < n_cache; i++) {
-            uint64_t e   = job_g64(job_ea, desc_copy, job_desc_size, cache_base + i * 8u);
+            uint64_t e   = direct_list ?
+                spu_stage_snapshot_entry(direct_list + 8u*(n_dma+i)) :
+                job_g64(job_ea, desc_copy, job_desc_size, cache_base + i * 8u);
             uint32_t sz  = (uint32_t)(e >> 32);
             uint32_t eal = (uint32_t)e;
             if (!sz || !eal) continue;
@@ -373,7 +389,9 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
 
         /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
         for (uint32_t i = 0; i < n_dma; i++) {
-            uint64_t e   = job_g64(job_ea, desc_copy, job_desc_size, dma_base + i * 8u);
+            uint64_t e   = direct_list ?
+                spu_stage_snapshot_entry(direct_list + 8u*i) :
+                job_g64(job_ea, desc_copy, job_desc_size, dma_base + i * 8u);
             uint32_t sz  = (uint32_t)((e >> 32) & 0x7FFFu);
             uint32_t eal = (uint32_t)e;
             if (!sz || !eal) continue;

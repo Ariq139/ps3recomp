@@ -24,7 +24,7 @@ typedef struct {
 typedef struct {
     spu_job_reset_cached_entry reset[SPU_JOB_PLAN_SLOTS];
     spu_stage_cached_entry stage[SPU_JOB_PLAN_SLOTS];
-    unsigned reset_next, stage_next;
+    unsigned reset_next, stage_next, stage_recent;
 } spu_job_plan_cache;
 
 static inline int spu_job_plan_match(const spu_job_plan_key* k,
@@ -97,24 +97,48 @@ static inline int spu_job_reset_cached(spu_job_plan_cache* cache,
     e->plan=*plan; e->result=ok;
     return ok;
 }
+/* Cache successful unmerged plans as well as merged and rejected lists.
+ * Only immutable descriptors with exact list bytes and scalar inputs
+ * participate. MRU is a search hint, never a replacement for comparison. */
+static inline const spu_stage_cached_entry* spu_stage_cache_entry(spu_job_plan_cache* cache,
+    const uint8_t* desc, uint32_t size, uint32_t dma, uint32_t ncache,
+    uint32_t io, uint32_t start)
+{
+    const uint32_t args[8] = {dma,ncache,io,start,0,0,0,0};
+    for (unsigned j=0; j<SPU_JOB_PLAN_SLOTS; ++j) {
+        const unsigned i=(cache->stage_recent+j)%SPU_JOB_PLAN_SLOTS;
+        const spu_stage_cached_entry* e=&cache->stage[i];
+        if (spu_job_plan_stage_match(&e->key,desc,size,args)) {
+            cache->stage_recent=i;
+            return e;
+        }
+    }
+    const unsigned i=cache->stage_next++ % SPU_JOB_PLAN_SLOTS;
+    spu_stage_cached_entry* e=&cache->stage[i];
+    spu_job_plan_key_set(&e->key,desc,size,args);
+    e->result=spu_stage_make_checked(&e->plan,desc,size,dma,ncache,io,start);
+    cache->stage_recent=i;
+    return e;
+}
 static inline int spu_stage_cached(spu_job_plan_cache* cache, spu_stage_plan* plan,
     const uint8_t* desc, uint32_t size, uint32_t dma, uint32_t ncache,
     uint32_t io, uint32_t start)
 {
     if (!cache || !desc || (size != 128 && size != 256))
         return spu_stage_make(plan,desc,size,dma,ncache,io,start);
-    const uint32_t args[8] = {dma,ncache,io,start,0,0,0,0};
-    for (unsigned i=0; i<SPU_JOB_PLAN_SLOTS; ++i) {
-        const spu_stage_cached_entry* e=&cache->stage[i];
-        if (spu_job_plan_stage_match(&e->key,desc,size,args)) {
-            *plan=e->plan;
-            return e->result;
-        }
-    }
-    const int ok=spu_stage_make(plan,desc,size,dma,ncache,io,start);
-    spu_stage_cached_entry* e=&cache->stage[cache->stage_next++ % SPU_JOB_PLAN_SLOTS];
-    spu_job_plan_key_set(&e->key,desc,size,args);
-    e->plan=*plan; e->result=ok;
-    return ok;
+    const spu_stage_cached_entry* e=spu_stage_cache_entry(cache,desc,size,dma,ncache,io,start);
+    *plan=e->plan;
+    return e->result==SPU_STAGE_MERGED;
+}
+/* Borrow a worker-private plan until the next stage-cache operation.
+ * No guest payload or LS/guest pointer is cached. Consume immediately
+ * before entering the job, never retain across execution or callbacks. */
+static inline const spu_stage_plan* spu_stage_cached_view(spu_job_plan_cache* cache,
+    const uint8_t* desc, uint32_t size, uint32_t dma, uint32_t ncache,
+    uint32_t io, uint32_t start)
+{
+    if (!cache || !desc || (size != 128 && size != 256)) return NULL;
+    const spu_stage_cached_entry* e=spu_stage_cache_entry(cache,desc,size,dma,ncache,io,start);
+    return e->result==SPU_STAGE_INVALID ? NULL : &e->plan;
 }
 #endif

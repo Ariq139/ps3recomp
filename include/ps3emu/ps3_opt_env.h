@@ -104,7 +104,7 @@ static const char* const ps3_opt_xrd_lane[] = {
     "SPURS_JQ_WORKER_MAILBOX", "SPURS_JQ_HEADER_MAILBOX",
     "SPURS_JQ_WAIT_BOOST", "SPURS_JQ_LAZY_BOOST",
     "SPU_MFC_PRIVATE_ENGINE", "SPU_JOB_SKIP_EMPTY_COH_UNREGISTER",
-    "SPU_JOB_RESET_WRITE_WATCH",
+    "SPU_JOB_RESET_WRITE_WATCH", "SPU_JOB_DIRECT_STAGE",
 };
 static inline const char* ps3_opt_xrd_lane_value(const char* name,
                                                 const char* (*lookup)(const char*))

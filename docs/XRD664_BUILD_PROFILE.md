@@ -67,6 +67,7 @@ by the resolver):
 - SPURS_JQ_WAIT_BOOST, SPURS_JQ_LAZY_BOOST
 - SPU_MFC_PRIVATE_ENGINE, SPU_JOB_SKIP_EMPTY_COH_UNREGISTER,
   SPU_JOB_RESET_WRITE_WATCH (the existing Windows-only path)
+- SPU_JOB_DIRECT_STAGE (complete immutable 128/256-byte descriptor lists)
 
 An explicit individual environment value (including empty) wins. The
 existing SPURS_JQ_IMAGE_CACHE group also wins for its mapped image switches.
@@ -77,6 +78,16 @@ build without any group preserves prior defaults. To disable the runtime
 subset while keeping compiled SIMD features, set PS3RECOMP_XRD_OPTIMIZE=0
 before launching. This is not a full baseline: individual overrides,
 other groups, and existing title defaults still apply.
+
+SPU_JOB_DIRECT_STAGE removes repeated snapshot-bound checks from the
+existing uncoalesced cache/input staging loops when the entire immutable
+descriptor list fits in its snapshot without 32-bit EA wrap. It retains
+all guest payload reads, copy order and layout arithmetic. Explicit 0
+restores the previous reader. SPU_JOB_PLAN_CACHE and SPU_JOB_COALESCE_DMA
+remain independent opt-ins: the revised borrowed-plan cache is faster
+than the previous cached path in synthetic unmerged-list tests, but
+a direct uncached loop remains faster there. No automatic change to
+the staging or MFC ordering policy.
 
 For an explicit re-lift, set the same environment group before invoking the
 existing generation command (retain its source, function bounds and symbol

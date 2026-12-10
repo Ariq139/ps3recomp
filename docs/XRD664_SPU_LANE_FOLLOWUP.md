@@ -927,3 +927,122 @@ Git ls-remote remains DNS-blocked. Wrapper integration is
 source-reviewed only; no full checkout, Windows game build,
 actual re-lift, job replay or FPS measurement. No game files
 from the supplied archive were changed or committed.
+
+
+## Follow-up: immutable descriptor staging and borrowed cached plans (Dec 10)
+
+The existing immutable job snapshot path reads every DMA list entry
+through job_g64, which performs two snapshot-or-live bounds checks.
+A complete list needs only one span check before both copy loops.
+The new SPU_JOB_DIRECT_STAGE launch default inherits the existing
+XRD profile; explicit OFF preserves the previous reader. Require
+both immutable image and descriptor copies, descriptor size 128
+or 256, at most four cache entries, total list bytes within the
+descriptor, and no 32-bit descriptor EA wrap. The verified span
+starts at byte 48; the same big-endian entry values are used by
+the original cache-then-input loops, including the input size mask.
+No change to guest payload addresses, copy order, skip/break
+conditions, alignment, MFC operations, job reset or completion.
+Malformed/truncated/wrapped spans retain the original per-entry
+reader and its live-guest fallback. The new guard verifies only
+descriptor-list coverage, not the validity of arbitrary guest DMA
+payload addresses. It is not new guest-descriptor validation.
+No re-lift required.
+
+The existing stage planner previously returned success only for
+merged copies. It now distinguishes invalid, valid-unmerged, and
+merged while retaining the historical merge-only API for other
+callers. When both SPU_JOB_COALESCE_DMA and SPU_JOB_PLAN_CACHE
+are explicitly enabled, consume a valid worker-private plan
+directly, including unmerged or empty lists, instead of copying
+the whole plan and re-reading the list on unmerged hits. Search
+the four slots starting with the last hit; exact descriptor list
+bytes and all scalar key inputs still determine reuse. Cache
+only source EA/LS/size geometry, not guest payloads or live
+pointers. The borrowed plan is consumed before job execution,
+with no callback or subsequent stage-cache access. Invalid
+plans fall back to the existing copy loops. Wrapped/truncated
+descriptor spans are excluded from coalesced/cached dispatch too.
+Reset-plan cache behavior is unchanged.
+
+### Isolated validation
+
+Clang C17 -O2 -Wall -Wextra -Werror -UNDEBUG ASan/UBSan:
+- Existing 1,000-iteration job-plan cache fixture and its directed
+  reset geometry/cache-key cases passed with the unchanged public API.
+- New borrowed-plan fixture: 200,014 plan checks (142,012 accepted,
+  58,002 rejected; 100,026 cache hits and 99,988 misses as counted
+  by unchanged insertion counter, including noncacheable requests).
+  Compared acceptance and layout to independent 64-bit unmerged
+  reference, including skipped entries, list/count limits, EA wrap,
+  changed addresses, alignment and cached rejection. 699 accepted
+  executions compared all 256 KiB of LS with fresh randomized guest
+  payloads and untouched padding. No real SPU job replay.
+- New snapshot-span fixture: 100,000 random span checks (14,481
+  accepted, 85,519 rejected), 168,636 unaligned big-endian entry
+  comparisons and explicit maximum-EA/count boundaries.
+- Runtime profile precedence/diagnostic-isolation fixture passed
+  with compiled profile at 0 and 1, including individual override
+  and explicit checks that the cache/coalesce flags stay independent.
+
+Exact tested source blob hashes checked. Both new portable C fixtures
+registered in the existing CTest block, with assertions retained.
+Production spurs_job.c integration and full CMake target wiring
+are source-reviewed only.
+
+### Synthetic preparation microbenchmarks
+
+Pinned virtual AMD EPYC 9V74 logical CPU 0, Clang -O3, 1,024
+resident descriptors and small 16..64-byte payloads in a 64 KiB
+mock guest buffer. Seven paired medians, alternating execution
+order. Timings include actual memcpy calls and layout/accumulation
+arithmetic, not reset, dispatch, MFC or lifted execution.
+The direct-reader benchmark uses copied job_g32/job_g64
+snapshot-or-live reads, valid nonwrapping descriptors, varying
+descriptor EAs and 512 passes per timed call.
+
+| DMA entries | Cache entries | Prior reader ns/job | Direct reader ns/job | Reduction |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 7.381 | 6.501 | 11.9% |
+| 4 | 2 | 28.702 | 23.905 | 16.7% |
+| 12 | 2 | 68.052 | 51.747 | 24.0% |
+
+Separate cache benchmark, 128 passes per timed call, nonadjacent
+sources (unmerged lists). Direct column already uses prevalidated
+snapshot bytes without cache lookup, not the previous bounds-
+checking production reader. All checksum accumulators match.
+
+| Repeated keys | DMA+cache | Uncached direct ns/job | Previous cache ns/job | Borrowed cache ns/job |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1+0 | 5.042 | 23.576 | 13.025 |
+| 1 | 4+2 | 24.487 | 31.056 | 27.205 |
+| 1 | 12+2 | 50.628 | 58.288 | 52.534 |
+| 4 | 1+0 | 4.827 | 24.407 | 14.587 |
+| 4 | 4+2 | 22.288 | 34.577 | 29.670 |
+| 4 | 12+2 | 50.874 | 65.325 | 56.452 |
+| 1024 | 1+0 | 4.642 | 36.214 | 30.897 |
+| 1024 | 4+2 | 21.935 | 56.076 | 50.431 |
+| 1024 | 12+2 | 49.990 | 96.551 | 91.828 |
+
+The improved cached path is 4.9--44.8% faster than the previous
+cached path in these tests, but slower than the direct uncached
+loop in every tested scenario. Do not turn plan caching or
+coalescing on by default based on this experiment. No measured
+title descriptor locality or preparation critical-path fraction.
+Large/adjacent payloads may behave differently.
+
+```sh
+clang -std=c17 -O2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_stage_cached_view.c -o /tmp/test_stage_view
+/tmp/test_stage_view
+clang -std=c17 -O2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_stage_snapshot.c -o /tmp/test_stage_span
+/tmp/test_stage_span
+clang -std=c17 -O3 -UNDEBUG tests/bench_spu_stage_cached_view.c -o /tmp/bench_stage_view
+/tmp/bench_stage_view
+clang -std=c17 -O3 -UNDEBUG tests/bench_spu_stage_snapshot.c -o /tmp/bench_stage_span
+/tmp/bench_stage_span
+```
+
+Git ls-remote still fails DNS; no full checkout, native Windows
+build, actual job replay, matched phase profile or gameplay FPS
+measurement. No game files modified or committed. These are
+preparation-loop microbenchmarks, not frame-rate predictions.
