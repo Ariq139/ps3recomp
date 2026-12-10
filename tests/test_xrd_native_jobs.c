@@ -1,7 +1,8 @@
-/* Offline synthetic job replay. The three supplied lifts are linked unchanged.
+/* Offline synthetic job replay. The four supplied lifts are linked unchanged.
  * This is deliberately NOT the production scheduler, MFC or SPURS runtime. */
 #include "spu_native_xrd_6e7_job24.h"
 #include "spu_native_xrd_job_plan.h"
+#include "spu_native_xrd_11c_ack.h"
 #include "spu_job_capture.h"
 #include <setjmp.h>
 #include <stdio.h>
@@ -95,6 +96,8 @@ u128 spu_rdch(spu_context*c,uint32_t ch)
     SPU_CAP_CHANNEL(c,2,ch,v._u32[0]);
     return v;
 }
+void p5_job_11C79FF8_spu_recomp_register(void);
+void p5_job_11C79FF8_spu_func_00000000(spu_context*);
 void p5_job_6E7DE3E6_spu_recomp_register(void);
 void p5_job_6E7DE3E6_spu_func_00000000(spu_context*);
 void p5_job_3459B086_spu_recomp_register(void);
@@ -196,7 +199,8 @@ static int run(int image)
 {
     steps=dma_n=lsa=eah=eal=size=tag=mask=0; result=-2;
     if (!setjmp(jb)) {
-        g_spu_trampoline_fn=image==20483?p5_job_6E7DE3E6_spu_func_00000000:
+        g_spu_trampoline_fn=image==103?p5_job_11C79FF8_spu_func_00000000:
+                            image==20483?p5_job_6E7DE3E6_spu_func_00000000:
                             image==20484?p5_job_3459B086_spu_func_00000000:
                                          p5_job_A96F7BFC_spu_func_00000000;
         while (1) step(&ctx);
@@ -209,15 +213,71 @@ static uint64_t ns(void)
     if (clock_gettime(CLOCK_MONOTONIC,&t)) abort();
     return (uint64_t)t.tv_sec*1000000000u+t.tv_nsec;
 }
+/* Image 103 is the deferred graphics worker, not a vertex-format variant.
+ * This fixture only establishes the flag-publication branch C340/C390. */
+static int test11c(uint64_t fp)
+{
+    p5_job_11C79FF8_spu_recomp_register();
+    const uint32_t cp=0x3fbc0,dp=0x3fc00,io=(bin_size+1023)&~1023u;
+    memset(descriptor,0,sizeof descriptor);
+    be32(descriptor+4,IMAGE_EA);be16(descriptor+8,bin_size/16);be16(descriptor+10,16);
+    be32(descriptor+0x14,256);be16(descriptor+0x1c,512);
+    be32(descriptor+0x30,192);be32(descriptor+0x34,PARAM);
+    be32(descriptor+0x38,64);be32(descriptor+0x3c,CACHE);
+    const spu_native_job_invocation invocation={fp,binary,(uint32_t)bin_size,DESC_EA,
+        descriptor,sizeof descriptor,103};
+    xrd11c_ack_plan ack;
+    for(unsigned test=0;test<1024;++test){
+        worker_slot=test%32;
+        const uint32_t flag=random_word()|1u,base=SRC+16*(random_word()%2048);
+        memset(guest,0xcd,sizeof guest);memset(guest+PARAM,0,192);memset(guest+CACHE,0,64);
+        be32(guest+PARAM+0x14,1);be32(guest+PARAM+0xbc,flag);be32(guest+CACHE,base);
+        memcpy(expected,guest,sizeof guest);
+        spu_context_init(&ctx,0);ctx.image_id=103;ctx.spurs_job_services=1;
+        memcpy(ctx.ls,binary,bin_size);memcpy(ctx.ls+dp,descriptor,sizeof descriptor);
+        memcpy(ctx.ls+io,guest+PARAM,192);memcpy(ctx.ls+io+192,guest+CACHE,64);
+        be32(ctx.ls+cp,io);be32(ctx.ls+cp+0x14,0x2003fb80);be16(ctx.ls+cp+0x18,2);
+        be32(ctx.ls+cp+0x1c,io+1024);be32(ctx.ls+cp+0x20,io+1024);
+        be32(ctx.ls+cp+0x24,worker_slot);be32(ctx.ls+cp+0x2c,DESC_EA);
+        be32(ctx.ls+0x3fb84,0x3ff10);
+        ctx.gpr[0]._u32[0]=0x3ff00;ctx.gpr[1]._u32[0]=io+1024+8192-32;
+        ctx.gpr[1]._u32[1]=8192-32;ctx.gpr[3]._u32[0]=cp;ctx.gpr[4]._u32[0]=dp;
+        g_spu_ls_rdiag=g_spu_ls_wdiag=0;
+        if(!xrd11c_ack_prepare(&ack,&invocation,ctx.ls,cp,1,worker_slot,0x3fb80,0x3fb84,0x3ff10))return 1;
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+        const spu_job_abi abi={1,worker_slot,0x3fb80,0x3fb84,0x3ff10};
+        SPU_CAP_BEGIN(&ctx,binary,(uint32_t)bin_size,DESC_EA,sizeof descriptor,dp,cp,0,&abi);
+#endif
+        if(run(103))return 1;
+        SPU_CAP_END(&ctx,1,1,0,0,0,0);
+        event=0;
+        if(dma_n!=1||ack.ea!=base+188||ack.value!=(flag&~1u)||
+           xrd11c_ack_execute(&ack,native_write,NULL)||event!=dma_n||memcmp(guest,expected,sizeof guest)){
+            fprintf(stderr,"103 ack mismatch test=%u tag=%u dma=%u event=%u\n",test,worker_slot,dma_n,event);return 1;
+        }
+        /* Unsupported command/ABI variations must decline before any PUT. */
+        memcpy(ctx.ls+io,expected+PARAM,192);memcpy(ctx.ls+io+192,expected+CACHE,64);
+        if(xrd11c_ack_prepare(&ack,&invocation,ctx.ls,cp,1,32,0x3fb80,0x3fb84,0x3ff10))return 1;
+        ctx.ls[io+0x34]=1;
+        if(xrd11c_ack_prepare(&ack,&invocation,ctx.ls,cp,1,worker_slot,0x3fb80,0x3fb84,0x3ff10))return 1;
+        ctx.ls[io+0x34]=0;ctx.ls[io+192+0x3d]=1;
+        if(xrd11c_ack_prepare(&ack,&invocation,ctx.ls,cp,1,worker_slot,0x3fb80,0x3fb84,0x3ff10))return 1;
+        ctx.ls[io+192+0x3d]=0;be32(ctx.ls+io+192,0xfffffff0u);
+        if(xrd11c_ack_prepare(&ack,&invocation,ctx.ls,cp,1,worker_slot,0x3fb80,0x3fb84,0x3ff10))return 1;
+    }
+    puts("103: 1024 flag-publication cases matched, including all 32 DMA tags; not the full graphics workload");
+    return 0;
+}
 int main(int argc,char**argv)
 {
     if (argc!=3) return 2;
     int image=atoi(argv[2]);
-    if (image!=20483 && image!=20489 && image!=20484) return 2;
+    if (image!=20483 && image!=20489 && image!=20484 && image!=103) return 2;
     FILE*f=fopen(argv[1],"rb"); if (!f) return 2;
     bin_size=fread(binary,1,sizeof binary,f); fclose(f);
     uint64_t fp=1469598103934665603ULL;
     for (size_t i=0;i<bin_size;i++) fp=(fp^binary[i])*1099511628211ULL;
+    if(image==103){if(fp!=UINT64_C(0x11C79FF8C1948A26)||bin_size!=55824)return 2;return test11c(fp);}
     if (fp!=(image==20483?0x6E7DE3E6FC4F280FULL:image==20484?0x3459B0866D6A73E2ULL:0xA96F7BFCEB376D57ULL) ||
         bin_size!=(image==20489?29408:26592)) return 2;
     if (image==20483) p5_job_6E7DE3E6_spu_recomp_register();
