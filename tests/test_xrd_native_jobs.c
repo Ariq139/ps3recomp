@@ -1,6 +1,7 @@
 /* Offline synthetic job replay. The two supplied lifts are linked unchanged.
  * This is deliberately NOT the production scheduler, MFC or SPURS runtime. */
 #include "spu_native_xrd_6e7_job24.h"
+#include "spu_native_xrd_a96_job28.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,6 +113,9 @@ static uint32_t bits(float f) { uint32_t u; memcpy(&u,&f,4); return u; }
 #define DST 0x20000u
 #define MAX_N 1024
 static uint32_t mat[16];
+#define PALETTE (CACHE+0x400u)
+#define PALETTE_MATRICES 256u
+static uint32_t palette[PALETTE_MATRICES*16];
 
 /* Synthetic descriptor/context using the runner's 1024-byte region alignment.
  * Not a capture from a running title. */
@@ -121,16 +125,21 @@ static void stage(int image)
     uint32_t cp=0x3fbc0,dp=0x3fc00,io=(bin_size+1023)&~1023u;
     uint32_t outls=io+1024,scratch=outls+24576,stack_top=scratch+32768+8192,cache=stack_top;
     memcpy(ctx.ls+io,guest+PARAM,256); memcpy(ctx.ls+cache,guest+CACHE,64);
+    if (image==20489) {
+        memcpy(ctx.ls+cache+1024,guest+PALETTE,sizeof palette);
+        be32(ctx.ls+cp+8,cache+1024);
+    }
     be32(ctx.ls+cp,io); be32(ctx.ls+cp+4,cache);
     be32(ctx.ls+cp+0x14,0x20000000|(cp+0x30));
-    be16(ctx.ls+cp+0x18,1); be16(ctx.ls+cp+0x1a,1);
+    be16(ctx.ls+cp+0x18,1); be16(ctx.ls+cp+0x1a,image==20489?2:1);
     be32(ctx.ls+cp+0x1c,outls); be32(ctx.ls+cp+0x20,scratch);
     be32(ctx.ls+cp+0x24,0); be32(ctx.ls+cp+0x34,0x3ff10);
     be16(ctx.ls+dp+8,bin_size/16); be16(ctx.ls+dp+0xa,8);
     be32(ctx.ls+dp+0x14,256); be32(ctx.ls+dp+0x18,24576);
     be16(ctx.ls+dp+0x1c,8192/16); be16(ctx.ls+dp+0x1e,32768/16);
-    be32(ctx.ls+dp+0x24,8); be32(ctx.ls+dp+0x30,256); be32(ctx.ls+dp+0x34,PARAM);
+    be32(ctx.ls+dp+0x24,image==20489?16:8); be32(ctx.ls+dp+0x30,256); be32(ctx.ls+dp+0x34,PARAM);
     be32(ctx.ls+dp+0x38,64); be32(ctx.ls+dp+0x3c,CACHE);
+    if (image==20489) { be32(ctx.ls+dp+0x40,sizeof palette); be32(ctx.ls+dp+0x44,PALETTE); }
     ctx.gpr[0]._u32[0]=0x3ff00; ctx.gpr[1]._u32[0]=stack_top-32;
     ctx.gpr[1]._u32[1]=8192-32; ctx.gpr[3]._u32[0]=cp; ctx.gpr[4]._u32[0]=dp;
     ctx.image_id=image; ctx.spurs_job_services=1;
@@ -167,9 +176,11 @@ int main(int argc,char**argv)
     if (image==20483) p5_job_6E7DE3E6_spu_recomp_register();
     else p5_job_A96F7BFC_spu_recomp_register();
     unsigned long total=0; uint64_t ref_ns=0,native_ns=0;
-    for (unsigned test=0;test<(image==20483?512:1);test++) {
+    for (unsigned test=0;test<(image==20483?512u:1024u);test++) {
         const unsigned edges[]={4,336,340,344,676,680,684,1016,1020,1024};
-        unsigned n=test<sizeof edges/sizeof *edges?edges[test]:4*(1+random_word()%(MAX_N/4));
+        const unsigned edgesA[]={4,276,280,284,556,560,564,836,840,844,1024};
+        unsigned n=image==20483 && test<sizeof edges/sizeof *edges?edges[test]:
+            image==20489 && test<sizeof edgesA/sizeof *edgesA?edgesA[test]:4*(1+random_word()%(MAX_N/4));
         memset(guest,0xcd,sizeof guest); memset(guest+PARAM,0,256);
         for (unsigned i=0;i<16;i++) mat[i]=bits(i%5==0?1.0f:0.0f);
         if (test%4!=0) for (unsigned i=0;i<16;i++)
@@ -184,33 +195,55 @@ int main(int argc,char**argv)
             uint32_t v=test?(i%6<3?bits((int32_t)(random_word()%4097)-2048.0f):random_word()):bits((i+1)/16.0f);
             be32(guest+SRC+4*i,v);
         }
+        if (image==20489) {
+            be32(guest+PARAM+0x60,0x001c001c); be32(guest+PARAM+0x64,0x001c001c);
+            for(unsigned p=0;p<PALETTE_MATRICES;p++) for(unsigned k=0;k<16;k++) {
+                uint32_t v=test>=768?random_word():bits(test%4==0?(k%5==0?1.0f:0.0f):
+                    ((int32_t)(random_word()%4097)-2048)/1024.0f);
+                palette[p*16+k]=v; be32(guest+PALETTE+p*64+k*4,v);
+            }
+            for(unsigned i=0;i<n;i++) {
+                uint8_t *v=guest+SRC+28*i;
+                for(unsigned k=0;k<3;k++)be32(v+4*k,bits(((int32_t)(random_word()%4097)-2048)/16.0f));
+                be32(v+12,random_word()); be32(v+16,random_word());
+                if(test<512){
+                    unsigned left=255;
+                    for(unsigned z=0;z<3;++z){v[20+z]=random_word()%(left+1);left-=v[20+z];}
+                    v[23]=left;
+                }else for(unsigned z=0;z<4;++z)v[20+z]=random_word()&255;
+                for(unsigned z=0;z<4;++z)v[24+z]=random_word()%PALETTE_MATRICES;
+            }
+        }
         memcpy(expected,guest,sizeof guest);
         uint64_t start=ns(); stage(image);
         if (run(image)) return 1;
         ref_ns+=ns()-start;
-        if (image==20483) {
-            event=0; start=ns();
-            int rc=xrd6_job24(SRC,DST,n,mat,native_read,native_write,NULL);
-            native_ns+=ns()-start;
-            if (rc || event!=dma_n || memcmp(guest,expected,sizeof guest)) {
-                fprintf(stderr,"mismatch test=%u n=%u event=%u dma=%u rc=%d\n",test,n,event,dma_n,rc);
-                return 1;
-            }
-            total+=n;
-        } else {
-            if (dma_n!=2 || dma[0].cmd!=0x40 || dma[0].ea!=SRC || dma[0].size!=n*24 || dma[0].tag!=3 ||
-                dma[1].cmd!=0x20 || dma[1].ea!=DST || dma[1].size!=n*24 || dma[1].tag!=0) return 1;
-            memcpy(expected+DST,guest+DST,n*24);
-            if (memcmp(expected,guest,sizeof guest)) return 1;
+        event=0; start=ns();
+        int rc=image==20483?xrd6_job24(SRC,DST,n,mat,native_read,native_write,NULL):
+            xrdA_job28(SRC,DST,n,palette,PALETTE_MATRICES,native_read,native_write,NULL);
+        native_ns+=ns()-start;
+        if (rc || event!=dma_n || memcmp(guest,expected,sizeof guest)) {
+            fprintf(stderr,"mismatch image=%d test=%u n=%u event=%u dma=%u rc=%d\n",image,test,n,event,dma_n,rc);
+            return 1;
         }
+        total+=n;
     }
+    printf("image %d: %u synthetic differential cases passed, %lu compared vertices\n",image,image==20483?512u:1024u,total);
+    printf("isolated stage+lift %.3f ms; native model %.3f ms (not gameplay)\n",ref_ns/1e6,native_ns/1e6);
     if (image==20483) {
-        printf("512 synthetic differential cases passed, %lu compared vertices\n",total);
-        printf("isolated stage+lift %.3f ms; native model %.3f ms (not gameplay)\n",ref_ns/1e6,native_ns/1e6);
         event=0;
         if (!xrd6_job24(SRC,DST,3,mat,native_read,native_write,NULL) || event ||
             !xrd6_job24(SRC,SRC+8160,340,mat,native_read,native_write,NULL) || event ||
             !xrd6_job24(0xffffe010u,DST,340,mat,native_read,native_write,NULL) || event) return 1;
-    } else puts("20489: one synthetic GET/PUT completion smoke test passed; no native equivalence tested");
+    } else {
+        event=0;
+        if(!xrdA_job28(SRC,DST,3,palette,PALETTE_MATRICES,native_read,native_write,NULL)||event||
+           !xrdA_job28(SRC,SRC+7840,280,palette,PALETTE_MATRICES,native_read,native_write,NULL)||event||
+           !xrdA_job28(0xffffe010u,DST,280,palette,PALETTE_MATRICES,native_read,native_write,NULL)||event)return 1;
+        uint32_t invalid[28]={0},sentinel[28];
+        memset(sentinel,0xcd,sizeof sentinel); invalid[27]=16;
+        if(!xrdA_vertex28(sentinel,invalid,palette,16,4))return 1;
+        for(unsigned i=0;i<28;++i)if(sentinel[i]!=0xcdcdcdcdu)return 1;
+    }
     return 0;
 }
