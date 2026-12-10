@@ -92,6 +92,9 @@ static inline uint8x16_t spu__iota(void) {
 #include "spu_x86_byte_masks.h"
 #include "spu_x86_insert_masks.h"
 #endif
+#if defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+#include "spu_x86_integer_lanes.h"
+#endif
 #define SPU__XI static inline __attribute__((always_inline))
 SPU__XI __m128i spu__xl(u128 a) { __m128i v; memcpy(&v, &a, 16); return v; }
 SPU__XI u128 spu__xs(__m128i v) { u128 r; memcpy(&r, &v, 16); return r; }
@@ -740,14 +743,26 @@ static inline u128 spu_rotqbyi(u128 a, int sh) { return spu_rotqbyi_ref(a, sh); 
  * word1<<32, but SPU's MS half is word0<<32 | word1), so native shifts on them
  * corrupt any bits crossing a 32-bit boundary. Assemble the logical hi/lo halves
  * with _u32[0] as most-significant, shift, then disassemble. */
+#if SPU_X86 && defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_shlqbii(u128 a, int sh) {
+    return spu__xs(spu_x86_quad_left(spu__xl(a), (uint32_t)sh));
+}
+#else
 static inline u128 spu_shlqbii(u128 a, int sh) { sh&=7; if(!sh) return a;
     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh);
     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
+#endif
+#if SPU_X86 && defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_rotqbii(u128 a, int sh) {
+    return spu__xs(spu_x86_quad_rotate(spu__xl(a), (uint32_t)sh));
+}
+#else
 static inline u128 spu_rotqbii(u128 a, int sh) { sh&=7; if(!sh) return a;
     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh)|(hi>>(64-sh));
     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
+#endif
 
 /* ---- SPU floating point --------------------------------------------------------------
  * Written from the Cell BE SPU ISA v1.2 (section 9 and the instruction pages).
@@ -1763,14 +1778,26 @@ static inline u128 spu_shl_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){
 static inline u128 spu_shlh_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=b._u16[i]&0x1F; r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]<<sh); } return r; }
 static inline u128 spu_rot_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=b._u32[i]&31; r._u32[i]= sh ? ((a._u32[i]<<sh)|(a._u32[i]>>(32-sh))) : a._u32[i]; } return r; }
 static inline u128 spu_roth_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=b._u16[i]&15; r._u16[i]= sh ? (uint16_t)((a._u16[i]<<sh)|(a._u16[i]>>(16-sh))) : a._u16[i]; } return r; }
+#if SPU_X86 && defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_shlqbi(u128 a, u128 b) {
+    return spu__xs(spu_x86_quad_left(spu__xl(a), b._u32[0]));
+}
+#else
 static inline u128 spu_shlqbi(u128 a, u128 b){ int sh=b._u32[0]&7; if(!sh) return a;
     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh);
     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
+#endif
+#if SPU_X86 && defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_rotqbi(u128 a, u128 b) {
+    return spu__xs(spu_x86_quad_rotate(spu__xl(a), b._u32[0]));
+}
+#else
 static inline u128 spu_rotqbi(u128 a, u128 b){ int sh=b._u32[0]&7; if(!sh) return a;
     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh)|(hi>>(64-sh));
     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
+#endif
 static inline u128 spu_shlqby_ref(u128 a, u128 b){ int sh=b._u32[0]&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i+sh; if(s<16) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_shlqby(u128 a, u128 b) {
@@ -2279,10 +2306,16 @@ static inline u128 spu_rotma_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<4;i++)
 static inline u128 spu_rothm_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=(0-b._u16[i])&0x1F; r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]>>sh); } return r; }
 static inline u128 spu_rothma_ref(u128 a, u128 b) { u128 r; for(int i=0;i<8;i++){ uint32_t sh=(0-b._u16[i])&0x1F; r._s16[i]=(sh>15)?(a._s16[i]>>15):(a._s16[i]>>sh); } return r; }
 static inline u128 spu_rothmi(u128 a, int i7) { u128 r; int sh=(0-i7)&0x1F; for(int i=0;i<8;i++) r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]>>sh); return r; }
+#if SPU_X86 && defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_rotqmbi(u128 a, u128 b) {
+    return spu__xs(spu_x86_quad_right(spu__xl(a), 0u - b._u32[0]));
+}
+#else
 static inline u128 spu_rotqmbi(u128 a, u128 b)   { int sh=(0-(int)b._u32[0])&7; if(!sh) return a;
     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
     uint64_t nlo=(lo>>sh)|(hi<<(64-sh)), nhi=(hi>>sh);
     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
+#endif
 static inline u128 spu_rotqmby_ref(u128 a, u128 b)   { int sh=(0-(int)b._u32[0])&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_rotqmby(u128 a, u128 b) {
@@ -2315,10 +2348,16 @@ static inline u128 spu_rotqmbybi(u128 a, u128 b) {
 #else
 static inline u128 spu_rotqmbybi(u128 a, u128 b) { return spu_rotqmbybi_ref(a, b); }
 #endif
+#if SPU_X86 && defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_rotqmbii(u128 a, int i7) {
+    return spu__xs(spu_x86_quad_right(spu__xl(a), 0u - (uint32_t)i7));
+}
+#else
 static inline u128 spu_rotqmbii(u128 a, int i7)  { int sh=(0-i7)&7; if(!sh) return a;
     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
     uint64_t nlo=(lo>>sh)|(hi<<(64-sh)), nhi=(hi>>sh);
     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
+#endif
 static inline u128 spu_rotqmbyi_ref(u128 a, int i7)  { int sh=(0-i7)&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_rotqmbyi(u128 a, int i7) {
@@ -2774,7 +2813,11 @@ static inline u128 spu_xsbh(u128 a) {
 static inline u128 spu_xshw(u128 a) {
     return spu__xs(_mm_srai_epi32(_mm_slli_epi32(spu__xl(a), 16), 16));
 }
+#if defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_clz(u128 a) { return spu__xs(spu_x86_clz(spu__xl(a))); }
+#else
 static inline u128 spu_clz(u128 a) { return spu_clz_ref(a); }
+#endif
 static inline u128 spu_xswd(u128 a) { return spu_xswd_ref(a); }
 static inline u128 spu_orx(u128 a) { return spu_orx_ref(a); }
 static inline u128 spu_gb(u128 a) { return spu_gb_ref(a); }

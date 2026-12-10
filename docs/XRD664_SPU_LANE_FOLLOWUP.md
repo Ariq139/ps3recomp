@@ -741,3 +741,100 @@ Git ls-remote fails DNS in the execution environment; no full checkout,
 Windows build, actual title re-lift, production LS/spill benchmark or
 gameplay FPS measurement. The archive contents are unchanged and not
 committed.
+
+
+## Follow-up: quadword bit operations and vector CLZ (Dec 10)
+
+The six bit-level quadword operations and CLZ have 1,405 direct helper
+calls in the 23 supplied job C lifts. The counts are SHLQBII 387,
+ROTQBII 94, ROTQMBII 496, SHLQBI 4, ROTQBI 4, ROTQMBI 2 and CLZ 418.
+The two attributed job images contain 64 ROTQMBII and 64 CLZ calls
+combined. These are static source counts, not dynamic frequencies.
+
+The new SSE4.1-capable path retains the four SPU words in a host vector.
+For a shift of n bits (n = count & 7), shift each word by n and carry
+the adjacent word's high/low bits with a complementary shift of 32-n.
+The rotate uses a wrapped adjacent-word permutation; logical shifts
+zero the missing word. A SIMD shift by 32 contributes zero, so a zero
+count is naturally the identity without a special scalar branch.
+Immediate and register counts use the same exact helper. The negative
+count mapping for ROTQMBI/ROTQMBII is computed with unsigned subtraction.
+
+CLZ also stays in the vector. Conversion to binary32 of the upper 24
+bits (or the original low byte when the upper bits are zero) is exact
+under every MXCSR rounding mode. Extract its exponent, compensate for
+the eight-bit displacement, and compute the leading-zero count. A zero
+input clamps to 32. No guest floating-point state is read or written.
+
+The new build option PS3RECOMP_XRD664_X86_INTEGER_LANES inherits
+PS3RECOMP_XRD_OPTIMIZE and can be individually overridden OFF. The
+existing SSE4.1/non-scalar x86 guard applies. Scalar and ARM paths
+are unchanged; no compiler ISA flag is forced. Existing lifts require
+only a rebuild.
+
+### Isolated differential validation and benchmark
+
+Clang C17 -O2 -Wall -Wextra -Werror -UNDEBUG with ASan/UBSan:
+SSE4.1-only and AVX2 builds each passed 483,072 quadword vector
+comparisons and 3,201,024 CLZ lane comparisons. The quadword tests
+compare the copied previous scalar hi/lo algorithm and an independent
+bit-index reference: every single-bit position and effective count,
+plus 20,000 random vectors with randomized high count bits. CLZ checks
+all powers of two and neighbors, zero, all-ones and randomized words
+against a scalar builtin and an independent leading-bit loop; all
+four MXCSR rounding modes and FTZ/DAZ both on and off. Exact tested
+helper, fixture and benchmark blobs checked.
+
+Synthetic pinned virtual AMD EPYC 9V74, Clang -O3 -mavx2 or
+-msse4.1 -mno-avx, 1,024 resident vectors with varied leading zeros and
+random effective counts, 18,000 passes per timed call, seven
+alternating-order pairs. Median ns per 128-bit operation, including
+loop and accumulation overhead:
+
+| Operation | SSE4.1 previous | SSE4.1 new | AVX2 previous | AVX2 new |
+| --- | ---: | ---: | ---: | ---: |
+| Variable left | 2.479 | 1.054 | 2.372 | 0.805 |
+| Variable right | 2.442 | 1.017 | 2.502 | 0.817 |
+| Variable rotate | 2.460 | 1.029 | 2.471 | 0.886 |
+| Immediate right (3) | 2.066 | 0.536 | 2.071 | 0.476 |
+| CLZ | 1.793 | 1.037 | 1.565 | 0.862 |
+
+The previous path is compiled from its copied C algorithm with the
+same ISA flags and optimization level; all benchmark accumulators
+match. The operand mix and processor/compiler ISA can change the
+result, especially if the old scalar CLZ uses hardware LZCNT.
+These are not measured title-level gains.
+
+```sh
+clang -std=c17 -O2 -msse4.1 -mno-avx -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_x86_integer_lanes.c -o /tmp/test_lanes
+/tmp/test_lanes
+clang -std=c17 -O3 -mavx2 -UNDEBUG tests/bench_spu_x86_integer_lanes.c -o /tmp/bench_lanes
+/tmp/bench_lanes
+python tools/test_xrd_lane_cmake.py
+```
+
+The seven-option CMake policy fixture passed all six configure/
+reconfigure checks. Production wrapper and target integration are
+source-reviewed, not full-title-compiled.
+
+### Rejected SHUFB experiments
+
+A repeated-control experiment predecoded two PSHUFB masks that zero
+the opposite source and special lanes, plus a special-selector fill
+vector. Applying each control used two shuffles and ORs, instead of
+the existing two shuffles, blend and fill OR. It passed 931,072 vector
+comparisons per SSE4.1/AVX2 build against the previous SIMD and scalar
+byte-index semantics (all selectors, random data and same-source
+operands). But the four-shuffle shared-control synthetic benchmark,
+with both paths available for compiler common-subexpression
+elimination, regressed: SSE4.1 median 0.576 -> 0.694 ns/shuffle and
+AVX2 median 0.529 -> 0.619. Do not enable or commit this helper.
+A text-only scan also found 134 immediate adjacent insertion-generator
+and SHUFB pairs among the 23 job lifts, none in either attributed
+image. No insertion-pair-specific rewrite is added. The existing
+general SHUFB path and all prior register-region guards remain unchanged.
+
+Full git checkout still fails DNS in this environment. No native
+Windows integration, actual job replay, captured spill benchmark or
+gameplay/FPS measurement. The supplied archive was not modified or
+committed.
