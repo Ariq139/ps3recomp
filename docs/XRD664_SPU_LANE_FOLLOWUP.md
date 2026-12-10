@@ -562,3 +562,80 @@ Native Windows build, the full production float suite, captured job
 replay, actual title activation and matched FPS measurements remain
 required. No complete native job replacement or guest synchronization
 change is included.
+
+
+## Follow-up: single-shift AVX2 CFLTS/CFLTU (Dec 10)
+
+The supplied 23 job C lifts contain 882 direct CFLTS/CFLTU calls with
+literal scales and architectural GPR operands (excluding the separate ELF
+lift). The distribution is CFLTS 173: 192, CFLTS 142: 144, CFLTS 160: 1,
+CFLTU 173: 544, and CFLTU 148: 1. Image 20483 contains 32 CFLTS calls at
+142; image 20489 contains 16 at 142. Static counts are not dynamic frequency
+or critical-path attribution.
+
+The exact AVX2 direct conversion already computed the exponent and
+significand, clamped two variable shift counts, shifted in both directions,
+and selected the direction. The new implementation uses the greatest
+non-saturating left shift (7 signed, 8 unsigned): a 24-bit significand
+shifted left by this constant still fits in 32 bits. One variable logical
+right shift by the difference between that constant and the desired shift
+then implements the full non-saturating range. Counts >=32 naturally
+produce zero. Saturating lanes are overwritten by the existing signed or
+unsigned saturation rule. Exponent-zero significand clearing is needed only
+at intermediate scales: for i8 >=47 all exponent-zero magnitudes are
+discarded by the right shift; for i8 <=15 signed or <=14 unsigned saturation
+already determines the result. In lifted code the scale and signedness
+are compile-time constants.
+
+No change to the existing console-unmodelled-lane check, interpreter/lifter
+halt policy, or treatment of exponent-zero input at small scales.
+Direct helper comparisons cover the existing mathematical model even for
+values at which the interpreter/lifter must halt; those tests are not
+hardware validation of the unmodelled values.
+
+PS3RECOMP_XRD664_AVX2_FLOAT_TO_INT inherits PS3RECOMP_XRD_OPTIMIZE;
+the individual OFF override restores the previous implementation.
+The production wrapper selects the new helper only in the existing
+AVX2 estimate/conversion branch; other ISA and scalar paths are unchanged.
+Existing lifts need only a rebuild, not a re-lift.
+
+### Isolated validation
+
+Clang 17 C17 -O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG with ASan/UBSan:
+16,777,216 lane comparisons passed against an independent scalar
+shift/saturation reference and a copy of the previous vector arithmetic.
+Both signednesses, all 256 scales, every sign/exponent pair with selected
+fraction patterns, random input words, four MXCSR rounding modes, and
+FTZ/DAZ on/off. This is not exhaustive over all 32-bit fractions or
+a real job replay.
+
+Pinned virtual AMD EPYC 9V74, Clang 17 -O3 -mavx2, 1,024 resident vectors
+of uniformly generated random words, 18,000 passes per timed call,
+seven paired measurements with alternating order. Median ns per four-lane
+conversion including loop and accumulation overhead:
+
+| Operation (RI8) | Previous | New | Time reduction |
+| --- | ---: | ---: | ---: |
+| CFLTS (173) | 1.729 | 1.203 | 30.4% |
+| CFLTU (173) | 1.654 | 0.976 | 41.0% |
+| CFLTS (142) | 1.691 | 1.181 | 30.2% |
+
+All benchmark accumulators match. The distribution is synthetic; actual
+operand mix, register allocation and processor can alter the result.
+
+```sh
+clang -std=c17 -O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_avx2_float_to_int.c -o /tmp/test_cfl
+/tmp/test_cfl
+clang -std=c17 -O3 -mavx2 -Wall -Wextra -Werror -UNDEBUG tests/bench_spu_avx2_float_to_int.c -o /tmp/bench_cfl
+/tmp/bench_cfl
+python tools/test_xrd_lane_cmake.py
+```
+
+The real CMake policy fixture passed six configure/reconfigure configurations
+for all six new SIMD options, including individual OFF overrides and their
+removal. It now derives the expectation and override arguments from the
+option list. Exact tested helper, fixtures, benchmark and policy blob hashes
+verified. The previous FMA commit is present on PR #63. Git ls-remote
+still fails DNS, so production wrapper/target wiring is source-reviewed,
+not full-title compiled. No Windows integration, combined production
+regression suite, generated-job replay or gameplay/FPS measurement.

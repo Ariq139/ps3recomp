@@ -2005,6 +2005,12 @@ SPU__XE_INLINE u128 spu_frsqest(u128 a) {
  * sh >= 9 unsigned; console probe, see spu__cfl_lane), which m = 0 below models without masking
  * the result afterwards. A lane at sh >= 264 (I8 <= 14) keeps this saturation but is unmodelled
  * unless spu_cfl_unmodelled_lane() says otherwise: the interpreter and the lifter stop on it. */
+#if defined(SPU_AVX2_FLOAT_TO_INT) && SPU_AVX2_FLOAT_TO_INT
+#include "spu_avx2_float_to_int.h"
+SPU__XE_INLINE __m128i spu__xe_cfl(u128 a, int i8, int is_unsigned) {
+    return spu_avx2_cfl(spu__xe_ld(a), i8, is_unsigned);
+}
+#else
 SPU__XE_INLINE __m128i spu__xe_cfl(u128 a, int i8, int is_unsigned) {
     const __m128i x = spu__xe_ld(a);
     const __m128i be = _mm_and_si128(_mm_srli_epi32(x, 23), _mm_set1_epi32(0xFF));
@@ -2024,6 +2030,7 @@ SPU__XE_INLINE __m128i spu__xe_cfl(u128 a, int i8, int is_unsigned) {
     const __m128i sat = _mm_xor_si128(_mm_set1_epi32(0x7FFFFFFF), neg);           /* 0x7FFFFFFF / 0x80000000 */
     return _mm_blendv_epi8(v, sat, _mm_cmpgt_epi32(sh, _mm_set1_epi32(7)));
 }
+#endif /* SPU_AVX2_FLOAT_TO_INT */
 SPU__XE_INLINE u128 spu_cflts(u128 a, int i8) { return spu__xe_st(spu__xe_cfl(a, i8, 0)); }
 SPU__XE_INLINE u128 spu_cfltu(u128 a, int i8) { return spu__xe_st(spu__xe_cfl(a, i8, 1)); }
 #if defined(SPU_AVX2_INT_TO_FLOAT) && SPU_AVX2_INT_TO_FLOAT

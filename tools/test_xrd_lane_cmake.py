@@ -7,7 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 OPTIONS = ("PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT", "PS3RECOMP_XRD664_SSE_FLOAT_COMPARE",
            "PS3RECOMP_XRD664_X86_BYTE_MASKS", "PS3RECOMP_XRD664_AVX2_FLOAT_MUL",
-           "PS3RECOMP_XRD664_AVX2_FMA_PACK")
+           "PS3RECOMP_XRD664_AVX2_FMA_PACK", "PS3RECOMP_XRD664_AVX2_FLOAT_TO_INT")
 
 
 class XrdLaneCmake(unittest.TestCase):
@@ -24,15 +24,17 @@ class XrdLaneCmake(unittest.TestCase):
                 subprocess.run(["cmake", "-S", str(p), "-B", str(p / "build"), *args],
                                check=True, capture_output=True, text=True)
                 self.assertEqual((p / "build/flags.txt").read_text(), ";".join(wanted))
-            check(("OFF",)*5)
-            check(("OFF",)*5, "-DPS3RECOMP_OPTIMIZE=ON")
-            check(("ON",)*5, "-DPS3RECOMP_XRD_OPTIMIZE=ON")
+            check(("OFF",)*len(OPTIONS))
+            check(("OFF",)*len(OPTIONS), "-DPS3RECOMP_OPTIMIZE=ON")
+            check(("ON",)*len(OPTIONS), "-DPS3RECOMP_XRD_OPTIMIZE=ON")
             cache = (p / "build/CMakeCache.txt").read_text()
             for name in OPTIONS:
                 self.assertNotIn(name + ":", cache)
-            check(("OFF", "ON", "OFF", "OFF", "OFF"), "-D"+OPTIONS[0]+"=OFF", "-D"+OPTIONS[2]+"=OFF", "-D"+OPTIONS[3]+"=OFF", "-D"+OPTIONS[4]+"=OFF")
-            check(("ON",)*5, "-U"+OPTIONS[0], "-U"+OPTIONS[2], "-U"+OPTIONS[3], "-U"+OPTIONS[4])
-            check(("OFF",)*5, "-DPS3RECOMP_XRD_OPTIMIZE=OFF")
+            overrides = OPTIONS[:1] + OPTIONS[2:]
+            check(tuple("OFF" if name in overrides else "ON" for name in OPTIONS),
+                  *("-D"+name+"=OFF" for name in overrides))
+            check(("ON",)*len(OPTIONS), *("-U"+name for name in overrides))
+            check(("OFF",)*len(OPTIONS), "-DPS3RECOMP_XRD_OPTIMIZE=OFF")
 
 
 if __name__ == "__main__":
