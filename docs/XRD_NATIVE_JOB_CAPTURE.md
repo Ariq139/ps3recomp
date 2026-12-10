@@ -146,7 +146,7 @@ user-supplied image/lift archive, and run from the PR #64 checkout:
     python tests/run_xrd_capture_replay.py /path/to/extracted/archive /path/to/spu_replay/run-directory
 
 The runner checks the archive SHA-256 manifest (including the exact raw
-binaries and lift sources/headers used), builds the two unmodified lifts
+binaries and lift sources/headers used), builds the three unmodified lifts
 and the independent native models once, then checks each local .spcap in
 a separate process with a 15-second replay limit. Use only trusted local
 captures and archives; this is not a sandbox for arbitrary guest code.
@@ -185,8 +185,8 @@ helper/compiler semantics. It is not independent validation of
 decrementer timing, global memory interleaving, coherence, queue retirement,
 or frame performance. Different generated lift/runtime versions can
 produce replay mismatches; provide the exact title build information.
-The 20484 and 103 captures are useful for reverse engineering but do not
-yet have native models in this runner. Native-declined and unsupported
+The 20484 fingerprint is now supported; image 103 captures remain useful for
+reverse engineering but do not yet have a native model in this runner. Native-declined and unsupported
 records are not counted as successful replacements.
 
 ### Synthetic capture round-trip regression
@@ -224,3 +224,13 @@ Exact tested blob IDs:
 No genuine title .spcap files have been supplied yet. Full current-runtime
 Windows integration remains unverified (GitHub clone DNS failure persists).
 No live-job activation or new performance claim follows from this test.
+
+### Batch 6 update
+
+Image 20484 (3459B0866D6A73E2) now has a rigid 28-byte native model and
+is included in both replay scripts and the capture report. The updated
+self-test passed all 96 synthetic capture round trips and six negative
+cases, using already compiled unmodified lift objects after the fresh
+three-image build exceeded the tool execution limit. The original capture
+configuration remains unchanged; it already selects 20489, 20483, 20484
+and 103. No live title capture or production activation has been verified.
