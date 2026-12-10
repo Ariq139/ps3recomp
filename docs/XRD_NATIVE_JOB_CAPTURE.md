@@ -146,7 +146,7 @@ user-supplied image/lift archive, and run from the PR #64 checkout:
     python tests/run_xrd_capture_replay.py /path/to/extracted/archive /path/to/spu_replay/run-directory
 
 The runner checks the archive SHA-256 manifest (including the exact raw
-binaries and lift sources/headers used), builds the three unmodified lifts
+binaries and lift sources/headers used), builds the five unmodified lifts
 and the independent native models once, then checks each local .spcap in
 a separate process with a 15-second replay limit. Use only trusted local
 captures and archives; this is not a sandbox for arbitrary guest code.
@@ -185,9 +185,9 @@ helper/compiler semantics. It is not independent validation of
 decrementer timing, global memory interleaving, coherence, queue retirement,
 or frame performance. Different generated lift/runtime versions can
 produce replay mismatches; provide the exact title build information.
-The 20484 fingerprint is now supported; image 103 captures remain useful for
-reverse engineering but do not yet have a native model in this runner. Native-declined and unsupported
-records are not counted as successful replacements.
+The runner supports the three recovered vertex modes, the narrow 103/152
+flag-publication mode, and the 20493 single-transform mode. Native-declined
+and unsupported records are not counted as successful replacements.
 
 ### Synthetic capture round-trip regression
 
@@ -260,12 +260,38 @@ mode, use the existing capture build and change only the ID filter:
 job ID or submitted fingerprint. The matching padded-region SHA-256 is
 documented in the reverse-engineering report. If the Release title
 registers a different ID, use that ID instead and verify the recorded
-fingerprint and size. The general SPURCAP1 offline replay executable
-does not yet support B60721C9C1AA64F2; the standalone differential test
-has been added, and these captures are needed for the next integration.
+fingerprint and size. The general SPURCAP1 offline replay executable now supports the exact
+18,320-byte B60721C9C1AA64F2 image for the single-transform mode.
 
 The shared embedded Sofdec2 video-decoder image 1 is a persistent
 SPU thread, not a SPURS JQ job. The current capture build does not
 capture that thread by adding 1 to the job filter. For movie playback,
 collect an ordinary title profile separately; a dedicated thread
 protocol recorder is still required before full decoder replacement.
+
+### Batch 9: B607 capture replay
+
+To build only the 20493 reference and replay executable, use:
+
+    python tests/run_xrd_capture_replay.py EXTRACTED_ARCHIVE CAPTURE_DIRECTORY --only-20493
+
+Targeted self-test:
+
+    python tests/run_xrd_capture_replay.py EXTRACTED_ARCHIVE --only-20493 --self-test --sanitize
+
+The default runner now builds all five supported fingerprints. For B607,
+reference replay verifies all channel requests and PUT bytes. Native
+replay verifies the five ordinary transfers (GET tags 3,4; PUT tags
+6,6,0), with the original snapshot guard. Nonzero metadata is still
+conservatively rejected before any native publication, even if the
+reference reproduces the recording. This is an offline decline, not a
+live fallback authorization.
+
+The targeted self-test passed a fresh compilation with archived November
+baseline-source headers: 95 archive checksums, 2048 differential cases,
+32 captures produced by the existing capture writer, seven negative
+classifications and a synthetic ID 24594 alias check. The alias test
+only changes the diagnostic ID; it does not establish a live Release
+submission identity. No five-image aggregate build was run in this
+batch. The next profiling target 20482 can be added to a separate
+capture run; do not infer its input format from the vertex models.
