@@ -1,8 +1,11 @@
 /* Replay a trusted local SPURCAP1 capture with unmodified archive lifts.
  * Recorded reads are the oracle, not a live VM; writes must match the oracle.
  * No production memory, scheduling, reservation, or completion effects. */
+#include "spu_native_xrd_b607_transform.h"
+#ifndef XRD_REPLAY_B607_ONLY
 #include "spu_native_xrd_job_plan.h"
 #include "spu_native_xrd_11c_ack.h"
+#endif
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +17,9 @@ static unsigned consumed, events;
 static uint32_t h[38];
 static const uint8_t *initial, *desc;
 static spu_context ctx;
+#ifndef XRD_REPLAY_B607_ONLY
 static xrd_native_plan plan;
+#endif
 static void (*map[SPU_LS_SIZE/4])(spu_context*);
 SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
 int g_spu_ls_watch_n;
@@ -110,6 +115,9 @@ static void step(spu_context*c)
 }
 void spu_drain_call(spu_context*c,uint32_t ret)
 { while((c->pc&SPU_LS_MASK)!=ret)step(c);g_spu_trampoline_fn=NULL; }
+void p5_job_B60721C9_spu_recomp_register(void);
+void p5_job_B60721C9_spu_func_00000000(spu_context*);
+#ifndef XRD_REPLAY_B607_ONLY
 void p5_job_11C79FF8_spu_recomp_register(void);
 void p5_job_11C79FF8_spu_func_00000000(spu_context*);
 void p5_job_6E7DE3E6_spu_recomp_register(void);
@@ -133,19 +141,40 @@ static int stage_read(void*u,uint32_t ea,void*dst,uint32_t n)
     if(ea!=xrd6_be_word(desc+d)||ls>SPU_LS_SIZE||n>SPU_LS_SIZE-ls)return -1;
     memcpy(dst,initial+ls,n);return 0;
 }
+#endif
 static const uint8_t* next_transfer(void)
 { const uint8_t*p;while((p=next())!=NULL)if(le(p)==4)return p;return NULL; }
-static int native_transfer(uint32_t cmd,uint32_t ea,void*dst,const void*src,uint32_t n)
+static int compare_transfer(uint32_t cmd,uint32_t ea,void*dst,const void*src,uint32_t n,uint32_t tag)
 {
-    const uint8_t*p=next_transfer();uint32_t tag=cmd==0x40?plan.get_tag:plan.put_tag;
+    const uint8_t*p=next_transfer();
     if(!p||le(p+8)!=cmd||le(p+20)!=ea||le(p+24)||le(p+28)!=n||le(p+32)!=tag)return -1;
     if(dst)memcpy(dst,p+40,n);else if(memcmp(src,p+40,n))return -1;
     return 0;
 }
+#ifndef XRD_REPLAY_B607_ONLY
+static int native_transfer(uint32_t cmd,uint32_t ea,void*dst,const void*src,uint32_t n)
+{ return compare_transfer(cmd,ea,dst,src,n,cmd==0x40?plan.get_tag:plan.put_tag); }
 static int native_read(void*u,uint32_t ea,void*dst,uint32_t n)
 { (void)u;return native_transfer(0x40,ea,dst,NULL,n); }
 static int native_write(void*u,uint32_t ea,const void*src,uint32_t n)
 { (void)u;return native_transfer(0x20,ea,NULL,src,n); }
+#endif
+/* The recovered no-dependency B607 path has five transfers with distinct
+ * tags, not the rigid/weighted vertex model's single GET and PUT tags. */
+typedef struct b607_replay { unsigned transfers,dependency; } b607_replay;
+static int b607_read(void*u,uint32_t ea,void*dst,uint32_t n)
+{
+    b607_replay*r=u;unsigned i=r->transfers++;
+    if(i>1||compare_transfer(0x40,ea,dst,NULL,n,i==0?3:4))return -1;
+    if(i==0)for(unsigned k=0;k<n;++k)if(((uint8_t*)dst)[k])r->dependency=1;
+    return 0;
+}
+static int b607_write(void*u,uint32_t ea,const void*src,uint32_t n)
+{
+    b607_replay*r=u;unsigned i=r->transfers++;
+    if(i<2||i>4)return -1;
+    return compare_transfer(0x20,ea,NULL,src,n,i==4?0:6);
+}
 int main(int argc,char**argv)
 {
     if(argc!=3)return 2;
@@ -156,10 +185,15 @@ int main(int argc,char**argv)
        h[9]>1024||!h[9]||h[10]>SPU_LS_SIZE-h[9]||h[11]>SPU_LS_SIZE-64||h[20]||h[37])return 2;
     if(h[3]||h[22]!=1||h[23]!=1||h[24]!=0x3ff00||h[27]||h[28]||h[29]||h[33]||h[34]||h[35])return 4;
     uint64_t fp=(uint64_t)h[6]<<32|h[5];
+    const int transform=fp==UINT64_C(0xB60721C9C1AA64F2)&&h[7]==18320;
+#ifndef XRD_REPLAY_B607_ONLY
     const int weighted=fp==UINT64_C(0xA96F7BFCEB376D57)&&h[7]==29408;
     const int rigid28=fp==UINT64_C(0x3459B0866D6A73E2)&&h[7]==26592;
     const int graphics=fp==UINT64_C(0x11C79FF8C1948A26)&&h[7]==55824;
-    if(!graphics&&!weighted&&!rigid28&&(fp!=UINT64_C(0x6E7DE3E6FC4F280F)||h[7]!=26592))return 4;
+    if(!transform&&!graphics&&!weighted&&!rigid28&&(fp!=UINT64_C(0x6E7DE3E6FC4F280F)||h[7]!=26592))return 4;
+#else
+    if(!transform)return 4;
+#endif
     if(read_file(argv[2],image,sizeof image)!=h[7])return 2;
     uint64_t hash=UINT64_C(1469598103934665603);
     for(unsigned i=0;i<h[7];++i)hash=(hash^image[i])*UINT64_C(1099511628211);
@@ -176,18 +210,35 @@ int main(int argc,char**argv)
     for(unsigned r=0;r<128;++r)for(unsigned k=0;k<4;++k)ctx.gpr[r]._u32[k]=le(raw+HEADER+16*r+4*k);
     if(ctx.gpr[3]._u32[0]!=h[11]||ctx.gpr[4]._u32[0]!=h[10])return 2;
     g_spu_ls_rdiag=g_spu_ls_wdiag=0;
-    if(graphics)p5_job_11C79FF8_spu_recomp_register();
+    if(transform)p5_job_B60721C9_spu_recomp_register();
+#ifndef XRD_REPLAY_B607_ONLY
+    else if(graphics)p5_job_11C79FF8_spu_recomp_register();
     else if(weighted)p5_job_A96F7BFC_spu_recomp_register();
     else if(rigid28)p5_job_3459B086_spu_recomp_register();
     else p5_job_6E7DE3E6_spu_recomp_register();
+#endif
     reset_events();if(!setjmp(jb)){
-        g_spu_trampoline_fn=graphics?p5_job_11C79FF8_spu_func_00000000:
+        if(transform)g_spu_trampoline_fn=p5_job_B60721C9_spu_func_00000000;
+#ifndef XRD_REPLAY_B607_ONLY
+        else g_spu_trampoline_fn=graphics?p5_job_11C79FF8_spu_func_00000000:
                             weighted?p5_job_A96F7BFC_spu_func_00000000:
                             rigid28?p5_job_3459B086_spu_func_00000000:p5_job_6E7DE3E6_spu_func_00000000;
+#endif
         while(1)step(&ctx);
     }
     if(!success||!done()||ctx.status!=h[25]||ctx.stop_code!=h[26])return 1;
     puts("reference: exact channel sequence and PUT payloads matched");
+    if(transform){
+        xrd_b607_plan transform_plan;
+        if(!xrd_b607_prepare_snapshot(&transform_plan,fp,h[7],h[8],initial,h[10],h[9],h[11],
+                                      h[13],h[14],h[15],h[16],h[17]))return 3;
+        b607_replay r={0};reset_events();
+        int rc=xrd_b607_execute(&transform_plan,b607_read,b607_write,&r);
+        if(r.dependency&&r.transfers==1&&rc)return 3; /* No publication, offline only. */
+        if(rc||r.transfers!=5||next_transfer()||!done())return 1;
+        puts("native: single-transform mode and all five transfers matched");return 0;
+    }
+#ifndef XRD_REPLAY_B607_ONLY
     /* ABI context tag, not host worker number, selects the DMA tags. */
     uint32_t selector=xrd6_be_word(initial+h[11]+0x24);
     const spu_native_job_invocation job={fp,image,h[7],h[8],desc,h[9],(int)h[4]};
@@ -206,4 +257,7 @@ int main(int argc,char**argv)
     }
     printf("native: ordered GET/PUT footprint and all PUT bytes matched (%u vertices)\n",plan.count);
     return 0;
+#else
+    return 4;
+#endif
 }
