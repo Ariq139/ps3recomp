@@ -1,0 +1,216 @@
+/* Offline synthetic job replay. The two supplied lifts are linked unchanged.
+ * This is deliberately NOT the production scheduler, MFC or SPURS runtime. */
+#include "spu_native_xrd_6e7_job24.h"
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+static void (*map[SPU_LS_SIZE/4])(spu_context*);
+SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+int g_spu_ls_watch_n;
+static jmp_buf jb;
+static unsigned long long steps;
+static int result;
+static spu_context ctx;
+static uint8_t guest[1<<18], expected[sizeof guest], binary[SPU_LS_SIZE];
+static size_t bin_size;
+static uint32_t lsa, eah, eal, size, tag, mask;
+static unsigned dma_n, event;
+static struct { uint32_t cmd, ea, size, tag; } dma[16];
+
+void spu_ls_watch_slow(uint32_t a, int b, const uint8_t*c, uint32_t d, uint32_t e)
+{ (void)a; (void)b; (void)c; (void)d; (void)e; abort(); }
+void spu_register_function(uint32_t a, void(*f)(spu_context*))
+{ if (a>=SPU_LS_SIZE || a%4) abort(); map[a/4]=f; }
+void spu_img_restore(spu_context*c,int32_t i) { c->image_id=i; }
+void spu_halt(spu_context*c)
+{
+    fprintf(stderr,"halt pc=%05x status=%x stop=%x\n",c->pc,c->status,c->stop_code);
+    result=-1; longjmp(jb,1);
+}
+void spu_stop(spu_context*c) { spu_halt(c); }
+void spu_indirect_branch(spu_context*c)
+{
+    uint32_t pc=c->pc&SPU_LS_MASK;
+    if (pc==0x3ff00) { result=0; longjmp(jb,1); }
+    if (pc%4 || !map[pc/4]) spu_halt(c);
+    map[pc/4](c);
+}
+static void step(spu_context*c)
+{
+    if (++steps>100000) spu_halt(c);
+    void(*fn)(spu_context*)=g_spu_trampoline_fn;
+    g_spu_trampoline_fn=0;
+    if (fn) fn(c); else spu_indirect_branch(c);
+}
+void spu_drain_call(spu_context*c,uint32_t ret)
+{ while ((c->pc&SPU_LS_MASK)!=ret) step(c); g_spu_trampoline_fn=0; }
+
+/* Only successful synchronous ordinary GET/PUT, tag mask/status and a
+ * deterministic decrementer are modeled. Fail loudly on any other operation. */
+void spu_wrch(spu_context*c,uint32_t ch,u128 v)
+{
+    uint32_t x=v._u32[0];
+    switch (ch) {
+    case MFC_LSA: lsa=x; break;
+    case MFC_EAH: eah=x; break;
+    case MFC_EAL: eal=x; break;
+    case MFC_Size: size=x; break;
+    case MFC_TagID: tag=x; break;
+    case MFC_WrTagMask: mask=x; break;
+    case MFC_WrTagUpdate: if (x>2) spu_halt(c); break;
+    case MFC_Cmd:
+        if (dma_n>=16 || eah || eal>sizeof guest || size>sizeof guest-eal ||
+            lsa>SPU_LS_SIZE || size>SPU_LS_SIZE-lsa || !size || size>16384 ||
+            ((lsa^eal)&15) || (size>=16 && size%16)) spu_halt(c);
+        dma[dma_n].cmd=x; dma[dma_n].ea=eal;
+        dma[dma_n].size=size; dma[dma_n++].tag=tag;
+        if (x==0x40) memcpy(c->ls+lsa,guest+eal,size);
+        else if (x==0x20) memcpy(guest+eal,c->ls+lsa,size);
+        else spu_halt(c);
+        break;
+    default: spu_halt(c);
+    }
+}
+u128 spu_rdch(spu_context*c,uint32_t ch)
+{
+    u128 v={0};
+    if (ch==MFC_RdTagStat) v._u32[0]=mask;
+    else if (ch!=SPU_RdDec) spu_halt(c);
+    return v;
+}
+void p5_job_6E7DE3E6_spu_recomp_register(void);
+void p5_job_6E7DE3E6_spu_func_00000000(spu_context*);
+void p5_job_A96F7BFC_spu_recomp_register(void);
+void p5_job_A96F7BFC_spu_func_00000000(spu_context*);
+
+static int native_read(void *u,uint32_t ea,void *dst,uint32_t bytes)
+{
+    (void)u;
+    if (event>=dma_n || dma[event].cmd!=0x40 || dma[event].tag!=3 ||
+        dma[event].ea!=ea || dma[event].size!=bytes ||
+        ea>sizeof expected || bytes>sizeof expected-ea) return -1;
+    ++event; memcpy(dst,expected+ea,bytes); return 0;
+}
+static int native_write(void *u,uint32_t ea,const void *src,uint32_t bytes)
+{
+    (void)u;
+    if (event>=dma_n || dma[event].cmd!=0x20 || dma[event].tag!=0 ||
+        dma[event].ea!=ea || dma[event].size!=bytes ||
+        ea>sizeof expected || bytes>sizeof expected-ea) return -1;
+    ++event; memcpy(expected+ea,src,bytes); return 0;
+}
+static void be16(uint8_t*p,uint16_t x) { p[0]=x>>8; p[1]=x; }
+#define be32 xrd6_store_be_word
+static uint32_t rng=0x9517eab3;
+static uint32_t random_word(void) { rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rng; }
+static uint32_t bits(float f) { uint32_t u; memcpy(&u,&f,4); return u; }
+#define PARAM 0x30000u
+#define CACHE 0x31000u
+#define SRC 0x10000u
+#define DST 0x20000u
+#define MAX_N 1024
+static uint32_t mat[16];
+
+/* Synthetic descriptor/context using the runner's 1024-byte region alignment.
+ * Not a capture from a running title. */
+static void stage(int image)
+{
+    spu_context_init(&ctx,0); memcpy(ctx.ls,binary,bin_size);
+    uint32_t cp=0x3fbc0,dp=0x3fc00,io=(bin_size+1023)&~1023u;
+    uint32_t outls=io+1024,scratch=outls+24576,stack_top=scratch+32768+8192,cache=stack_top;
+    memcpy(ctx.ls+io,guest+PARAM,256); memcpy(ctx.ls+cache,guest+CACHE,64);
+    be32(ctx.ls+cp,io); be32(ctx.ls+cp+4,cache);
+    be32(ctx.ls+cp+0x14,0x20000000|(cp+0x30));
+    be16(ctx.ls+cp+0x18,1); be16(ctx.ls+cp+0x1a,1);
+    be32(ctx.ls+cp+0x1c,outls); be32(ctx.ls+cp+0x20,scratch);
+    be32(ctx.ls+cp+0x24,0); be32(ctx.ls+cp+0x34,0x3ff10);
+    be16(ctx.ls+dp+8,bin_size/16); be16(ctx.ls+dp+0xa,8);
+    be32(ctx.ls+dp+0x14,256); be32(ctx.ls+dp+0x18,24576);
+    be16(ctx.ls+dp+0x1c,8192/16); be16(ctx.ls+dp+0x1e,32768/16);
+    be32(ctx.ls+dp+0x24,8); be32(ctx.ls+dp+0x30,256); be32(ctx.ls+dp+0x34,PARAM);
+    be32(ctx.ls+dp+0x38,64); be32(ctx.ls+dp+0x3c,CACHE);
+    ctx.gpr[0]._u32[0]=0x3ff00; ctx.gpr[1]._u32[0]=stack_top-32;
+    ctx.gpr[1]._u32[1]=8192-32; ctx.gpr[3]._u32[0]=cp; ctx.gpr[4]._u32[0]=dp;
+    ctx.image_id=image; ctx.spurs_job_services=1;
+    memset(ctx.ls+0x170,0,16); memset(ctx.ls+0x1c0,0,16); memset(ctx.ls+0x210,0,16);
+    g_spu_ls_rdiag=g_spu_ls_wdiag=0;
+}
+static int run(int image)
+{
+    steps=dma_n=lsa=eah=eal=size=tag=mask=0; result=-2;
+    if (!setjmp(jb)) {
+        g_spu_trampoline_fn=image==20483?p5_job_6E7DE3E6_spu_func_00000000:
+                                         p5_job_A96F7BFC_spu_func_00000000;
+        while (1) step(&ctx);
+    }
+    return result;
+}
+static uint64_t ns(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)) abort();
+    return (uint64_t)t.tv_sec*1000000000u+t.tv_nsec;
+}
+int main(int argc,char**argv)
+{
+    if (argc!=3) return 2;
+    int image=atoi(argv[2]);
+    if (image!=20483 && image!=20489) return 2;
+    FILE*f=fopen(argv[1],"rb"); if (!f) return 2;
+    bin_size=fread(binary,1,sizeof binary,f); fclose(f);
+    uint64_t fp=1469598103934665603ULL;
+    for (size_t i=0;i<bin_size;i++) fp=(fp^binary[i])*1099511628211ULL;
+    if (fp!=(image==20483?0x6E7DE3E6FC4F280FULL:0xA96F7BFCEB376D57ULL) ||
+        bin_size!=(image==20483?26592:29408)) return 2;
+    if (image==20483) p5_job_6E7DE3E6_spu_recomp_register();
+    else p5_job_A96F7BFC_spu_recomp_register();
+    unsigned long total=0; uint64_t ref_ns=0,native_ns=0;
+    for (unsigned test=0;test<(image==20483?512:1);test++) {
+        const unsigned edges[]={4,336,340,344,676,680,684,1016,1020,1024};
+        unsigned n=test<sizeof edges/sizeof *edges?edges[test]:4*(1+random_word()%(MAX_N/4));
+        memset(guest,0xcd,sizeof guest); memset(guest+PARAM,0,256);
+        for (unsigned i=0;i<16;i++) mat[i]=bits(i%5==0?1.0f:0.0f);
+        if (test%4!=0) for (unsigned i=0;i<16;i++)
+            mat[i]=bits(((int32_t)(random_word()%4097)-2048)/1024.0f);
+        for (unsigned i=0;i<16;i++) {
+            be32(guest+PARAM+4*i,mat[i]); be32(guest+CACHE+4*i,bits(i%5==0?1.0f:0.0f));
+        }
+        be32(guest+PARAM+0x40,SRC); be32(guest+PARAM+0x44,DST);
+        be32(guest+PARAM+0x5c,n); be32(guest+PARAM+0x60,0x00180018);
+        be32(guest+PARAM+0x64,0x00180018);
+        for (unsigned i=0;i<n*6;i++) {
+            uint32_t v=test?(i%6<3?bits((int32_t)(random_word()%4097)-2048.0f):random_word()):bits((i+1)/16.0f);
+            be32(guest+SRC+4*i,v);
+        }
+        memcpy(expected,guest,sizeof guest);
+        uint64_t start=ns(); stage(image);
+        if (run(image)) return 1;
+        ref_ns+=ns()-start;
+        if (image==20483) {
+            event=0; start=ns();
+            int rc=xrd6_job24(SRC,DST,n,mat,native_read,native_write,NULL);
+            native_ns+=ns()-start;
+            if (rc || event!=dma_n || memcmp(guest,expected,sizeof guest)) {
+                fprintf(stderr,"mismatch test=%u n=%u event=%u dma=%u rc=%d\n",test,n,event,dma_n,rc);
+                return 1;
+            }
+            total+=n;
+        } else {
+            if (dma_n!=2 || dma[0].cmd!=0x40 || dma[0].ea!=SRC || dma[0].size!=n*24 || dma[0].tag!=3 ||
+                dma[1].cmd!=0x20 || dma[1].ea!=DST || dma[1].size!=n*24 || dma[1].tag!=0) return 1;
+            memcpy(expected+DST,guest+DST,n*24);
+            if (memcmp(expected,guest,sizeof guest)) return 1;
+        }
+    }
+    if (image==20483) {
+        printf("512 synthetic differential cases passed, %lu compared vertices\n",total);
+        printf("isolated stage+lift %.3f ms; native model %.3f ms (not gameplay)\n",ref_ns/1e6,native_ns/1e6);
+        event=0;
+        if (!xrd6_job24(SRC,DST,3,mat,native_read,native_write,NULL) || event ||
+            !xrd6_job24(SRC,SRC+8160,340,mat,native_read,native_write,NULL) || event ||
+            !xrd6_job24(0xffffe010u,DST,340,mat,native_read,native_write,NULL) || event) return 1;
+    } else puts("20489: one synthetic GET/PUT completion smoke test passed; no native equivalence tested");
+    return 0;
+}
