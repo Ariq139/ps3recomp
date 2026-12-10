@@ -838,3 +838,92 @@ Full git checkout still fails DNS in this environment. No native
 Windows integration, actual job replay, captured spill benchmark or
 gameplay/FPS measurement. The supplied archive was not modified or
 committed.
+
+
+## Follow-up: vector bit-mask expansion and gather (Dec 10)
+
+The supplied 23 job lifts have 338 dynamic FSM, 2 FSMH, 2 FSMB,
+12 GB, 4 GBH and 4 GBB helper call sites (362 total). Images 20483
+and 20489 contain seven and five FSM sites respectively, and no
+other dynamic mask/gather sites in this set. They also contain 14
+CG sites each; across the 23 lifts there are 377 CG sites. The 2,330
+FSMBI calls have immediate operands, so that helper is unchanged.
+These counts are static text counts, not measured frequencies.
+
+The new SSE4.1-capable mask helpers expand the preferred word's
+low bits by broadcasting or shuffling it, ANDing against
+lane-specific bit constants and comparing for equality. The gather
+helpers reverse architectural word groups, shift the selected
+low bits into sign positions and extract a native movemask.
+GBH uses signed packing of 16-bit all-zero/all-one lanes.
+The scalar-result gathers explicitly zero all nonpreferred words.
+The word/halfword/byte ordering matches the existing scalar
+references, including the within-word endian permutation.
+No guest-memory, channel, synchronization or floating arithmetic
+changes. Use the existing PS3RECOMP_XRD664_X86_INTEGER_LANES option
+in the consolidated XRD profile; no new flag. SSE4.1/non-scalar
+x86 guard retained. Existing generated sources require a rebuild
+only. Immediate FSMBI and ARM/scalar paths are unchanged.
+
+### Tests and measurements
+
+Clang 17 C17 -O2 -Wall -Wextra -Werror -UNDEBUG, ASan/UBSan,
+SSE4.1-only and AVX2 builds each passed 2,079,648 vector equality
+checks: six scalar-reference comparisons and three inverse
+expansion/gather checks per input. All 65,536 preferred-word
+low-halfword values, random high bits and other words, generated
+byte masks, and 100,000 random vectors included. Exact tested
+helper and fixture/benchmark blob hashes verified.
+
+Synthetic pinned virtual AMD EPYC 9V74, Clang -O3, 1,024 resident
+input vectors, 18,000 passes per timed call, seven alternating
+old/new paired measurements. Median ns/vector including loop
+and accumulation overhead:
+
+| Helper | SSE4.1 old | SSE4.1 new | AVX2 old | AVX2 new |
+| --- | ---: | ---: | ---: | ---: |
+| FSM | 1.614 | 0.322 | 1.468 | 0.302 |
+| FSMH | 1.820 | 0.470 | 1.948 | 0.308 |
+| FSMB | 3.699 | 0.402 | 3.586 | 0.391 |
+| GB | 0.903 | 0.567 | 0.903 | 0.522 |
+| GBH | 2.743 | 1.072 | 2.722 | 0.593 |
+| GBB | 4.410 | 0.586 | 5.613 | 0.551 |
+
+These compare copies of the previous scalar implementation,
+compiled with the same flags, not full lifted jobs. The benchmark
+accumulators agree; differential tests check the complete vectors.
+Results vary with surrounding code and register pressure. These
+are not title-level gains.
+
+An alternative CG implementation using the bitwise carry formula
+passed 400,000 independent scalar carry comparisons per ISA, but
+regressed in the initial synthetic benchmark: AVX2 median
+0.356 -> 0.501 ns/vector, SSE4.1 0.430 -> 0.748. That candidate
+is not committed; existing CG is unchanged.
+
+```sh
+clang -std=c17 -O2 -msse4.1 -mno-avx -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_x86_bit_masks.c -o /tmp/test_masks
+/tmp/test_masks
+clang -std=c17 -O3 -mavx2 -UNDEBUG tests/bench_spu_x86_bit_masks.c -o /tmp/bench_masks
+/tmp/bench_masks
+```
+
+### Cumulative isolated regression rerun
+
+Recompiled and ran all 12 previous isolated SIMD test variants
+with current PR helper/test blob hashes verified, plus the two
+new mask test variants. All 14 passed under ASan/UBSan.
+Re-ran the existing register-region occurrence-provenance
+fixture, eight Python generator/region tests (including 1,040
+compiled mock-runtime cases per LS probe setting), and the
+seven-option real CMake configure/reconfigure fixture (six
+configurations). All passed. The initial combined test command
+timed out during the second LS probe configuration; a separate
+rerun completed all eight tests and the CMake fixture.
+This is isolated and mock-runtime validation, not an integrated
+build or the full repository regression suite.
+
+Git ls-remote remains DNS-blocked. Wrapper integration is
+source-reviewed only; no full checkout, Windows game build,
+actual re-lift, job replay or FPS measurement. No game files
+from the supplied archive were changed or committed.

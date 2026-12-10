@@ -94,6 +94,7 @@ static inline uint8x16_t spu__iota(void) {
 #endif
 #if defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
 #include "spu_x86_integer_lanes.h"
+#include "spu_x86_bit_masks.h"
 #endif
 #define SPU__XI static inline __attribute__((always_inline))
 SPU__XI __m128i spu__xl(u128 a) { __m128i v; memcpy(&v, &a, 16); return v; }
@@ -2820,12 +2821,21 @@ static inline u128 spu_clz(u128 a) { return spu_clz_ref(a); }
 #endif
 static inline u128 spu_xswd(u128 a) { return spu_xswd_ref(a); }
 static inline u128 spu_orx(u128 a) { return spu_orx_ref(a); }
+#if defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_gb(u128 a) { return spu__xs(spu_x86_gb(spu__xl(a))); }
+static inline u128 spu_gbh(u128 a) { return spu__xs(spu_x86_gbh(spu__xl(a))); }
+static inline u128 spu_gbb(u128 a) { return spu__xs(spu_x86_gbb(spu__xl(a))); }
+static inline u128 spu_fsm(u128 a) { return spu__xs(spu_x86_fsm(spu__xl(a))); }
+static inline u128 spu_fsmh(u128 a) { return spu__xs(spu_x86_fsmh(spu__xl(a))); }
+static inline u128 spu_fsmb(u128 a) { return spu__xs(spu_x86_fsmb(spu__xl(a))); }
+#else
 static inline u128 spu_gb(u128 a) { return spu_gb_ref(a); }
 static inline u128 spu_gbh(u128 a) { return spu_gbh_ref(a); }
 static inline u128 spu_gbb(u128 a) { return spu_gbb_ref(a); }
 static inline u128 spu_fsm(u128 a) { return spu_fsm_ref(a); }
 static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
 static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
+#endif
 #else
 static inline u128 spu_absdb(u128 a, u128 b) { return spu_absdb_ref(a, b); }
 static inline u128 spu_avgb(u128 a, u128 b) { return spu_avgb_ref(a, b); }
