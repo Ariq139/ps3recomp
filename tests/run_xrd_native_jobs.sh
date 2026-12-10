@@ -37,6 +37,7 @@ for fp in A96F7BFCEB376D57 6E7DE3E6FC4F280F; do
 done
 # Use exactly the same helper/context headers for both candidates and lifts.
 cp "$repo/runtime/spu/spu_native_xrd_6e7_vertex.h" "$repo/runtime/spu/spu_native_xrd_6e7_job24.h" "$work/"
+cp "$repo/runtime/spu/spu_native_xrd_a96_vertex.h" "$repo/runtime/spu/spu_native_xrd_a96_job28.h" "$work/"
 "$cc" -std=gnu17 -O1 -mavx2 -ffp-contract=off \
     -I"$work" -I"$headers/runtime/spu" -I"$headers/include" \
     "$repo/tests/test_xrd_native_jobs.c" "$work/A96F7BFCEB376D57.o" \
