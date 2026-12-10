@@ -35,8 +35,10 @@ for fp in A96F7BFCEB376D57 6E7DE3E6FC4F280F; do
         -I"$headers/runtime/spu" -I"$headers/include" -I"$d" \
         -c "$d/spu_recomp.c" -o "$work/$fp.o"
 done
+# Use exactly the same helper/context headers for both candidates and lifts.
+cp "$repo/runtime/spu/spu_native_xrd_6e7_vertex.h" "$repo/runtime/spu/spu_native_xrd_6e7_job24.h" "$work/"
 "$cc" -std=gnu17 -O1 -mavx2 -ffp-contract=off \
-    -I"$repo/runtime/spu" -I"$headers/runtime/spu" -I"$headers/include" \
+    -I"$work" -I"$headers/runtime/spu" -I"$headers/include" \
     "$repo/tests/test_xrd_native_jobs.c" "$work/A96F7BFCEB376D57.o" \
     "$work/6E7DE3E6FC4F280F.o" -lm -o "$work/replay"
 "$work/replay" "$archive/p5_feb16/spu/spu_job_A96F7BFCEB376D57/spujob_A96F7BFCEB376D57_29408.bin" 20489
