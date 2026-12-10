@@ -17,11 +17,13 @@ from xrd_native_capture_report import load, HEADER, EVENT
 
 IMAGES = {0xA96F7BFCEB376D57: (20489, 29408), 0x6E7DE3E6FC4F280F: (20483, 26592),
           0x3459B0866D6A73E2: (20484, 26592),
-          0x11C79FF8C1948A26: (103, 55824)}
+          0x11C79FF8C1948A26: (103, 55824),
+          0xB60721C9C1AA64F2: (20493, 18320)}
+B607 = 0xB60721C9C1AA64F2
 LABELS = {0: 'matched', 1: 'mismatch', 2: 'malformed', 3: 'native-declined', 4: 'unsupported'}
 
 
-def build(archive, headers, work, sanitize):
+def build(archive, headers, work, sanitize, only_b607=False):
     archive = archive.resolve()
     verified = set()
     for line in (archive / 'SHA256SUMS.txt').read_text().splitlines():
@@ -37,10 +39,13 @@ def build(archive, headers, work, sanitize):
     inc = work / 'include/ps3emu'
     src.mkdir(parents=True)
     inc.mkdir(parents=True)
-    for name in ('spu_native_job_registry.h', 'spu_native_xrd_6e7_vertex.h',
-                 'spu_native_xrd_6e7_job24.h', 'spu_native_xrd_a96_vertex.h',
-                 'spu_native_xrd_a96_job28.h', 'spu_native_xrd_job_plan.h',
-                 'spu_job_capture.h', 'spu_job_capture.c', 'spu_native_xrd_11c_ack.h'):
+    sources = ['spu_native_xrd_b607_transform.h', 'spu_job_capture.h', 'spu_job_capture.c']
+    if not only_b607:
+        sources += ['spu_native_job_registry.h', 'spu_native_xrd_6e7_vertex.h',
+                    'spu_native_xrd_6e7_job24.h', 'spu_native_xrd_a96_vertex.h',
+                    'spu_native_xrd_a96_job28.h', 'spu_native_xrd_job_plan.h',
+                    'spu_native_xrd_11c_ack.h']
+    for name in sources:
         shutil.copyfile(ROOT / 'runtime/spu' / name, src / name)
     shutil.copyfile(headers / 'include/ps3emu/ps3_env_once.h', inc / 'ps3_env_once.h')
     cc = os.environ.get('CC', 'clang')
@@ -48,17 +53,22 @@ def build(archive, headers, work, sanitize):
              '-I'+str(src), '-I'+str(headers / 'runtime/spu'), '-I'+str(headers / 'include')]
     objects, binaries = [], {}
     for fp, (_, size) in IMAGES.items():
+        if only_b607 and fp != B607:
+            continue
         d = archive / 'p5_feb16/spu' / f'spu_job_{fp:016X}'
         files = [d / 'spu_recomp.c', d / 'spu_recomp.h', d / f'spujob_{fp:016X}_{size}.bin']
         if not all(p.resolve() in verified for p in files):
             raise ValueError(f'archive manifest missing required file for {fp:016X}')
         obj = work / f'{fp:016X}.o'
-        subprocess.run([cc, *flags, '-I'+str(d), '-c', str(files[0]), '-o', str(obj)], check=True)
+        opt = ['-O0'] if fp == B607 else []
+        subprocess.run([cc, *flags, *opt, '-I'+str(d), '-c', str(files[0]), '-o', str(obj)], check=True)
         objects.append(str(obj))
         binaries[fp] = files[2]
     # Instrument only our replay code, not the original lift objects.
     if sanitize:
         flags += ['-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
+    if only_b607:
+        flags += ['-DXRD_REPLAY_B607_ONLY']
     exe = work / 'replay'
     subprocess.run([cc, *flags, str(ROOT / 'tests/replay_xrd_capture.c'), *objects,
                     '-lm', '-o', str(exe)], check=True)
@@ -85,7 +95,66 @@ def replay(exe, binaries, path):
     return LABELS.get(run.returncode, 'crash'), (run.stdout + run.stderr).strip()
 
 
-def self_test(exe, binaries, cc, flags, objects, src, work):
+def self_test_b607(exe, binaries, cc, flags, objects, src, work):
+    fixture = work / 'fixture-b607'
+    # Link only the B607 lift for this independent fixture.
+    subprocess.run([cc, *flags, '-DPS3RECOMP_SPU_NATIVE_CAPTURE=1',
+                    str(ROOT / 'tests/test_xrd_b607_transform.c'), str(src / 'spu_job_capture.c'),
+                    str(work / f'{B607:016X}.o'), '-lm', '-o', str(fixture)], check=True)
+    directory = work / 'synthetic-b607'
+    directory.mkdir()
+    env = clean_env()
+    env.update(SPU_NATIVE_CAPTURE='1', SPU_NATIVE_CAPTURE_IMAGES='20493',
+               SPU_NATIVE_CAPTURE_LIMIT='32', SPU_NATIVE_CAPTURE_STRIDE='64',
+               SPU_NATIVE_CAPTURE_DIR=str(directory))
+    subprocess.run([str(fixture), str(binaries[B607])], env=env, check=True)
+    files = sorted(directory.rglob('*.spcap'))
+    if len(files) != 32:
+        raise AssertionError(f'expected 32 B607 captures, got {len(files)}')
+    for p in files:
+        status, detail = replay(exe, binaries, p)
+        if status != 'matched':
+            raise AssertionError(f'{p.name}: {status}: {detail}')
+    raw = bytearray(files[0].read_bytes())
+    initial = HEADER.size + 2048 + 262144
+    pos = initial
+    put = None
+    while pos < len(raw):
+        k, _, code, _, _, _, _, _, _, n = EVENT.unpack_from(raw, pos)
+        if k == 4 and code == 0x20:
+            put = pos + EVENT.size
+            break
+        pos += EVENT.size + n
+    if put is None:
+        raise AssertionError('no B607 PUT')
+    bad_put = bytearray(raw)
+    bad_put[put] ^= 1
+    bad_channel = bytearray(raw)
+    bad_channel[initial+12] ^= 1
+    abi = bytearray(raw)
+    struct.pack_into('<I', abi, 8+14*4, 1)
+    alias = bytearray(raw)
+    struct.pack_into('<I', alias, 8+4*4, 24594)
+    flagged = bytearray(raw)
+    struct.pack_into('<I', flagged, 8+3*4, 1)
+    bad_binary = bytearray(raw)
+    bad_binary[HEADER.size+2048] ^= 1
+    cases = [(bad_put, 'mismatch'), (bad_channel, 'mismatch'), (abi, 'native-declined'),
+             (alias, 'matched'), (flagged, 'unsupported'), (bad_binary, 'unsupported'),
+             (raw[:-1], 'malformed')]
+    for i, (data, expected) in enumerate(cases):
+        path = work / f'b607-negative-{i}.spcap'
+        path.write_bytes(data)
+        status, detail = replay(exe, binaries, path)
+        if status != expected:
+            raise AssertionError(f'B607 case {i}: {status} != {expected}: {detail}')
+    print('32 B607 synthetic captures matched; synthetic Release ID alias and 6 negative cases passed')
+
+
+def self_test(exe, binaries, cc, flags, objects, src, work, only_b607=False):
+    self_test_b607(exe, binaries, cc, flags, objects, src, work)
+    if only_b607:
+        return
     fixture = work / 'fixture'
     subprocess.run([cc, *flags, '-DPS3RECOMP_SPU_NATIVE_CAPTURE=1',
                     str(ROOT / 'tests/test_xrd_native_jobs.c'), str(src / 'spu_job_capture.c'),
@@ -96,6 +165,8 @@ def self_test(exe, binaries, cc, flags, objects, src, work):
     env.update(SPU_NATIVE_CAPTURE='1', SPU_NATIVE_CAPTURE_IMAGES='20489,20483,20484,103',
                SPU_NATIVE_CAPTURE_LIMIT='32', SPU_NATIVE_CAPTURE_STRIDE='1', SPU_NATIVE_CAPTURE_DIR=str(directory))
     for fp, (image, _) in IMAGES.items():
+        if fp == B607:
+            continue
         subprocess.run([str(fixture), str(binaries[fp]), str(image)], env=env, check=True)
     files = sorted(directory.rglob('*.spcap'))
     if len(files) != 128:
@@ -158,14 +229,15 @@ def main():
     ap.add_argument('--headers', type=Path, default=ROOT)
     ap.add_argument('--sanitize', action='store_true')
     ap.add_argument('--self-test', action='store_true')
+    ap.add_argument('--only-20493', action='store_true', help='build only the B607 reference and replay')
     args = ap.parse_args()
     if args.self_test == bool(args.captures):
         ap.error('supply capture paths OR --self-test')
     with tempfile.TemporaryDirectory(prefix='xrd-capture-replay-') as tmp:
         work = Path(tmp)
-        exe, binaries, cc, flags, objects, src = build(args.archive, args.headers.resolve(), work, args.sanitize)
+        exe, binaries, cc, flags, objects, src = build(args.archive, args.headers.resolve(), work, args.sanitize, args.only_20493)
         if args.self_test:
-            self_test(exe, binaries, cc, flags, objects, src, work)
+            self_test(exe, binaries, cc, flags, objects, src, work, args.only_20493)
             return 0
         files = sorted({p for root in args.captures for p in (root.rglob('*.spcap') if root.is_dir() else [root])})
         counts = Counter()
