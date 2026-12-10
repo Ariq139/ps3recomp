@@ -1,4 +1,4 @@
-/* Offline synthetic job replay. The two supplied lifts are linked unchanged.
+/* Offline synthetic job replay. The three supplied lifts are linked unchanged.
  * This is deliberately NOT the production scheduler, MFC or SPURS runtime. */
 #include "spu_native_xrd_6e7_job24.h"
 #include "spu_native_xrd_job_plan.h"
@@ -97,6 +97,8 @@ u128 spu_rdch(spu_context*c,uint32_t ch)
 }
 void p5_job_6E7DE3E6_spu_recomp_register(void);
 void p5_job_6E7DE3E6_spu_func_00000000(spu_context*);
+void p5_job_3459B086_spu_recomp_register(void);
+void p5_job_3459B086_spu_func_00000000(spu_context*);
 void p5_job_A96F7BFC_spu_recomp_register(void);
 void p5_job_A96F7BFC_spu_func_00000000(spu_context*);
 
@@ -195,6 +197,7 @@ static int run(int image)
     steps=dma_n=lsa=eah=eal=size=tag=mask=0; result=-2;
     if (!setjmp(jb)) {
         g_spu_trampoline_fn=image==20483?p5_job_6E7DE3E6_spu_func_00000000:
+                            image==20484?p5_job_3459B086_spu_func_00000000:
                                          p5_job_A96F7BFC_spu_func_00000000;
         while (1) step(&ctx);
     }
@@ -210,14 +213,15 @@ int main(int argc,char**argv)
 {
     if (argc!=3) return 2;
     int image=atoi(argv[2]);
-    if (image!=20483 && image!=20489) return 2;
+    if (image!=20483 && image!=20489 && image!=20484) return 2;
     FILE*f=fopen(argv[1],"rb"); if (!f) return 2;
     bin_size=fread(binary,1,sizeof binary,f); fclose(f);
     uint64_t fp=1469598103934665603ULL;
     for (size_t i=0;i<bin_size;i++) fp=(fp^binary[i])*1099511628211ULL;
-    if (fp!=(image==20483?0x6E7DE3E6FC4F280FULL:0xA96F7BFCEB376D57ULL) ||
-        bin_size!=(image==20483?26592:29408)) return 2;
+    if (fp!=(image==20483?0x6E7DE3E6FC4F280FULL:image==20484?0x3459B0866D6A73E2ULL:0xA96F7BFCEB376D57ULL) ||
+        bin_size!=(image==20489?29408:26592)) return 2;
     if (image==20483) p5_job_6E7DE3E6_spu_recomp_register();
+    else if (image==20484) p5_job_3459B086_spu_recomp_register();
     else p5_job_A96F7BFC_spu_recomp_register();
     make_descriptor(image);
     const spu_native_job_invocation invocation={fp,binary,(uint32_t)bin_size,DESC_EA,descriptor,sizeof descriptor,image};
@@ -227,7 +231,7 @@ int main(int argc,char**argv)
         const unsigned edges[]={1,2,3,4,5,6,7,8,337,338,339,340,341,342,343,679,680,681,682,683,1019,1020,1021,1022,1023,1024};
         const unsigned edgesA[]={1,2,3,4,5,6,7,8,277,278,279,280,281,282,283,559,560,561,562,563,839,840,841,842,843,1024};
         unsigned n=image==20483 && test<sizeof edges/sizeof *edges?edges[test]:
-            image==20489 && test<sizeof edgesA/sizeof *edgesA?edgesA[test]:1+random_word()%MAX_N;
+            image!=20483 && test<sizeof edgesA/sizeof *edgesA?edgesA[test]:1+random_word()%MAX_N;
         worker_slot=test%4; const uint32_t dst=(test&4)?SRC:DST; memset(guest,0xcd,sizeof guest); memset(guest+PARAM,0,256);
         for (unsigned i=0;i<16;i++) mat[i]=bits(i%5==0?1.0f:0.0f);
         if (test%4!=0) for (unsigned i=0;i<16;i++)
@@ -236,10 +240,12 @@ int main(int argc,char**argv)
             be32(guest+PARAM+4*i,mat[i]); be32(guest+CACHE+4*i,bits(i%5==0?1.0f:0.0f));
         }
         be32(guest+PARAM+0x40,SRC); be32(guest+PARAM+0x44,dst);
-        be32(guest+PARAM+0x5c,n); be32(guest+PARAM+0x60,0x00180018);
-        be32(guest+PARAM+0x64,0x00180018);
-        for (unsigned i=0;i<n*6;i++) {
-            uint32_t v=test?(i%6<3?bits((int32_t)(random_word()%4097)-2048.0f):random_word()):bits((i+1)/16.0f);
+        const unsigned words=image==20483?6:7, format=words*4*0x10001u;
+        be32(guest+PARAM+0x5c,n); be32(guest+PARAM+0x60,format);
+        be32(guest+PARAM+0x64,format);
+        const unsigned init_words=image==20489?6:words;
+        for (unsigned i=0;i<n*init_words;i++) {
+            uint32_t v=test?(i%init_words<3?bits((int32_t)(random_word()%4097)-2048.0f):random_word()):bits((i+1)/16.0f);
             be32(guest+SRC+4*i,v);
         }
         if (image==20489) {
@@ -292,6 +298,12 @@ int main(int argc,char**argv)
         if (!xrd6_job24(SRC,DST,0,mat,native_read,native_write,NULL) || event ||
             !xrd6_job24(SRC,SRC+8160,340,mat,native_read,native_write,NULL) || event ||
             !xrd6_job24(0xffffe010u,DST,340,mat,native_read,native_write,NULL) || event) return 1;
+    } else if(image==20484) {
+        event=0;
+        if(!xrd6_job(SRC,DST,0,28,mat,native_read,native_write,NULL)||event||
+           !xrd6_job(SRC,SRC+7840,280,28,mat,native_read,native_write,NULL)||event||
+           !xrd6_job(0xffffe010u,DST,280,28,mat,native_read,native_write,NULL)||event||
+           !xrd6_job(SRC,DST,4,32,mat,native_read,native_write,NULL)||event)return 1;
     } else {
         event=0;
         if(!xrdA_job28(SRC,DST,0,palette,PALETTE_MATRICES,native_read,native_write,NULL)||event||
