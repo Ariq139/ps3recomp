@@ -146,3 +146,107 @@ actual guest-memory ownership/coherence/publication, and per-image
 production timing. 20489 is still the priority for complete algorithm
 recovery. Its weighted matrix path requires exact index/weight and matrix
 table recovery. No unsupported image is silently treated as a native job.
+
+## Batch 2: 20489 four-influence skinning, 28/28-byte path
+
+The initial 24-byte 20489 smoke case was NOT a valid weighted-input
+contract: it supplied only one cache entry and the lift read the second
+cache pointer as zero (therefore reading binary/LS contents as palette
+data). Its successful return did not establish meaningful skinning.
+The new fixture uses both cache entries and a bounded 256-entry palette.
+The earlier 20483 validation is unchanged.
+
+### Recovered mode
+
+Slot 0, no secondary output, same source/destination stride of 28.
+The parameter block uses the same source/destination EA and vertex
+count offsets as 20483 (0x40/0x44/0x5C), with words 0x001C001C
+at 0x60 and 0x64. The 256-byte staged parameter block otherwise matches
+the previous fixture. CacheBuffer[0] contains a 64-byte matrix;
+cacheBuffer[1] contains consecutive 64-byte row-major 4x4 SPU
+floating-point matrices. The secondary-output branch is not activated.
+
+| Record offset | Field |
+|---|---|
+| 0x00..0x0B | Three position float words |
+| 0x0C..0x0F | Signed packed 11/11/10 direction |
+| 0x10..0x13 | Preserved word |
+| 0x14..0x17 | Four unsigned weight bytes in record order |
+| 0x18..0x1B | Four unsigned matrix index bytes |
+
+The masks at 0x65B0..0x66A0 and the 0x868/0x910 core recover
+indices and weights in this specific order. For each byte weight,
+the lift computes CUFLT(weight << 24, 131), then FMA with
+0x3B808080 and zero. It does not divide by the sum of weights.
+For each matrix component, multiply palette[index2] by weight2;
+FMA palette[index3] times weight3; then index1/weight1; then
+index0/weight0. Preserve that accumulation order and SPU truncation.
+Apply the blended matrix to the position and packed normal using
+the exact 20483 transform/normalization/repacking helpers. The
+trailing three words remain unchanged. A 256-entry palette covers
+every possible unsigned byte index; smaller palettes are explicitly
+bounds-checked before each arithmetic batch writes output.
+
+For the 28-byte mode the full GET chunk is 280 vertices (7840 bytes).
+As with 20483, the next full GET precedes the current PUT, including
+an extra full lookahead at exact multiples of 280. For example
+count=284: GET 7840, GET 7840 at source+7840, PUT 7840, PUT 112.
+The callback model preserves that ordered transfer footprint and
+rejects input/output overlap (including read-ahead), misalignment,
+invalid counts, and EA wrap. Callback or index failure after start is
+terminal, not a request to execute the lifted job again.
+
+### Differential results
+
+Using the same archived November baseline headers and unmodified
+lifted objects as batch 1, Clang 17 AVX2 -O1 -ffp-contract=off:
+
+* 20489: 1024 deterministic cases, 524384 vertices. Counts 4..1024
+  including 280/560/840 boundaries and nearby remainders. Full
+  256-entry palette, randomized byte indices, first 512 normalized
+  weight tuples summing to 255, remaining 512 arbitrary bytes;
+  final 256 cases use arbitrary SPU float bit patterns in palette
+  matrices. Finite randomized positions, arbitrary packed normals
+  and preserved words. Entire 256-KiB synthetic guest arena and
+  ordered ordinary GET/PUT event sequence match for every case.
+* 20483: regression replay still passes all 512 cases / 263972
+  vertices. Both paths also pass an ASan/UBSan-instrumented harness
+  and native model linked to unsanitized original lift objects.
+* Invalid count, overlap including lookahead, wraparound, and a
+  smaller-palette out-of-range index (without output modification)
+  have explicit rejection tests.
+* Exact local/committed blob IDs: a96 vertex
+  4e508fc974cd207ee98aeeec7cf3023e4ed87534, a96 job
+  10bde7b5929f356bc3f2081cbc3961c90647deb6, harness
+  cef9cafabcc3c5b55379a50c04dd3558fcf1515b, script
+  0f516ecd19b606a78512e5d79dd4638b89b5a47b.
+  A fresh script run verified all 95 archive checksums and both
+  image fingerprints before compiling the original lifts.
+
+| Image | Reference ms (stage+lift) | Native model ms | Ratio |
+|---|---:|---:|---:|
+| 20489 run 1 | 360.400 | 282.368 | 1.28x |
+| 20489 run 2 | 337.260 | 266.238 | 1.27x |
+| 20489 run 3 | 374.148 | 291.889 | 1.28x |
+| 20489 fresh script | 357.082 | 281.914 | 1.27x |
+| 20483 fresh script | 69.045 | 59.213 | 1.17x |
+
+These are isolated synthetic aggregate timings, not a controlled
+production benchmark; native takes a predecoded palette and the
+reference includes staging. No FPS gain is established. In particular,
+the 1.27x ratio does not imply a 2.19x overall throughput improvement.
+
+### Remaining gaps
+
+A separate 32/32-byte synthetic stride probe mismatched the candidate
+at vertex 1 and showed repeated input records in later output.
+Do not generalize the 28-byte model to 32-byte records; the input
+contract of that mode needs investigation, not a guessed correction
+of the lift. Secondary-output branches, other source/destination
+layouts, other worker slots, descriptor validation and real guest
+ownership/coherence are not verified. The archive does not contain
+live descriptor or payload captures. Full git clone is still blocked
+by DNS; current-runtime native integration has not run. The production
+registry remains empty, and no new profile activation is claimed.
+PR #63 is independent; its exact arithmetic helpers can be tested
+against the same workload replay in a combined test build.
