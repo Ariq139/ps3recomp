@@ -2,10 +2,11 @@
 #define XRD_NATIVE_6E7_VERTEX_H
 #include "spu_helpers.h"
 
-/* Experimental workload arithmetic for image 6E7DE3E6FC4F280F, path 0x830.
+/* Experimental workload arithmetic for images 6E7DE3E6FC4F280F and
+ * 3459B0866D6A73E2, path 0x830.
  * Four independent vertices per SIMD vector, no GPRs, LS or dispatch.
- * Host-order 24-byte records: xyz (float bits), two signed 11/11/10 packed
- * directions, and a preserved word. Matrix is row-major SPU float bits.
+ * Host-order 24/28-byte records: xyz (float bits), two signed 11/11/10
+ * packed directions, and one/two preserved words. Matrix is row-major SPU float bits.
  * Source/destination must be identical or non-overlapping; count is a
  * multiple of four. Not a complete job handler or guest-memory API. */
 static inline u128 xrd6_splat(uint32_t v)
@@ -60,27 +61,32 @@ static inline u128 xrd6_direction(const u128 m[16], u128 packed)
                          ((z._u32[i] >> 22) << 22);
     return result;
 }
-static inline int xrd6_vertex24(uint32_t *dst, const uint32_t *src,
-                                const uint32_t matrix[16], unsigned count)
+static inline int xrd6_vertex(uint32_t *dst, const uint32_t *src,
+                             const uint32_t matrix[16], unsigned count, unsigned words)
 {
-    if (!dst || !src || !matrix || count % 4 || count > UINT32_MAX/24u) return -1;
+    if (!dst || !src || !matrix || (words != 6 && words != 7) ||
+        count % 4 || count > UINT32_MAX/(words*4u)) return -1;
     u128 m[16];
     for (unsigned j = 0; j < 16; ++j) m[j] = xrd6_splat(matrix[j]);
     for (unsigned i = 0; i < count; i += 4) {
         u128 v[3], n, t, p[4];
         for (unsigned j = 0; j < 4; ++j) {
-            const uint32_t *s = src + 6*(i+j);
+            const uint32_t *s = src + words*(i+j);
             for (unsigned k = 0; k < 3; ++k) v[k]._u32[j] = s[k];
             n._u32[j] = s[3]; t._u32[j] = s[4];
         }
         xrd6_transform(m, v, p, 1);
         n = xrd6_direction(m, n); t = xrd6_direction(m, t);
         for (unsigned j = 0; j < 4; ++j) {
-            uint32_t *d = dst + 6*(i+j);
+            uint32_t *d = dst + words*(i+j);
             for (unsigned k = 0; k < 3; ++k) d[k] = p[k]._u32[j];
-            d[3] = n._u32[j]; d[4] = t._u32[j]; d[5] = src[6*(i+j)+5];
+            d[3] = n._u32[j]; d[4] = t._u32[j];
+            for (unsigned k = 5; k < words; ++k) d[k] = src[words*(i+j)+k];
         }
     }
     return 0;
 }
+static inline int xrd6_vertex24(uint32_t *dst, const uint32_t *src,
+                                const uint32_t matrix[16], unsigned count)
+{ return xrd6_vertex(dst,src,matrix,count,6); }
 #endif
