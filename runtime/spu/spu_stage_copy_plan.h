@@ -16,6 +16,21 @@ static inline uint32_t spu_stage_be32(const uint8_t* p)
 {
     return ((uint32_t)p[0]<<24) | ((uint32_t)p[1]<<16) | ((uint32_t)p[2]<<8) | p[3];
 }
+/* A complete immutable list can be read without two snapshot bounds
+ * checks per entry. A wrapped or truncated descriptor retains the original
+ * job_g64 path, including its live-guest fallback for missing bytes. */
+static inline const uint8_t* spu_stage_snapshot_list(const uint8_t* desc,
+    uint32_t ea, uint32_t size, uint32_t dma, uint32_t ncache)
+{
+    if (!desc || (size != 128 && size != 256) || ncache > 4 ||
+        (uint64_t)dma + ncache > (size-48u)/8u ||
+        (uint64_t)ea + size > 0x100000000ull) return NULL;
+    return desc+48u;
+}
+static inline uint64_t spu_stage_snapshot_entry(const uint8_t* p)
+{
+    return ((uint64_t)spu_stage_be32(p)<<32) | spu_stage_be32(p+4);
+}
 static inline int spu_stage_add(spu_stage_plan* p, uint32_t ea, uint32_t ls, uint32_t size)
 {
     if (!size || (uint64_t)ea + size > 0x100000000ull || (uint64_t)ls + size > SPU_STAGE_LS) return 0;
@@ -31,7 +46,10 @@ static inline int spu_stage_add(spu_stage_plan* p, uint32_t ea, uint32_t ls, uin
     p->runs[p->n++] = (spu_stage_copy){ea, ls, size};
     return 1;
 }
-static inline int spu_stage_make(spu_stage_plan* p, const uint8_t* desc,
+/* Valid unmerged lists can be executed too, but the historical API
+ * reports only plans that actually merge copies. */
+enum spu_stage_result { SPU_STAGE_INVALID, SPU_STAGE_VALID, SPU_STAGE_MERGED };
+static inline int spu_stage_make_checked(spu_stage_plan* p, const uint8_t* desc,
     uint32_t desc_size, uint32_t n_dma, uint32_t n_cache, uint32_t io, uint32_t cache)
 {
     memset(p, 0, sizeof(*p));
@@ -58,7 +76,12 @@ static inline int spu_stage_make(spu_stage_plan* p, const uint8_t* desc,
         if (pos > cache) return 0;
     }
     p->io_end = pos;
-    return p->n < p->copies;
+    return p->n < p->copies ? SPU_STAGE_MERGED : SPU_STAGE_VALID;
+}
+static inline int spu_stage_make(spu_stage_plan* p, const uint8_t* desc,
+    uint32_t desc_size, uint32_t n_dma, uint32_t n_cache, uint32_t io, uint32_t cache)
+{
+    return spu_stage_make_checked(p,desc,desc_size,n_dma,n_cache,io,cache)==SPU_STAGE_MERGED;
 }
 static inline void spu_stage_execute(const spu_stage_plan* p, uint8_t* ls, const uint8_t* guest)
 {

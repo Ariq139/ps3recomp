@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include "../../include/ps3emu/ps3_opt_env.h"
 #include "../../include/ps3emu/ps3_host_sched.h"
+#include "../../include/ps3emu/thread_name.h"
 #include "jq_scheduler_policy.h"
 #include <string.h>
 #include <stdatomic.h>
@@ -376,13 +377,23 @@ static void jq_waiter_changed(unsigned slot);
 #include "jq_completion_wait.h"
 #undef JQ_WAITER_CHANGED
 #ifdef _WIN32
-typedef struct { JqTask* task; int base,boosted,disabled; } JqHostBoost;
+#include "jq_priority_state.h"
+typedef struct { JqTask* task; JqPriorityState priority; int configured,explicit_priority; } JqHostBoost;
 static JqHostBoost s_jq_boost[JQ_WORKER_MAX];
 static int jq_host_boost_enabled(void)
 {
     static int mode=-1;
     if(mode<0){
         const char* e=ps3_opt_env("SPURS_JQ_WAIT_BOOST");
+        mode=e&&!strcmp(e,"1");
+    }
+    return mode;
+}
+static int jq_host_boost_lazy_enabled(void)
+{
+    static int mode=-1;
+    if(mode<0){
+        const char* e=ps3_opt_env("SPURS_JQ_LAZY_BOOST");
         mode=e&&!strcmp(e,"1");
     }
     return mode;
@@ -399,11 +410,8 @@ static int jq_host_boost_target(const JqTask* t)
 static void jq_host_boost_set(unsigned worker,int desired)
 {
     JqHostBoost* b=&s_jq_boost[worker];
-    if(!b->task||b->base==THREAD_PRIORITY_ERROR_RETURN||
-       b->base>=THREAD_PRIORITY_ABOVE_NORMAL||desired==b->boosted)return;
-    if(SetThreadPriority(s_jq_threads[worker],desired?THREAD_PRIORITY_ABOVE_NORMAL:b->base))
-        b->boosted=desired;
-    else{
+    if(!b->task)return;
+    if(!jq_priority_apply(&b->priority,s_jq_threads[worker],desired)){
         static int reported;
         if(!reported){reported=1;fprintf(stderr,"[jq-boost] SetThreadPriority failed: %lu\n",(unsigned long)GetLastError());}
     }
@@ -421,12 +429,17 @@ static void jq_host_boost_begin(unsigned worker,JqTask* task)
     if(!jq_host_boost_enabled())return;
     JqHostBoost* b=&s_jq_boost[worker];
     /* Explicit per-role priority, including empty, opts out of donation. */
-    if(b->disabled){
-        if(b->boosted&&SetThreadPriority(GetCurrentThread(),b->base))b->boosted=0;
+    if(b->priority.disabled){
+        (void)jq_priority_restore(&b->priority,GetCurrentThread());
         return;
     }
-    if(ps3_host_role_env("JQ",(int)worker,"PRIORITY"))return;
-    b->base=GetThreadPriority(s_jq_threads[worker]);b->task=task;b->boosted=0;
+    if(!b->configured){
+        b->explicit_priority=ps3_host_role_env("JQ",(int)worker,"PRIORITY")!=NULL;
+        b->configured=1;
+    }
+    if(b->explicit_priority)return;
+    jq_priority_begin(&b->priority,s_jq_threads[worker],jq_host_boost_lazy_enabled());
+    b->task=task;
     jq_host_boost_set(worker,jq_host_boost_target(task));
 }
 static void jq_host_boost_end(unsigned worker)
@@ -438,10 +451,8 @@ static void jq_host_boost_end(unsigned worker)
     /* Retry restoration on the current worker. An OS failure disables
      * future donation for this worker; it must not abort a guest job or
      * silently turn a leaked boost into the next job's base priority. */
-    if(b->boosted&&!SetThreadPriority(GetCurrentThread(),b->base)){
-        b->disabled=1;
+    if(!jq_priority_restore(&b->priority,GetCurrentThread()))
         fprintf(stderr,"[jq-boost] restore failed; donation disabled for worker %u\n",worker);
-    }else b->boosted=0;
     b->task=NULL;
 }
 #endif
@@ -652,7 +663,7 @@ static unsigned s_alloc_count[JQ_ALLOC_CLASSES];
 /* One cross-thread retirement mailbox per worker and small size class.
  * A producer takes exclusive ownership by exchange. Only joined workers
  * publish, so shutdown can empty all remaining slots after joining. */
-#define JQ_MAILBOX_CLASSES 5u /* 256 B..4 KiB; larger allocations stay pooled */
+#include "jq_header_mailbox.h"
 static _Atomic(JqTask*) s_worker_mailbox[JQ_WORKER_MAX][JQ_MAILBOX_CLASSES];
 static int jq_worker_mailbox_enabled(void) {
     static atomic_int mode;
@@ -665,12 +676,23 @@ static int jq_worker_mailbox_enabled(void) {
     return v == 2;
 }
 
+static int jq_header_mailbox_enabled(void)
+{
+    static atomic_int mode;
+    int v=atomic_load_explicit(&mode,memory_order_relaxed);
+    if(!v){
+        const char* e=ps3_opt_env("SPURS_JQ_HEADER_MAILBOX");
+        v=e&&!strcmp(e,"1")?2:1;
+        atomic_store_explicit(&mode,v,memory_order_relaxed);
+    }
+    return v==2;
+}
 static int jq_recycle_enabled(void)
 {
     static atomic_int cached;
     int value = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!value) {
-        const char* e = getenv("SPURS_JQ_ALLOC_RECYCLE");
+        const char* e = ps3_opt_env("SPURS_JQ_ALLOC_RECYCLE");
         value = e && !strcmp(e, "1") ? 2 : 1;
         atomic_store_explicit(&cached, value, memory_order_relaxed);
     }
@@ -687,11 +709,10 @@ static JqTask* jq_alloc_task(u32 bytes)
 {
     if (!jq_recycle_enabled()) return (JqTask*)malloc(sizeof(JqTask) + bytes);
     const unsigned c = jq_alloc_class(bytes);
-    if (c < JQ_MAILBOX_CLASSES && jq_worker_mailbox_enabled())
+    const unsigned slot=jq_mailbox_slot(c,c==JQ_ALLOC_HEADER_CLASS&&jq_header_mailbox_enabled());
+    if (slot < JQ_MAILBOX_CLASSES && jq_worker_mailbox_enabled())
         for (unsigned w = 0; w < JQ_WORKER_MAX; ++w) {
-            if(!atomic_load_explicit(&s_worker_mailbox[w][c],memory_order_relaxed))continue;
-            JqTask* cached = atomic_exchange_explicit(&s_worker_mailbox[w][c], NULL,
-                                                      memory_order_acq_rel);
+            JqTask* cached=jq_mailbox_take(&s_worker_mailbox[w][slot]);
             if (cached) return cached;
         }
     jq_resources_lock();
@@ -718,11 +739,8 @@ static void jq_free_task_worker(JqTask* t, unsigned worker)
     if (recycle && !image && worker < JQ_WORKER_MAX && jq_worker_mailbox_enabled() &&
         !atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire)) {
         const unsigned c = jq_alloc_class(t->binary_size);
-        if (c < JQ_MAILBOX_CLASSES) {
-            JqTask* empty = NULL;
-            if (atomic_compare_exchange_strong_explicit(&s_worker_mailbox[worker][c],
-                    &empty, t, memory_order_release, memory_order_relaxed)) return;
-        }
+        if (c < JQ_MAILBOX_INLINE_CLASSES &&
+            jq_mailbox_offer(&s_worker_mailbox[worker][c],t)) return;
     }
     if (!image && !recycle) {
         free(t);
@@ -731,14 +749,27 @@ static void jq_free_task_worker(JqTask* t, unsigned worker)
     /* Shared-image headers have their own size class. Release the image
      * reference and recycle the private task in one pool-lock acquisition. */
     const unsigned c = recycle ? jq_alloc_class(image ? 0u : t->binary_size) : 0u;
+    /* The image reference MUST retire under its original resource lock.
+     * Only then may an exact-size private header cross to a producer. If
+     * our mailbox is occupied, preserve the combined locked recycler. */
+    const int header_mailbox=recycle&&image&&worker<JQ_WORKER_MAX&&
+        jq_worker_mailbox_enabled()&&jq_header_mailbox_enabled()&&
+        !atomic_load_explicit(&s_queue_shutdown_requested,memory_order_acquire)&&
+        !atomic_load_explicit(&s_worker_mailbox[worker][JQ_MAILBOX_HEADER_SLOT],memory_order_relaxed);
     jq_resources_lock();
-    const unsigned retired = jq_retire_locked(t, c, recycle,
+    const unsigned retired = jq_retire_locked(t, c, recycle&&!header_mailbox,
         image && jq_persist_images(),
         atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
     jq_resources_unlock();
     /* No access to a recycled task after unlocking. Free only objects
      * whose ownership was returned by the retirement operation. */
     if (retired & JQ_RETIRE_FREE_IMAGE) free(image);
+    if(header_mailbox){
+        t->image=NULL;t->binary=NULL;
+        if(!atomic_load_explicit(&s_queue_shutdown_requested,memory_order_acquire)&&
+            jq_mailbox_offer(&s_worker_mailbox[worker][JQ_MAILBOX_HEADER_SLOT],t))return;
+        /* Joined-worker shutdown drains every mailbox, including headers. */
+    }
     if (!(retired & JQ_RETIRE_RECYCLED)) free(t);
 }
 static void jq_free_task(JqTask* t) { jq_free_task_worker(t, JQ_WORKER_MAX); }
@@ -924,6 +955,11 @@ static void* jq_worker_main(void* arg)
 #ifdef _WIN32
     { ULONG guard = 256u * 1024u; SetThreadStackGuarantee(&guard); }
 #endif
+    /* Serialize the one-time name helper's Windows API lookup at startup.
+     * Keep the name stable across image dispatches for external profilers. */
+    jq_lock();
+    ps3_thread_name("spu jq %u",worker_no);
+    jq_unlock();
     ps3_host_sched_apply("JQ",(int)worker_no);
     ps3_host_cpu_window cpu_window;
     ps3_host_cpu_window_init(&cpu_window,ps3_host_sample_every("SPURS_JQ_CPU_WINDOW_JOBS"));

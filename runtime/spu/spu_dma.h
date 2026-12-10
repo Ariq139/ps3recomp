@@ -22,6 +22,7 @@
 #include "spu_dma_put_runs.h"
 #include "spu_dma_list_runs.h"
 #include "spu_dma_poll_wait.h"
+#include "spu_dma_repeat_config.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -2021,26 +2022,26 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * time. Below that, back off 1 ms per repeat rather than spinning. */
     /* One thread-local object: every Darwin TLV access is a call, and this
      * runs on every MFC command. */
-    { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
+    { static SPU_THREAD_LOCAL struct {
+        uint32_t last_ea,last_lsa,rep;
+        unsigned long long since;
+        spu_dma_repeat_config config;
+      } t_rep;
 #define s_last_ea  t_rep.last_ea
 #define s_last_lsa t_rep.last_lsa
 #define s_rep      t_rep.rep
 #define s_since    t_rep.since
-      static uint32_t s_limit = 0; static unsigned long long s_secs, s_backoff_ms;
+#define s_limit    t_rep.config.limit
+#define s_secs     t_rep.config.seconds
+#define s_backoff_ms t_rep.config.backoff_ms
+#define s_log      t_rep.config.log
       extern unsigned long long ps3_ms_now(void);
-      if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
-                      s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
-                      e = getenv("SPU_DMA_REPEAT_SECS");
-                      s_secs = e ? strtoull(e, 0, 0) : 30u;
-                      e = getenv("SPU_DMA_REPEAT_BACKOFF_MS");
-                      s_backoff_ms = e ? strtoull(e, 0, 0) : 2u; }
+      spu_dma_repeat_config_init(&t_rep.config);
       /* SPU_DMA_REPEAT_LOG=<n>: report the first n repeat episodes per
        * thread as they end (image, pc, transfer, repeats, duration), and a
        * per-image total every 4096 episodes. Says what a job is polling and
        * how long it waits -- the watchdog's back-off is on the critical path
        * only when such episodes are. Unset: no cost beyond the existing test. */
-      static int64_t s_log = -1;
-      if (s_log < 0) { const char* e = getenv("SPU_DMA_REPEAT_LOG"); s_log = e ? atoll(e) : 0; }
       if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa) {
           if (++s_rep >= s_limit) {
               unsigned long long now = ps3_ms_now();
@@ -2074,9 +2075,8 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
                       enabled=e && !strcmp(e,"1");
                       __atomic_store_n(&wake,enabled,__ATOMIC_RELAXED);
                   }
-                  if (enabled && spu_dma_poll_range(ea,lsa,size,cmd))
-                      (void)spu_dma_poll_wait_hint((uint32_t)ea);
-                  else Sleep(1);
+                  spu_dma_poll_backoff((uint32_t)spu->image_id,(uint32_t)ea,
+                      enabled && spu_dma_poll_range(ea,lsa,size,cmd));
               }
           }
       } else {
@@ -2087,6 +2087,10 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 #undef s_last_lsa
 #undef s_rep
 #undef s_since
+#undef s_limit
+#undef s_secs
+#undef s_backoff_ms
+#undef s_log
     }
 
     /* Mark tag as in-progress */

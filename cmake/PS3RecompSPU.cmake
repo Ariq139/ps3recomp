@@ -20,9 +20,15 @@ function(ps3recomp_generate_spu output_dir)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
     endforeach()
     foreach(tool IN ITEMS build_spu_workloads.py spu_program_pipeline.py spu_elf.py
-                          extract_spu_images.py spu_lifter.py find_spu_functions.py spu_disasm.py)
+                          extract_spu_images.py spu_lifter.py find_spu_functions.py spu_disasm.py
+                          spu_xrd_flags.py register_regions.py spu_cfg_entry_loads.py spu_ls_gpr_regions.py)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PS3RECOMP_DIR}/tools/${tool}")
     endforeach()
+    # Fresh generated sources inherit the build profile, unless the caller
+    # explicitly supplied a generation-time environment override.
+    if(PS3RECOMP_XRD_OPTIMIZE AND NOT DEFINED ENV{PS3RECOMP_XRD_OPTIMIZE})
+        list(PREPEND command "${CMAKE_COMMAND}" -E env "PS3RECOMP_XRD_OPTIMIZE=1")
+    endif()
     execute_process(COMMAND ${command} RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
     if(NOT result EQUAL 0)
         message(FATAL_ERROR "SPU generation incomplete. Inspect ${output_dir}/inventory.json.\n${output}\n${error}")
