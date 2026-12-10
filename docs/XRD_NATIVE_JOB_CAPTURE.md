@@ -22,7 +22,7 @@ In PowerShell, from the directory used to launch the title:
     $cap = Join-Path $PWD "spu_replay"
     New-Item -ItemType Directory -Force $cap | Out-Null
     $env:SPU_NATIVE_CAPTURE = "1"
-    $env:SPU_NATIVE_CAPTURE_IMAGES = "20489,20483,20484,103"
+    $env:SPU_NATIVE_CAPTURE_IMAGES = "20489,20483,20484,103,152"
     $env:SPU_NATIVE_CAPTURE_LIMIT = "100"
     $env:SPU_NATIVE_CAPTURE_STRIDE = "32"
     $env:SPU_NATIVE_CAPTURE_MAX_BYTES = "2097152"
@@ -234,3 +234,17 @@ cases, using already compiled unmodified lift objects after the fresh
 three-image build exceeded the tool execution limit. The original capture
 configuration remains unchanged; it already selects 20489, 20483, 20484
 and 103. No live title capture or production activation has been verified.
+
+### Batch 7 update
+
+The deferred graphics worker fingerprint 11C79FF8C1948A26 is registered
+as image 103 in the archive and as image 152 in Release. The capture
+filter includes both IDs; offline identity is still fingerprint and
+byte size. The replay runner now supports the original graphics lift
+and a strictly restricted flag-publication mode. A successful reference
+replay outside that mode returns native-declined; unsupported channel
+paths may fail reference replay. The 128 synthetic round trips, one
+release-ID alias check and seven negative cases passed using the
+archived baseline headers and previously compiled unmodified lifts.
+The complete graphics algorithm is not replaced. Actual gameplay
+103/152 recordings remain necessary to identify the expensive modes.
