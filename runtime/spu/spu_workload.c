@@ -14,6 +14,7 @@
 #include "spu_image_fingerprint_tls.h"
 #include "spu_immutable_fingerprint.h"
 #include "spu_native_jobs_xrd.h"
+#include "spu_job_capture.h"
 #include "spu_masked_hash.h"
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
@@ -1959,6 +1960,7 @@ static int spu_workload_dispatch_job_internal(const uint8_t* image,
      * publication and full diagnostic/phase profiling on the lifted path
      * until replacements supply equivalent observation contracts. */
     if (SPU_XRD_NATIVE_JOB_COUNT && desc_copy && !phase_enabled &&
+        !spu_job_capture_requested() &&
         !PS3_FT_ON() && !ps3_env_once("SPU_PCSAMPLE")) {
         const spu_native_job_invocation invocation = {
             fp, image, image_size, job_ea, desc_copy, job_desc_size, image_id
