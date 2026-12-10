@@ -248,3 +248,24 @@ release-ID alias check and seven negative cases passed using the
 archived baseline headers and previously compiled unmodified lifts.
 The complete graphics algorithm is not replaced. Actual gameplay
 103/152 recordings remain necessary to identify the expensive modes.
+
+### Batch 8: shared transform candidate and video collection scope
+
+For a separate recording targeting the newly recovered 20493 transform
+mode, use the existing capture build and change only the ID filter:
+
+    $env:SPU_NATIVE_CAPTURE_IMAGES = "20493,24594"
+
+24594 is the candidate Release prescan region ID, not a confirmed runtime
+job ID or submitted fingerprint. The matching padded-region SHA-256 is
+documented in the reverse-engineering report. If the Release title
+registers a different ID, use that ID instead and verify the recorded
+fingerprint and size. The general SPURCAP1 offline replay executable
+does not yet support B60721C9C1AA64F2; the standalone differential test
+has been added, and these captures are needed for the next integration.
+
+The shared embedded Sofdec2 video-decoder image 1 is a persistent
+SPU thread, not a SPURS JQ job. The current capture build does not
+capture that thread by adding 1 to the job filter. For movie playback,
+collect an ordinary title profile separately; a dedicated thread
+protocol recorder is still required before full decoder replacement.
