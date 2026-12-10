@@ -45,6 +45,7 @@
 #include "spu_stage_copy_plan.h"
 #include "spu_job_plan_cache.h"
 #include "spu_mfc_engine.h"
+#include "spu_job_capture.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -599,6 +600,9 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
             --cpu_remaining;
         }
     }
+    /* Capture only queue-owned immutable images/descriptors, after real staging. */
+    SPU_CAP_BEGIN(ctx, desc_copy ? image_copy : NULL, size_bin, job_ea,
+                  dsz, desc_ls, ctx_ls, g_spurs_job_spu_num, &job_abi);
     const double cpu_wall0=cpu_sample?spu_job_profile_now():-1.0;
     const double cpu0=cpu_sample?ps3_host_cpu_seconds():-1.0;
     const int halted = spu_run_with_halt(entry, ctx);
@@ -738,6 +742,8 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         fflush(stderr);
     }
 
+    SPU_CAP_END(ctx, completed, halted, g_spurs_job_mbox, g_spurs_job_mbox_intr,
+                g_spurs_job_mbox_valid, g_spurs_job_cmd);
     spu_coh_unregister(ctx);   /* remove callbacks before releasing owned state */
     if (private_mfc_active) {
         ctx->mfc_owner_identity = NULL;
