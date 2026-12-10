@@ -103,3 +103,56 @@ behavior, generated-source replay, and gameplay/FPS remain unverified.
    audio, guest output, p50/p95/p99 frame intervals and actual FPS. Do not
    change worker count or the 200 us REF compatibility interval based on
    passive stack snapshots.
+
+## Follow-up: priority-query overhead and per-image profiling
+
+- `SPURS_JQ_LAZY_BOOST=1`, with existing `SPURS_JQ_WAIT_BOOST=1`,
+  defers GetThreadPriority until an executing job first has a registered
+  target waiter requiring donation. Untargeted jobs do not query the OS.
+  The base is captured at the first donation attempt rather than dispatch
+  in lazy mode; all boosts/restores for that job use that saved base.
+  Existing above-normal priority, explicit priority overrides (including
+  empty), failed OS operations and restore retry/disable behavior are
+  retained. A failed restore never becomes a new base priority. Explicit
+  priority presence is now cached per worker; launch settings must remain
+  immutable. The worker and handle still live under the pool lock.
+- `SPU_JOBCPU_PER_IMAGE=1`, with existing job/phase profiling and
+  `SPU_JOBCPU_EVERY`, gives each host thread independent sampling phases
+  for up to 64 registered image IDs. Distinct colliding IDs retain separate
+  counters. On overflow new IDs share a fallback stride; stride 1 still
+  samples every profiled invocation. This avoids cross-image aliasing in
+  common alternating-image schedules but is not random or time-weighted
+  sampling; periodic behavior within an image can still alias. Windows
+  CPU-time quantization and incomplete profiling windows still apply.
+- DMA repeat watchdog configuration is initialized and cached in the
+  existing thread-local repeat state instead of unsynchronized mutable
+  shared statics. Default values (256 repeats, 30 s, 2 ms yield window)
+  and explicitly supplied numeric values, including zero, retain their
+  existing interpretation. The repeat matching keys, per-thread episode
+  lifetime, watchdog and guest transfer policy are not changed. Launch
+  settings are assumed immutable.
+
+### Follow-up validation
+
+The previous outstanding static register-region fixture now passes in
+isolation: exact Git blobs e380a1dcd44eb9f8714421c2b9d2c7b7d25eec8e,
+4d4caac409e2d6917e689068b5dcf00f21c1774f and
+689c36f953753c50154e1de127194fd380bfbe4c. The five previous Python
+unittests also passed again. This is not full lifter/title integration.
+
+New portable tests, Clang C17 -O2 -g -Wall -Wextra -Werror with ASan/UBSan:
+- tests/test_xrd664_spu_priority_sampling.c: mocked priority APIs;
+  100,000 untargeted lazy jobs issued zero get/set calls. Mid-job donation,
+  repeated target transitions, high priority, failed reads/sets and
+  restore failure/disable/recovery tested. In a synthetic sequence of
+  128,000 alternating jobs (image 20489/20483, stride 64), the old stride
+  recorded 2,000/0 samples; per-image stride recorded 1,000/1,000.
+  Also tested all 64 slots, collisions, overflow, disabled/every-job modes.
+- tests/test_spu_dma_repeat_config.c (-pthread): six concurrent workers
+  each exercise default, override and zero settings in separate joined
+  runs, for 180,000 cached reads total.
+Exact test/header hashes checked against GitHub blobs. Native production
+call sites reviewed in source only. Full Git checkout still fails DNS,
+and native Windows build, OS priority behavior, DMA integration, gameplay
+and measured performance remain unverified. No FPS gain inferred from
+synthetic results.

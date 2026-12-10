@@ -38,6 +38,7 @@
 #include "spu_coherency.h"
 #include "spu_workload.h"
 #include "spu_job_profile.h"
+#include "spu_job_cpu_stride.h"
 #include "spu_context.h"
 #include "spu_job_context_cache.h"
 #include "spu_job_cleanup_policy.h"
@@ -589,18 +590,19 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     /* Only sample on a profiled call; per-thread stride avoids a shared
      * counter, but can alias a periodic workload. Use stride 1 for exact
      * coverage and long worker windows for Windows accounting granularity. */
-    static SPURS_JOB_TLS int cpu_configured;
+    static SPURS_JOB_TLS int cpu_configured,cpu_per_image;
     static SPURS_JOB_TLS unsigned cpu_every,cpu_remaining;
+    static SPURS_JOB_TLS spu_job_cpu_stride cpu_stride;
     int cpu_sample=0;
     if(phases){
         if(!cpu_configured){
             cpu_every=ps3_host_sample_every("SPU_JOBCPU_EVERY");
+            const char* e=getenv("SPU_JOBCPU_PER_IMAGE");
+            cpu_per_image=e&&!strcmp(e,"1");
             cpu_configured=1;
         }
-        if(cpu_every){
-            if(!cpu_remaining){cpu_sample=1;cpu_remaining=cpu_every;}
-            --cpu_remaining;
-        }
+        cpu_sample=cpu_per_image?spu_job_cpu_sample_image(&cpu_stride,image_id,cpu_every)
+                               :spu_job_cpu_tick(&cpu_remaining,cpu_every);
     }
     const double cpu_wall0=cpu_sample?spu_job_profile_now():-1.0;
     const double cpu0=cpu_sample?ps3_host_cpu_seconds():-1.0;

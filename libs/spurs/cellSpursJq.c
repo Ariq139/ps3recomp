@@ -377,13 +377,23 @@ static void jq_waiter_changed(unsigned slot);
 #include "jq_completion_wait.h"
 #undef JQ_WAITER_CHANGED
 #ifdef _WIN32
-typedef struct { JqTask* task; int base,boosted,disabled; } JqHostBoost;
+#include "jq_priority_state.h"
+typedef struct { JqTask* task; JqPriorityState priority; int configured,explicit_priority; } JqHostBoost;
 static JqHostBoost s_jq_boost[JQ_WORKER_MAX];
 static int jq_host_boost_enabled(void)
 {
     static int mode=-1;
     if(mode<0){
         const char* e=ps3_opt_env("SPURS_JQ_WAIT_BOOST");
+        mode=e&&!strcmp(e,"1");
+    }
+    return mode;
+}
+static int jq_host_boost_lazy_enabled(void)
+{
+    static int mode=-1;
+    if(mode<0){
+        const char* e=ps3_opt_env("SPURS_JQ_LAZY_BOOST");
         mode=e&&!strcmp(e,"1");
     }
     return mode;
@@ -400,11 +410,8 @@ static int jq_host_boost_target(const JqTask* t)
 static void jq_host_boost_set(unsigned worker,int desired)
 {
     JqHostBoost* b=&s_jq_boost[worker];
-    if(!b->task||b->base==THREAD_PRIORITY_ERROR_RETURN||
-       b->base>=THREAD_PRIORITY_ABOVE_NORMAL||desired==b->boosted)return;
-    if(SetThreadPriority(s_jq_threads[worker],desired?THREAD_PRIORITY_ABOVE_NORMAL:b->base))
-        b->boosted=desired;
-    else{
+    if(!b->task)return;
+    if(!jq_priority_apply(&b->priority,s_jq_threads[worker],desired)){
         static int reported;
         if(!reported){reported=1;fprintf(stderr,"[jq-boost] SetThreadPriority failed: %lu\n",(unsigned long)GetLastError());}
     }
@@ -422,12 +429,17 @@ static void jq_host_boost_begin(unsigned worker,JqTask* task)
     if(!jq_host_boost_enabled())return;
     JqHostBoost* b=&s_jq_boost[worker];
     /* Explicit per-role priority, including empty, opts out of donation. */
-    if(b->disabled){
-        if(b->boosted&&SetThreadPriority(GetCurrentThread(),b->base))b->boosted=0;
+    if(b->priority.disabled){
+        (void)jq_priority_restore(&b->priority,GetCurrentThread());
         return;
     }
-    if(ps3_host_role_env("JQ",(int)worker,"PRIORITY"))return;
-    b->base=GetThreadPriority(s_jq_threads[worker]);b->task=task;b->boosted=0;
+    if(!b->configured){
+        b->explicit_priority=ps3_host_role_env("JQ",(int)worker,"PRIORITY")!=NULL;
+        b->configured=1;
+    }
+    if(b->explicit_priority)return;
+    jq_priority_begin(&b->priority,s_jq_threads[worker],jq_host_boost_lazy_enabled());
+    b->task=task;
     jq_host_boost_set(worker,jq_host_boost_target(task));
 }
 static void jq_host_boost_end(unsigned worker)
@@ -439,10 +451,8 @@ static void jq_host_boost_end(unsigned worker)
     /* Retry restoration on the current worker. An OS failure disables
      * future donation for this worker; it must not abort a guest job or
      * silently turn a leaked boost into the next job's base priority. */
-    if(b->boosted&&!SetThreadPriority(GetCurrentThread(),b->base)){
-        b->disabled=1;
+    if(!jq_priority_restore(&b->priority,GetCurrentThread()))
         fprintf(stderr,"[jq-boost] restore failed; donation disabled for worker %u\n",worker);
-    }else b->boosted=0;
     b->task=NULL;
 }
 #endif
