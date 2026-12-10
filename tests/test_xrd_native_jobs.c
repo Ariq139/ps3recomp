@@ -1,7 +1,7 @@
 /* Offline synthetic job replay. The two supplied lifts are linked unchanged.
  * This is deliberately NOT the production scheduler, MFC or SPURS runtime. */
 #include "spu_native_xrd_6e7_job24.h"
-#include "spu_native_xrd_a96_job28.h"
+#include "spu_native_xrd_job_plan.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +17,8 @@ static spu_context ctx;
 static uint8_t guest[1<<18], expected[sizeof guest], binary[SPU_LS_SIZE];
 static size_t bin_size;
 static uint32_t lsa, eah, eal, size, tag, mask;
-static unsigned dma_n, event;
+static unsigned dma_n, event, worker_slot;
+static const unsigned get_tags[4]={3,12,21,0};
 static struct { uint32_t cmd, ea, size, tag; } dma[16];
 
 void spu_ls_watch_slow(uint32_t a, int b, const uint8_t*c, uint32_t d, uint32_t e)
@@ -89,7 +90,7 @@ void p5_job_A96F7BFC_spu_func_00000000(spu_context*);
 static int native_read(void *u,uint32_t ea,void *dst,uint32_t bytes)
 {
     (void)u;
-    if (event>=dma_n || dma[event].cmd!=0x40 || dma[event].tag!=3 ||
+    if (event>=dma_n || dma[event].cmd!=0x40 || dma[event].tag!=get_tags[worker_slot] ||
         dma[event].ea!=ea || dma[event].size!=bytes ||
         ea>sizeof expected || bytes>sizeof expected-ea) return -1;
     ++event; memcpy(dst,expected+ea,bytes); return 0;
@@ -97,7 +98,7 @@ static int native_read(void *u,uint32_t ea,void *dst,uint32_t bytes)
 static int native_write(void *u,uint32_t ea,const void *src,uint32_t bytes)
 {
     (void)u;
-    if (event>=dma_n || dma[event].cmd!=0x20 || dma[event].tag!=0 ||
+    if (event>=dma_n || dma[event].cmd!=0x20 || dma[event].tag!=worker_slot ||
         dma[event].ea!=ea || dma[event].size!=bytes ||
         ea>sizeof expected || bytes>sizeof expected-ea) return -1;
     ++event; memcpy(expected+ea,src,bytes); return 0;
@@ -116,6 +117,39 @@ static uint32_t mat[16];
 #define PALETTE (CACHE+0x400u)
 #define PALETTE_MATRICES 256u
 static uint32_t palette[PALETTE_MATRICES*16];
+#define DESC_EA 0x37000u
+#define IMAGE_EA 0x38000u
+static uint8_t descriptor[256];
+static unsigned stage_reads,expected_stage_reads,deny_range;
+static xrd_native_plan plan;
+static int replay_range(void *u,uint32_t ea,uint32_t bytes,int writing)
+{
+    (void)u;(void)writing;
+    return !deny_range && ea<=sizeof expected && bytes<=sizeof expected-ea;
+}
+static int replay_stage_read(void *u,uint32_t ea,void *dst,uint32_t bytes)
+{
+    (void)u;
+    unsigned i=stage_reads++;
+    if(i>=expected_stage_reads||!replay_range(NULL,ea,bytes,0))return -1;
+    const uint32_t want_ea=i==0?CACHE:i==1&&expected_stage_reads==3?PALETTE:PARAM;
+    const uint32_t want_size=i==0?64:i==1&&expected_stage_reads==3?sizeof palette:256;
+    if(ea!=want_ea||bytes!=want_size)return -1;
+    memcpy(dst,expected+ea,bytes);return 0;
+}
+static void make_descriptor(int image)
+{
+    memset(descriptor,0,sizeof descriptor);
+    be32(descriptor+4,IMAGE_EA);
+    be16(descriptor+8,bin_size/16);be16(descriptor+0xa,8);
+    be32(descriptor+0x14,256);be32(descriptor+0x18,24576);
+    be16(descriptor+0x1c,8192/16);be16(descriptor+0x1e,32768/16);
+    be32(descriptor+0x24,image==20489?16:8);
+    be32(descriptor+0x30,256);be32(descriptor+0x34,PARAM);
+    be32(descriptor+0x38,64);be32(descriptor+0x3c,CACHE);
+    if(image==20489){be32(descriptor+0x40,sizeof palette);be32(descriptor+0x44,PALETTE);}
+}
+
 
 /* Synthetic descriptor/context using the runner's 1024-byte region alignment.
  * Not a capture from a running title. */
@@ -124,22 +158,19 @@ static void stage(int image)
     spu_context_init(&ctx,0); memcpy(ctx.ls,binary,bin_size);
     uint32_t cp=0x3fbc0,dp=0x3fc00,io=(bin_size+1023)&~1023u;
     uint32_t outls=io+1024,scratch=outls+24576,stack_top=scratch+32768+8192,cache=stack_top;
-    memcpy(ctx.ls+io,guest+PARAM,256); memcpy(ctx.ls+cache,guest+CACHE,64);
+    memcpy(ctx.ls+cache,guest+xrd6_be_word(descriptor+0x3c),64);
     if (image==20489) {
-        memcpy(ctx.ls+cache+1024,guest+PALETTE,sizeof palette);
+        memcpy(ctx.ls+cache+1024,guest+xrd6_be_word(descriptor+0x44),sizeof palette);
         be32(ctx.ls+cp+8,cache+1024);
     }
+    memcpy(ctx.ls+io,guest+xrd6_be_word(descriptor+0x34),256);
     be32(ctx.ls+cp,io); be32(ctx.ls+cp+4,cache);
     be32(ctx.ls+cp+0x14,0x20000000|(cp+0x30));
     be16(ctx.ls+cp+0x18,1); be16(ctx.ls+cp+0x1a,image==20489?2:1);
     be32(ctx.ls+cp+0x1c,outls); be32(ctx.ls+cp+0x20,scratch);
-    be32(ctx.ls+cp+0x24,0); be32(ctx.ls+cp+0x34,0x3ff10);
-    be16(ctx.ls+dp+8,bin_size/16); be16(ctx.ls+dp+0xa,8);
-    be32(ctx.ls+dp+0x14,256); be32(ctx.ls+dp+0x18,24576);
-    be16(ctx.ls+dp+0x1c,8192/16); be16(ctx.ls+dp+0x1e,32768/16);
-    be32(ctx.ls+dp+0x24,image==20489?16:8); be32(ctx.ls+dp+0x30,256); be32(ctx.ls+dp+0x34,PARAM);
-    be32(ctx.ls+dp+0x38,64); be32(ctx.ls+dp+0x3c,CACHE);
-    if (image==20489) { be32(ctx.ls+dp+0x40,sizeof palette); be32(ctx.ls+dp+0x44,PALETTE); }
+    be32(ctx.ls+cp+0x24,worker_slot); be32(ctx.ls+cp+0x34,0x3ff10);
+    memcpy(ctx.ls+dp,descriptor,sizeof descriptor);
+    be32(ctx.ls+cp+0x2c,DESC_EA);
     ctx.gpr[0]._u32[0]=0x3ff00; ctx.gpr[1]._u32[0]=stack_top-32;
     ctx.gpr[1]._u32[1]=8192-32; ctx.gpr[3]._u32[0]=cp; ctx.gpr[4]._u32[0]=dp;
     ctx.image_id=image; ctx.spurs_job_services=1;
@@ -175,20 +206,23 @@ int main(int argc,char**argv)
         bin_size!=(image==20483?26592:29408)) return 2;
     if (image==20483) p5_job_6E7DE3E6_spu_recomp_register();
     else p5_job_A96F7BFC_spu_recomp_register();
+    make_descriptor(image);
+    const spu_native_job_invocation invocation={fp,binary,(uint32_t)bin_size,DESC_EA,descriptor,sizeof descriptor,image};
+    expected_stage_reads=image==20489?3:2;
     unsigned long total=0; uint64_t ref_ns=0,native_ns=0;
-    for (unsigned test=0;test<(image==20483?512u:1024u);test++) {
-        const unsigned edges[]={4,336,340,344,676,680,684,1016,1020,1024};
-        const unsigned edgesA[]={4,276,280,284,556,560,564,836,840,844,1024};
+    for (unsigned test=0;test<2048u;test++) {
+        const unsigned edges[]={1,2,3,4,5,6,7,8,337,338,339,340,341,342,343,679,680,681,682,683,1019,1020,1021,1022,1023,1024};
+        const unsigned edgesA[]={1,2,3,4,5,6,7,8,277,278,279,280,281,282,283,559,560,561,562,563,839,840,841,842,843,1024};
         unsigned n=image==20483 && test<sizeof edges/sizeof *edges?edges[test]:
-            image==20489 && test<sizeof edgesA/sizeof *edgesA?edgesA[test]:4*(1+random_word()%(MAX_N/4));
-        memset(guest,0xcd,sizeof guest); memset(guest+PARAM,0,256);
+            image==20489 && test<sizeof edgesA/sizeof *edgesA?edgesA[test]:1+random_word()%MAX_N;
+        worker_slot=test%4; const uint32_t dst=(test&4)?SRC:DST; memset(guest,0xcd,sizeof guest); memset(guest+PARAM,0,256);
         for (unsigned i=0;i<16;i++) mat[i]=bits(i%5==0?1.0f:0.0f);
         if (test%4!=0) for (unsigned i=0;i<16;i++)
             mat[i]=bits(((int32_t)(random_word()%4097)-2048)/1024.0f);
         for (unsigned i=0;i<16;i++) {
             be32(guest+PARAM+4*i,mat[i]); be32(guest+CACHE+4*i,bits(i%5==0?1.0f:0.0f));
         }
-        be32(guest+PARAM+0x40,SRC); be32(guest+PARAM+0x44,DST);
+        be32(guest+PARAM+0x40,SRC); be32(guest+PARAM+0x44,dst);
         be32(guest+PARAM+0x5c,n); be32(guest+PARAM+0x60,0x00180018);
         be32(guest+PARAM+0x64,0x00180018);
         for (unsigned i=0;i<n*6;i++) {
@@ -218,9 +252,12 @@ int main(int argc,char**argv)
         uint64_t start=ns(); stage(image);
         if (run(image)) return 1;
         ref_ns+=ns()-start;
-        event=0; start=ns();
-        int rc=image==20483?xrd6_job24(SRC,DST,n,mat,native_read,native_write,NULL):
-            xrdA_job28(SRC,DST,n,palette,PALETTE_MATRICES,native_read,native_write,NULL);
+        event=stage_reads=0; start=ns();
+        if(!xrd_native_prepare(&plan,&invocation,worker_slot,replay_range,replay_stage_read,NULL)||
+           stage_reads!=expected_stage_reads||plan.get_tag!=get_tags[worker_slot]||plan.put_tag!=worker_slot){
+            fprintf(stderr,"prepare failed image=%d test=%u stage=%u\n",image,test,stage_reads);return 1;
+        }
+        int rc=xrd_native_execute(&plan,native_read,native_write,NULL);
         native_ns+=ns()-start;
         if (rc || event!=dma_n || memcmp(guest,expected,sizeof guest)) {
             fprintf(stderr,"mismatch image=%d test=%u n=%u event=%u dma=%u rc=%d\n",image,test,n,event,dma_n,rc);
@@ -228,16 +265,16 @@ int main(int argc,char**argv)
         }
         total+=n;
     }
-    printf("image %d: %u synthetic differential cases passed, %lu compared vertices\n",image,image==20483?512u:1024u,total);
+    printf("image %d: %u synthetic differential cases passed, %lu compared vertices\n",image,2048u,total);
     printf("isolated stage+lift %.3f ms; native model %.3f ms (not gameplay)\n",ref_ns/1e6,native_ns/1e6);
     if (image==20483) {
         event=0;
-        if (!xrd6_job24(SRC,DST,3,mat,native_read,native_write,NULL) || event ||
+        if (!xrd6_job24(SRC,DST,0,mat,native_read,native_write,NULL) || event ||
             !xrd6_job24(SRC,SRC+8160,340,mat,native_read,native_write,NULL) || event ||
             !xrd6_job24(0xffffe010u,DST,340,mat,native_read,native_write,NULL) || event) return 1;
     } else {
         event=0;
-        if(!xrdA_job28(SRC,DST,3,palette,PALETTE_MATRICES,native_read,native_write,NULL)||event||
+        if(!xrdA_job28(SRC,DST,0,palette,PALETTE_MATRICES,native_read,native_write,NULL)||event||
            !xrdA_job28(SRC,SRC+7840,280,palette,PALETTE_MATRICES,native_read,native_write,NULL)||event||
            !xrdA_job28(0xffffe010u,DST,280,palette,PALETTE_MATRICES,native_read,native_write,NULL)||event)return 1;
         uint32_t invalid[28]={0},sentinel[28];
@@ -245,5 +282,20 @@ int main(int argc,char**argv)
         if(!xrdA_vertex28(sentinel,invalid,palette,16,4))return 1;
         for(unsigned i=0;i<28;++i)if(sentinel[i]!=0xcdcdcdcdu)return 1;
     }
+    /* Negative preflight: no native DMA callback may run on a decline. */
+    event=stage_reads=0;
+    if(xrd_native_prepare(&plan,&invocation,4,replay_range,replay_stage_read,NULL)||stage_reads||event)return 1;
+    descriptor[0x10]=1;
+    if(xrd_native_prepare(&plan,&invocation,0,replay_range,replay_stage_read,NULL)||stage_reads||event)return 1;
+    descriptor[0x10]=0;deny_range=1;
+    if(xrd_native_prepare(&plan,&invocation,0,replay_range,replay_stage_read,NULL)||stage_reads||event)return 1;
+    deny_range=0;expected[PARAM+0x54]=1;
+    if(xrd_native_prepare(&plan,&invocation,0,replay_range,replay_stage_read,NULL)||
+       stage_reads!=expected_stage_reads||event)return 1;
+    expected[PARAM+0x54]=0;stage_reads=0;
+    be32(expected+PARAM+0x60,0x00200020);
+    if(xrd_native_prepare(&plan,&invocation,0,replay_range,replay_stage_read,NULL)||
+       stage_reads!=expected_stage_reads||event)return 1;
+    puts("strict descriptor preflight rejection checks passed");
     return 0;
 }
