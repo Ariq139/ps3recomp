@@ -13,6 +13,7 @@
  */
 
 #include "spu_dma.h"
+#include "spu_job_capture.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
 #include "spu_lockstep.h"
@@ -1105,6 +1106,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
               for (int i = 0; i < 128; i++) if (w[i])
                   fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
+    SPU_CAP_CHANNEL(ctx,1,channel,v);
 
     /* The MFC parameter channels only latch a value in the context (see
      * mfc_channel_write); the command write is what reaches the engine. Store
@@ -1123,9 +1125,12 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
     if (channel_is_mfc(channel)) {
         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
          * not the plain GET/PUT the DMA engine would do. */
-        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
+        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v)) {
+            SPU_CAP_CMD_DONE(ctx);
             return;
+        }
         mfc_channel_write(mfc_for_owner(ctx), ctx, channel, v);
+        if (channel == MFC_Cmd) SPU_CAP_CMD_DONE(ctx);
         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
          * DMA completes synchronously, so the instant the program arms tag
          * notification (MFC_WrTagUpdate with a non-zero mode = any/all), the
@@ -1448,7 +1453,11 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
 /* ===========================================================================
  * Channel read (returns value in the preferred word slot)
  * ===========================================================================*/
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+static u128 spu_rdch_capture_impl(spu_context* ctx, uint32_t channel)
+#else
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
+#endif
 {
     spu_honour_stop_request(ctx);
     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
@@ -1548,10 +1557,23 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
     return spu_make_preferred_u32(v);
 }
 
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+u128 spu_rdch(spu_context* ctx, uint32_t channel)
+{
+    u128 result=spu_rdch_capture_impl(ctx,channel);
+    SPU_CAP_CHANNEL(ctx,2,channel,result._u32[0]);
+    return result;
+}
+#endif
+
 /* ===========================================================================
  * Channel count (rchcnt) -- how many entries can be read/written right now
  * ===========================================================================*/
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+static uint32_t spu_rchcnt_capture_impl(spu_context* ctx, uint32_t channel)
+#else
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+#endif
 {
     spu_honour_stop_request(ctx);
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
@@ -1744,6 +1766,15 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
     default:                 return 1;  /* default: channel ready */
     }
 }
+
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+{
+    uint32_t result=spu_rchcnt_capture_impl(ctx,channel);
+    SPU_CAP_CHANNEL(ctx,3,channel,result);
+    return result;
+}
+#endif
 
 /* ===========================================================================
  * Indirect-branch dispatch + function registry
