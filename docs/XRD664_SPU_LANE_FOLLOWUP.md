@@ -1,0 +1,105 @@
+# XRD664 SPU lane follow-up: reuse, contention and native attribution
+
+Base: master at `a7a26477c2091699714f8813a7fa57f288de6144`. PR #62 is already merged.
+The December 10 thread-attribution report places active host PCs in image
+20489 (A96F7BFCEB376D57) and image 20483. Five passive stack snapshots
+do not measure per-image CPU shares. The 13.73 FPS capture is a baseline,
+not a matched benchmark for this branch.
+
+## Scope
+
+Keep the direct lifted-job architecture. The separate resident SPURS policy
+scheduler already has persistent per-instance lanes; JQ host workers already
+persist, but each job must start with its required architectural register,
+local-store and DMA state. Do not substitute resident policy contexts for
+independent JQ job contexts or change the guest-visible SPU number.
+
+| Area | Implementation / activation |
+| --- | --- |
+| Host worker attribution | Name JQ threads `spu jq N` once on entry (Windows; the existing POSIX name helper is a no-op). This is a host diagnostic name only. |
+| Persistent host storage | Successful existing `SPU_JOB_RESET_WRITE_WATCH=1` resets no longer build a second unused overwritten-range reset plan. The original range/tail/full reset path still runs on write-watch failure. This is not persistence of guest LS contents. |
+| Contention | `SPURS_JQ_HEADER_MAILBOX=1` additionally requires `SPURS_JQ_WORKER_MAILBOX=1` and `SPURS_JQ_ALLOC_RECYCLE=1`. A dedicated exact-header mailbox per worker handles shared-image jobs after descriptor and image retirement. Image refcounts still retire under the original resource lock. A busy mailbox retains the combined locked recycler; shutdown drains mailboxes after joining workers. |
+| Reservation teardown | `SPU_JOB_SKIP_EMPTY_COH_UNREGISTER=1` additionally requires `SPU_MFC_PRIVATE_ENGINE=1` and the existing private job LS guard. Skip the registry lock only for a private-engine job with no listed holder, slot, index line, live count or valid reservation. PC-sampled or any listed/ambiguous context retains locked unregister. |
+| Watch contention | Remove a watch and report membership in one bucket traversal under the existing lock. Only actual removal decrements the global sharding exclusion count. The DMA poll callback wakes once per armed flag, not once per repeated producer write. Timeout, registration, normal retry, and guest completion predicates are unchanged. |
+| Native register code | Generation-time `PS3RECOMP_SPU_CFG_ENTRY_LIVENESS=1` with existing `PS3RECOMP_SPU_CFG_REGIONS=1` omits old-value loads only for registers definitely overwritten before first read in the unconditional first-entry prefix of an already validated closed integer loop. All written registers still commit. No FP, LS, interrupt or external-entry guard is relaxed. Requires re-lifting. |
+| Guest checkpoint attribution | Generation-time `PS3RECOMP_SPU_BLOCK_TRACE=1` inserts diagnostic calls at function entries, internal branch targets, merged entries after interrupt checks, and instruction gaps. Each record carries the canonical lifted PC and image ID, not a native sampled PC. Runtime `SPU_BLOCK_TRACE_EVERY` defaults to 64 per TU/thread; 1 records every checkpoint within the trace window (may fill it). Requires PS3_FTRACE and re-lifting. Calls inhibit some register-region/leaf optimization; do not benchmark diagnostic generated code. |
+| Repeated-DMA waits | `SPU_DMA_POLL_TRACE=1` with PS3_FTRACE records time spent in the existing one-ms backoff path, distinguishing Sleep, watch without a notification, and watch notified. The existing `SPU_DMA_POLL_WAKE=1` range checks decide whether to arm a watch. No watchdog limit, polling predicate, or producer notification coverage is changed. |
+
+The switches above do not enable the separate captured geometry loop
+experiments. Use the existing source-pinned replay/outline workflow for image
+20489, and discover candidates for 20483 only from its exact source and
+attributed observations. No title-specific generated files, captures, or
+native SPU patch PRs are merged by this change.
+
+## Capture and analysis
+
+Use a fresh build of the same title and exact original EBOOT, and record all
+effective flags, compiler, ISA, binary/source hashes and worker count.
+Separate diagnostics from baseline/optimized gameplay runs.
+
+For the normal native build, set SPU_JOBPROF=5, SPU_JOBPHASE=1,
+SPU_JOBCPU_EVERY=64 (or 1 for every profiled invocation),
+SPURS_JQ_CPU_WINDOW_JOBS=1024, SPU_DMA_POLL_TRACE=1 and a PS3_FTRACE
+window that starts after reaching the same battle scene. Enable existing
+PS3_FTRACE_LOCKS only for a separate high-frequency lock diagnostic.
+Use SPU_DMA_REPEAT_LOG for repeat-episode image/PC/EA attribution.
+
+Analyze one process log and one trace (their windows may differ):
+
+```sh
+python tools/xrd664_spu_profile_report.py --log run.stderr.txt --trace trace.txt
+python tools/xrd664_deadline_report.py trace.txt --target-fps 30
+```
+
+The new report aggregates periodic job CPU and phase deltas by image and
+fingerprint; trace aggregates are separate by image. It also ranks recorded
+checkpoint visits and splits repeat wait outcomes. Check record loss and
+unpublished spans. A deterministic checkpoint stride may alias periodic
+loops; compare multiple strides and use true time-weighted native sampling
+for CPU ranking. Never feed checkpoint visit counts into a tool expecting
+measured CPU samples without explicitly changing the metric. A notification
+is not proof of a changed guest predicate, and overlapping wall spans are
+not exclusive time or a causal critical path.
+
+## Validation performed
+
+Linux isolated tests (Clang C17 -O2 -g -Wall -Wextra -Werror,
+AddressSanitizer and UndefinedBehaviorSanitizer):
+- tests/test_xrd664_spu_followup.c (-pthread): 50,000 mailbox ownership
+  transfers with two consumer threads; 100,000 randomized watch membership
+  and callback-order operations (indexed and global); 256 private-cleanup
+  predicate combinations.
+- tests/test_xrd664_spu_trace_hooks.c: mocked notification before and during
+  park, duplicate wake suppression, sleep/no-notification/notification trace
+  modes, disabled trace clock reads, checkpoint stride, and range guards.
+- Python unittest: five tests covering 50,000 randomized liveness prefixes,
+  read-before-write rejection, periodic job deltas, image/fingerprint
+  grouping, malformed input, checkpoint visits, phase/lock/poll aggregation.
+
+The exact new/updated helper and fixture blob hashes match the isolated
+test copies. The generator integration fixture in tools/test_register_regions.py
+was added but not executed against the full generator. Production call sites
+and generator integration are source-reviewed only. Git clone/ls-remote fails
+DNS resolution in this container. Native Windows compilation, real JQ
+shutdown/descriptor/image ownership, reset parity, real reservation/wake
+behavior, generated-source replay, and gameplay/FPS remain unverified.
+
+## Next validation gates
+
+1. Run existing JQ integration and scheduler tests, including same-queue
+   service, copy async, ordering, SPU0 lease and queue shutdown; exercise the
+   header mailbox under image eviction and shutdown.
+2. Run existing job-context/write-watch/reset tests and compare all GPR/LS
+   state, DMA writes, exit and guest-visible completion before enabling the
+   reset and empty-unregister experiments.
+3. Run existing lockline, coherency, DMA repeat and SPU event tests on Windows
+   and POSIX; inspect notification and reservation semantics under contention.
+4. Run the complete lifter/register-region fixtures and differential native
+   replay. For 20489/20483, verify source, image, selected ISA and actual
+   activation. Native register allocation beyond validated regions, true
+   periodic CPU sampling and arbitrary wait-loop replacement remain gated.
+5. Benchmark one switch at a time against the same scene and workload.
+   Compare per-image CPU/phase costs, JQ ready/dispatch/retirement costs,
+   audio, guest output, p50/p95/p99 frame intervals and actual FPS. Do not
+   change worker count or the 200 us REF compatibility interval based on
+   passive stack snapshots.

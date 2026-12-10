@@ -87,6 +87,8 @@ enum ps3_ft_kind {
     PS3_FT_JQ_DESC_ALLOC = 42, /* who = host tid, a = queue slot, b = original descriptor EA */
     PS3_FT_JQ_SYNC_LOCK  = 43, /* who = host tid, a = queue slot, b = original tag mask */
     PS3_FT_D3D12_PRESENT_RESULT = 44, /* who = host tid, a = HRESULT, b = backbuffer index */
+    PS3_FT_SPU_CHECKPOINT = 45, /* who = host tid, a = image id, b = canonical lifted PC; visits, not time samples */
+    PS3_FT_SPU_DMA_POLL_WAIT = 46, /* who = host tid, a = image id, b = 0 sleep/1 watch unnotified/2 watch notified */
 };
 
 /* selectany (a COMDAT "any": one definition kept, every object sees the same

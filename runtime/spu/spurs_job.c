@@ -40,6 +40,7 @@
 #include "spu_job_profile.h"
 #include "spu_context.h"
 #include "spu_job_context_cache.h"
+#include "spu_job_cleanup_policy.h"
 #include "spu_job_reset_plan.h"
 #include "spu_job_reset_tail.h"
 #include "spu_stage_copy_plan.h"
@@ -268,11 +269,14 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         plan_cache_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
     spu_job_plan_cache* plans = plan_cache_mode == 2 ? &plan_cache : NULL;
+    /* Write-watch already clears every dirty LS page. Do not calculate a
+     * separate overwritten-range plan unless that reset actually fails. */
+    const int watched_reset=job_context_clear_watched_ls(ctx,ctx->ls_store,sizeof(ctx->ls_store));
     spu_job_reset_plan reset_plan;
-    int planned = reset_mode == 2 && image_copy && desc_copy &&
+    int planned = !watched_reset && reset_mode == 2 && image_copy && desc_copy &&
         spu_job_reset_cached(plans, &reset_plan, desc_copy, job_desc_size, size_bin,
                           size_io, size_out, size_stk, size_scr, n_dma, n_cache);
-    if (reset_tail_mode == 2 && image_copy && desc_copy) {
+    if (!watched_reset && reset_tail_mode == 2 && image_copy && desc_copy) {
         if (!planned) {
             reset_plan.count = reset_plan.saved = 0;
             if (spu_job_reset_append(&reset_plan, 0, size_bin))
@@ -281,7 +285,6 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
             (void)spu_job_reset_add_tail(&reset_plan, job_desc_size);
         }
     }
-    const int watched_reset=job_context_clear_watched_ls(ctx,ctx->ls_store,sizeof(ctx->ls_store));
     if (watched_reset) {
         const size_t ls_offset=offsetof(spu_context,ls_store);
         const size_t ls_end=ls_offset+sizeof(ctx->ls_store);
@@ -738,7 +741,19 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         fflush(stderr);
     }
 
-    spu_coh_unregister(ctx);   /* remove callbacks before releasing owned state */
+    /* An unpublished, private-engine job which never registered a holder
+     * has no registry observer to synchronize with at this boundary.
+     * Other contexts (including PC-sampled jobs) retain the locked path. */
+    static SPURS_JOB_TLS int skip_empty_coh;
+    if(!skip_empty_coh){
+        const char* e=getenv("SPU_JOB_SKIP_EMPTY_COH_UNREGISTER");
+        skip_empty_coh=e&&!strcmp(e,"1")?2:1;
+    }
+    if(!spu_job_empty_coh_cleanup(skip_empty_coh==2,private_mfc_active,
+        spu_private_job_ls(ctx),__atomic_load_n(&ctx->coh_listed,__ATOMIC_RELAXED),
+        ctx->coh_holder_slot,ctx->coh_index_line,ctx->coh_live_counted,
+        __atomic_load_n(&ctx->resv_valid,__ATOMIC_RELAXED)))
+        spu_coh_unregister(ctx);   /* remove callbacks before releasing owned state */
     if (private_mfc_active) {
         ctx->mfc_owner_identity = NULL;
         ctx->mfc_owner_engine = NULL;

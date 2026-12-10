@@ -6,6 +6,7 @@ architectural flags, preprocessor directives) are materialization barriers.
 This is not a full CFG/liveness pass. Keep runs short to bound live registers.
 """
 import re
+from spu_cfg_entry_loads import dead_entry_registers
 
 _REG = re.compile(r"ctx->gpr\[(\d+)\]")
 _ASSIGN = re.compile(r"\s*ctx->gpr\[(\d+)\] = ([^\n;]+);\s*")
@@ -151,7 +152,7 @@ _CFG_BRANCH = re.compile(
     r"goto (loc_[0-9A-Fa-f]+);\s*")
 
 
-def promote_spu_cfg_loops(lines, *, max_lines=64, max_regs=16):
+def promote_spu_cfg_loops(lines, *, max_lines=64, max_regs=16, elide_entry_loads=False):
     """Keep integer GPRs local across closed internal branches and a backedge.
 
     Exact decoded pure-assignment provenance is required. Every written GPR
@@ -223,8 +224,22 @@ def promote_spu_cfg_loops(lines, *, max_lines=64, max_regs=16):
             continue
         end, labels, reads, writes = chosen
         out.extend([lines[i], "    ; { /* closed SPU integer CFG loop */"])
+        dead = set()
+        if elide_entry_loads:
+            # Only the unconditional first-entry prefix, not later blocks.
+            # The existing region validator has excluded external entries.
+            prefix = []
+            for line in lines[i + 1:end + 1]:
+                if _CFG_LABEL.fullmatch(line) or _CFG_BRANCH.fullmatch(line):
+                    break
+                dest, rhs = _candidate(line, "spu")
+                prefix.append((dest, [int(r) for r in _REG.findall(rhs)]))
+            dead = dead_entry_registers(prefix)
         for r in sorted(reads | writes):
-            out.append(f"        u128 _cfg{r} = ctx->gpr[{r}];")
+            if r in dead:
+                out.append(f"        u128 _cfg{r};")
+            else:
+                out.append(f"        u128 _cfg{r} = ctx->gpr[{r}];")
         out.append(f"rr_cfg_{start}: ;")
         for line in lines[i + 1:end + 1]:
             label = _CFG_LABEL.fullmatch(line)

@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include "../../include/ps3emu/ps3_opt_env.h"
 #include "../../include/ps3emu/ps3_host_sched.h"
+#include "../../include/ps3emu/thread_name.h"
 #include "jq_scheduler_policy.h"
 #include <string.h>
 #include <stdatomic.h>
@@ -652,7 +653,7 @@ static unsigned s_alloc_count[JQ_ALLOC_CLASSES];
 /* One cross-thread retirement mailbox per worker and small size class.
  * A producer takes exclusive ownership by exchange. Only joined workers
  * publish, so shutdown can empty all remaining slots after joining. */
-#define JQ_MAILBOX_CLASSES 5u /* 256 B..4 KiB; larger allocations stay pooled */
+#include "jq_header_mailbox.h"
 static _Atomic(JqTask*) s_worker_mailbox[JQ_WORKER_MAX][JQ_MAILBOX_CLASSES];
 static int jq_worker_mailbox_enabled(void) {
     static atomic_int mode;
@@ -665,6 +666,17 @@ static int jq_worker_mailbox_enabled(void) {
     return v == 2;
 }
 
+static int jq_header_mailbox_enabled(void)
+{
+    static atomic_int mode;
+    int v=atomic_load_explicit(&mode,memory_order_relaxed);
+    if(!v){
+        const char* e=ps3_opt_env("SPURS_JQ_HEADER_MAILBOX");
+        v=e&&!strcmp(e,"1")?2:1;
+        atomic_store_explicit(&mode,v,memory_order_relaxed);
+    }
+    return v==2;
+}
 static int jq_recycle_enabled(void)
 {
     static atomic_int cached;
@@ -687,11 +699,10 @@ static JqTask* jq_alloc_task(u32 bytes)
 {
     if (!jq_recycle_enabled()) return (JqTask*)malloc(sizeof(JqTask) + bytes);
     const unsigned c = jq_alloc_class(bytes);
-    if (c < JQ_MAILBOX_CLASSES && jq_worker_mailbox_enabled())
+    const unsigned slot=jq_mailbox_slot(c,c==JQ_ALLOC_HEADER_CLASS&&jq_header_mailbox_enabled());
+    if (slot < JQ_MAILBOX_CLASSES && jq_worker_mailbox_enabled())
         for (unsigned w = 0; w < JQ_WORKER_MAX; ++w) {
-            if(!atomic_load_explicit(&s_worker_mailbox[w][c],memory_order_relaxed))continue;
-            JqTask* cached = atomic_exchange_explicit(&s_worker_mailbox[w][c], NULL,
-                                                      memory_order_acq_rel);
+            JqTask* cached=jq_mailbox_take(&s_worker_mailbox[w][slot]);
             if (cached) return cached;
         }
     jq_resources_lock();
@@ -718,11 +729,8 @@ static void jq_free_task_worker(JqTask* t, unsigned worker)
     if (recycle && !image && worker < JQ_WORKER_MAX && jq_worker_mailbox_enabled() &&
         !atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire)) {
         const unsigned c = jq_alloc_class(t->binary_size);
-        if (c < JQ_MAILBOX_CLASSES) {
-            JqTask* empty = NULL;
-            if (atomic_compare_exchange_strong_explicit(&s_worker_mailbox[worker][c],
-                    &empty, t, memory_order_release, memory_order_relaxed)) return;
-        }
+        if (c < JQ_MAILBOX_INLINE_CLASSES &&
+            jq_mailbox_offer(&s_worker_mailbox[worker][c],t)) return;
     }
     if (!image && !recycle) {
         free(t);
@@ -731,14 +739,27 @@ static void jq_free_task_worker(JqTask* t, unsigned worker)
     /* Shared-image headers have their own size class. Release the image
      * reference and recycle the private task in one pool-lock acquisition. */
     const unsigned c = recycle ? jq_alloc_class(image ? 0u : t->binary_size) : 0u;
+    /* The image reference MUST retire under its original resource lock.
+     * Only then may an exact-size private header cross to a producer. If
+     * our mailbox is occupied, preserve the combined locked recycler. */
+    const int header_mailbox=recycle&&image&&worker<JQ_WORKER_MAX&&
+        jq_worker_mailbox_enabled()&&jq_header_mailbox_enabled()&&
+        !atomic_load_explicit(&s_queue_shutdown_requested,memory_order_acquire)&&
+        !atomic_load_explicit(&s_worker_mailbox[worker][JQ_MAILBOX_HEADER_SLOT],memory_order_relaxed);
     jq_resources_lock();
-    const unsigned retired = jq_retire_locked(t, c, recycle,
+    const unsigned retired = jq_retire_locked(t, c, recycle&&!header_mailbox,
         image && jq_persist_images(),
         atomic_load_explicit(&s_queue_shutdown_requested, memory_order_acquire));
     jq_resources_unlock();
     /* No access to a recycled task after unlocking. Free only objects
      * whose ownership was returned by the retirement operation. */
     if (retired & JQ_RETIRE_FREE_IMAGE) free(image);
+    if(header_mailbox){
+        t->image=NULL;t->binary=NULL;
+        if(!atomic_load_explicit(&s_queue_shutdown_requested,memory_order_acquire)&&
+            jq_mailbox_offer(&s_worker_mailbox[worker][JQ_MAILBOX_HEADER_SLOT],t))return;
+        /* Joined-worker shutdown drains every mailbox, including headers. */
+    }
     if (!(retired & JQ_RETIRE_RECYCLED)) free(t);
 }
 static void jq_free_task(JqTask* t) { jq_free_task_worker(t, JQ_WORKER_MAX); }
@@ -924,6 +945,11 @@ static void* jq_worker_main(void* arg)
 #ifdef _WIN32
     { ULONG guard = 256u * 1024u; SetThreadStackGuarantee(&guard); }
 #endif
+    /* Serialize the one-time name helper's Windows API lookup at startup.
+     * Keep the name stable across image dispatches for external profilers. */
+    jq_lock();
+    ps3_thread_name("spu jq %u",worker_no);
+    jq_unlock();
     ps3_host_sched_apply("JQ",(int)worker_no);
     ps3_host_cpu_window cpu_window;
     ps3_host_cpu_window_init(&cpu_window,ps3_host_sample_every("SPURS_JQ_CPU_WINDOW_JOBS"));

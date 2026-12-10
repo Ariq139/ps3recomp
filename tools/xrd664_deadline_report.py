@@ -19,7 +19,7 @@ CATEGORIES = {
     15: "ppu_hle", 18: "jq_execute_wall", 20: "jq_snapshot_wait",
     29: "jq_prepare", 30: "jq_admit_wait", 32: "fifo_idle",
     37: "mfc_lock", 39: "reservation_lock", 42: "descriptor_alloc",
-    43: "jq_sync_lock",
+    43: "jq_sync_lock", 46: "spu_dma_poll_wait",
 }
 PHASES = ("lookup", "reset", "stage", "run", "teardown")
 

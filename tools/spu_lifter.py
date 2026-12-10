@@ -525,6 +525,8 @@ class SPULifter:
         self.branch_targets: set[int] = set()
         self.unsupported: dict[str, int] = {}
         self.trace = trace
+        # Diagnostic generation only; normal emitted code is unchanged.
+        self.block_trace = not trace and os.environ.get("PS3RECOMP_SPU_BLOCK_TRACE") == "1"
         self.float_regions = False
         self.gpr_region_length = 8
         self.fuse_mfc_setup = False
@@ -602,6 +604,12 @@ class SPULifter:
                     f"    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) "
                     f"{{ ctx->pc = {self._pc(insn.addr)}; g_spu_trampoline_fn = "
                     f"{self.prefix}spu_func_{insn.addr:08X}; return; }}")
+            if self.block_trace and (last_insn is None or
+                    last_insn.addr + 4 != insn.addr or insn.addr in internal or
+                    insn.addr in merged_starts):
+                # Canonical lifted address, not the runtime relocation delta.
+                # No write to guest PC or registers. This call is a region barrier.
+                func.body_lines.append(f"    spu_block_trace_visit(ctx, 0x{insn.addr:X}u);")
             c = self._translate(insn, func)
             if not self.trace:
                 c = shuffle_facts.rewrite(insn.mnemonic, c, SPU_PURE_GPR | SPU_FLOAT_GPR)
@@ -1229,6 +1237,8 @@ class SPULifter:
 
     def emit_source(self,header_name: str) -> str:
         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
+        if self.block_trace:
+            lines.append('#include "../../runtime/spu/spu_block_trace.h"')
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
         leaves = self._inlineable_leaves()
         for f in self.functions:
@@ -1250,7 +1260,8 @@ class SPULifter:
                                             ls=self.forward_private_ls,pair=self.pair_fma,
                                             ls_region=self.forward_private_ls and os.environ.get("PS3RECOMP_SPU_LS_REGION")=="1")
             if not self.trace and os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1":
-                body = promote_spu_cfg_loops(body)
+                body = promote_spu_cfg_loops(
+                    body, elide_entry_loads=os.environ.get("PS3RECOMP_SPU_CFG_ENTRY_LIVENESS") == "1")
             if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:
                 body = promote_register_regions(body, "spu", float_regions=self.float_regions,
                                                 max_run=self.gpr_region_length)

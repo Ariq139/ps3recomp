@@ -2074,9 +2074,8 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
                       enabled=e && !strcmp(e,"1");
                       __atomic_store_n(&wake,enabled,__ATOMIC_RELAXED);
                   }
-                  if (enabled && spu_dma_poll_range(ea,lsa,size,cmd))
-                      (void)spu_dma_poll_wait_hint((uint32_t)ea);
-                  else Sleep(1);
+                  spu_dma_poll_backoff((uint32_t)spu->image_id,(uint32_t)ea,
+                      enabled && spu_dma_poll_range(ea,lsa,size,cmd));
               }
           }
       } else {
