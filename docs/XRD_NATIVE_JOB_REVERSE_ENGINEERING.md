@@ -533,3 +533,117 @@ The next evidence required for the deferred graphics worker is actual
 The capture instructions include both registration IDs. Image 20493
 ( B60721C9C1AA64F2 ) and 20482 ( C2810FE1F32B0D47 ) remain other high-cost
 targets; their native algorithms have not been validated in this batch.
+
+## Batch 8: B60721C9C1AA64F2 (20493) transform-publication mode
+
+The XRD archive's original image is 18,320 bytes. Its SHA-256 is
+f7ba81dd2e79a1e392eebd8be29f1484175a0085e623d95008e097b851915c61.
+Appending 112 zero bytes to that binary reproduces the SHA-256
+c0656986a0311f364fabf3144ca4f13594d183205af5a2fba2f37afcc98fac65
+of NPEB02436 prescan region 24594 (18,432 bytes), with matching
+16-byte identifier. Verified from the supplied Release registration
+manifest, not a live submitted Release descriptor. Its actual job
+length/fingerprint and ABI must still be captured before declaring
+the native implementation applicable to Release.
+
+### Recovered workload
+
+The Context2 CRT enters at 0x37E8, initializes at 0x3878, then runs
+0x28D8. The staged input list is converted into LS pointers around
+0x3718; the main path checks first-block +0xBC bit 2 and +0x14, then
+calls the transform/DMA routine at 0x30. Additional branches around
+0x2B58, 0x2CC4, 0x2F74 and 0xBC0 are not replaced.
+
+The new model is a complete single-transform publication mode, not
+instruction-by-instruction execution. The strict fixture uses:
+
+- 256-byte descriptor; input DMA list with 192-byte and 112-byte
+  entries; 512-byte IO region; 8192-byte stack; no cache, scratch,
+  separate output, in/out flag or descriptor user extensions.
+- Context2 + kernel overlay flags 3, selector 0, default manager
+  interface at context+0x30 and service 0x3FF10.
+- First input block +0x14 = 1, +0xBC = 4 or 20 (decimal);
+  all other bytes zero. Second block +0x20 = first block's guest EA
+  and +0x24 = transform base EA, all other bytes zero.
+- Both EAs aligned to 16 bytes, disjoint, with full transfer spans
+  in range. Initial 16-byte transform metadata all zero.
+
+The 48-byte transform input consists of three BE 16-byte vectors:
+translation, quaternion (x,y,z,w), and scale. The lift doubles
+quaternion components using FA, constructs the diagonal and
+off-diagonal terms using FM/FMA/FNMS in the exact lifted order,
+then scales the three rows and inserts translation with homogeneous
+W = 1. The native model uses direct vector-valued matrix arithmetic,
+with no SPU register file or LS in execution. It neither renormalizes
+the quaternion nor substitutes ordinary host floating arithmetic.
+
+All five ordered ordinary DMA transfers in the supported mode:
+
+| Order | Command | Guest address | Bytes | Tag |
+|---:|---|---|---:|---:|
+| 1 | GET | transform base + 192 | 16 | 3 |
+| 2 | GET | transform base + 144 | 48 | 4 |
+| 3 | PUT | transform base + 80 | 64 | 6 |
+| 4 | PUT | transform base + 16 | 64 | 6 |
+| 5 | PUT | first input block EA + 188 | 4 | 0 |
+
+The two matrices are identical in this no-parent mode. The final
+control word clears mask 0x14. A parent/dependency metadata value
+outside the tested all-zero block is rejected before any PUT;
+this is terminal in the replay model, not authorization to reread
+live guest inputs or replay after effects. The full dependent
+transform, child lists, other control bits, and other descriptor
+and ABI shapes require separate recovery and actual captures.
+
+### Verified fresh build
+
+```sh
+sh tests/run_xrd_b607_transform.sh /path/to/extracted/archive
+# Optional header-source root for reproduction:
+sh tests/run_xrd_b607_transform.sh /path/to/extracted/archive /path/to/baseline-source
+```
+
+Local fresh script execution verified 95 SHA-256 manifest entries and
+the 18,320-byte image fingerprint, compiled the unchanged original
+lift with Clang 17 AVX2 -O0 -ffp-contract=off, and compiled the new
+test/adapter/model with -O1 and ASan/UBSan. The historical November
+baseline-source headers were used. The reference object was not
+sanitizer-instrumented. The minimal reference runner accepts ordinary
+GET/PUT and synchronous completed-tag reads; other channels and
+manager service calls fail. No such unsupported path occurred in
+the passing fixtures. This is not a full runtime or Windows build.
+
+Results: 2,048 deterministic cases (1,536 randomized finite TRS
+patterns and 512 arbitrary SPU single bit patterns), both control
+flag values, randomized aligned EAs. All 10,240 ordered DMA
+command/address/size/tag records and every byte of the 1-MiB isolated
+guest arena matched. Three descriptor/ABI/parameter declines per
+case, and separate range, alignment, overlap, flag and dependency
+metadata rejection checks passed. No publication occurs for the
+nonzero metadata rejection. Exact tested local Git blobs match:
+```
+runtime/spu/spu_native_xrd_b607_transform.h 92de15afcae5687521dba653d6a3af0c65f6126c
+tests/test_xrd_b607_transform.c             47a57e07d897bca9aaebf0fd4a05e143f8825521
+tests/run_xrd_b607_transform.sh             4dcb0ce3730f74a87550c67e9d7282f19ac37961
+```
+
+No comparative timing is claimed: the reference was built at -O0
+for correctness testing. The four previous workload fixtures were
+not rerun in this batch. This is a standalone differential test;
+the general SPURCAP1 replay executable has not yet been extended
+for this fifth fingerprint. The production registry remains empty.
+The full clone attempt still fails DNS, so current-runtime and
+Windows integration remain unverified.
+
+### Video target is a separate execution contract
+
+The supplied embedded SPU ELF includes literal identifiers CRI
+DCT/PS3SPU Ver.2.043, CRI MPV/PS3SPU Ver.2.106, and Sofdec2.
+The XRD and Release spu_workloads.c register the embedded image as
+ID 1, fingerprint 508027084E0313BE and .text fingerprint
+1576D649873C45DF, at guest entry 0x3050. It is not an ordinary
+SPURS JQ job. Adding ID 1 to the existing job-capture filter does
+not capture that persistent thread: it needs a separate thread
+protocol/entry-state and frame-payload capture with mailbox and
+DMA semantics. No video algorithm replacement was attempted in
+this batch. Do not assume the transform model accelerates movies.
