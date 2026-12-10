@@ -639,3 +639,105 @@ verified. The previous FMA commit is present on PR #63. Git ls-remote
 still fails DNS, so production wrapper/target wiring is source-reviewed,
 not full-title compiled. No Windows integration, combined production
 regression suite, generated-job replay or gameplay/FPS measurement.
+
+
+## Follow-up: insertion-control tables and bounded LS/GPR regions (Dec 10)
+
+The supplied 23 job C lifts contain 6,427 direct insertion-control helper
+calls (C(B/H/W/D)D/X), including 5,350 CWD calls. Image 20483 contains 186
+such calls, image 20489 contains 182. The two hot images have 3,712 direct
+LS read and 1,675 LS write calls combined. These are static source counts,
+not measured dynamic frequencies.
+
+### Native insertion controls
+
+Extend the existing PS3RECOMP_XRD664_X86_BYTE_MASKS override (no new
+build flag) to all eight insertion-control generators. Their address
+dependence is bounded to the low four bits. A total of 30 immutable
+16-byte controls (480 bytes, potentially replicated across TUs) replaces
+variable byte/halfword/word/dword stores into a temporary or the existing
+CWD comparison/blend. Preserve all architectural control words and
+the preferred-slot byte ordering. Address addition in the new path is
+unsigned and wraps before selecting the low bits. The original helpers,
+including CWD reference, remain available. SSE4.1 non-scalar x86 only;
+no new ISA flags, no re-lift. The dynamic general SHUFB decoder itself is
+unchanged; this change precomputes control generation rather than proving
+an elimination of repeated dynamic selector decoding.
+
+Clang C17 SSE4.1-only and AVX2 ASan/UBSan fixtures passed 1,280,000
+control and composed-SHUFB comparisons per build, including immediate
+and indexed address additions and random data. The exact control table
+and tested fixture/benchmark blob hashes match. Synthetic AVX2 pinned
+one-logical-CPU benchmark, 1,024 resident random addresses, 18,000 passes
+per timed call, seven alternating-order pairs: median CWD control
+generation 0.516 -> 0.290 ns/vector (43.8% lower), including input load
+and accumulation. The old benchmark uses a copied previous SSE4.1
+compare/blend, not the full title. Byte/halfword/dword copied stack
+construction also improved in this fixture; their timings are not
+representative of necessarily inlined use in real lifted functions.
+
+```sh
+clang -std=c17 -O2 -msse4.1 -mno-avx -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_x86_insert_masks.c -o /tmp/test_insert
+/tmp/test_insert
+clang -std=c17 -O3 -mavx2 -UNDEBUG tests/bench_spu_x86_insert_masks.c -o /tmp/bench_insert
+/tmp/bench_insert
+```
+
+### LS/GPR regions
+
+Generation-time PS3RECOMP_SPU_LS_GPR_REGIONS inherits the XRD profile
+and requires PS3RECOMP_PROMOTE_SPU_GPRS. Independent explicit OFF values
+remain respected. It operates on remaining original provenance-tagged
+statements after the existing MFC/LS/pair and closed-CFG passes, before
+ordinary GPR promotion. A candidate must have contiguous decoded PCs,
+4..16 statements, at most 16 distinct GPRs, at least two LS operations,
+a proven by-value integer/helper assignment and useful cross-LS local
+reuse. Extra by-value helpers (including general dynamic SHUFB) retain
+their existing extra-region option. No floating arithmetic/conversion,
+context-aware instructions, synthesized shuffles, labels, channel calls,
+interrupt checks or unknown text crosses the region.
+
+The fast arm requires both SPU_LS_PROBES=0 and the existing
+spu_ls_forward_allowed(ctx) private-job and interrupt guard. All original
+LS reads and writes remain in program order through the original
+accessors, even for aliasing and wrapped addresses. Reuse C locals for
+previously defined GPRs, including load results and subsequent address/
+store operands; materialize every written GPR on exit. The original
+statement sequence remains in the fallback. Compile-time probe-enabled
+builds select the original path. The profile does not disable probes;
+explicitly select PS3RECOMP_SPU_LS_PROBES=OFF only for a suitable
+performance build. Re-lift required. This pass exposes more local values
+to the host compiler and may help common shuffle-control decoding; no
+measured native register-spill or whole-job speedup is claimed.
+
+A text-only shape scan of the existing 23 job lifts, with line adjacency
+used as an illustrative proxy for decoded PC provenance, found 1,530
+candidate regions, 123 in image 20483 and 119 in image 20489. This is not
+a re-lift or guaranteed activation count: the real pass requires decoder
+tags and rejects prior rewritten regions.
+
+Validation: tools/test_spu_ls_gpr_regions.py passed its boundary/provenance
+fixture and compiled differential C fixture (Clang C17 -O2 ASan/UBSan,
+1,040 cases per probe setting, 2,080 total). Sixty-five source sequences
+with eight randomized initial states and both private-guard outcomes;
+compare all 128 GPRs, the full 256 KiB LS, and the ordered address/value/
+diagnostic access log. Includes register/address aliases, unaligned and
+wrapped addresses, dynamic SHUFB and mixed integer operations.
+The fixture uses a mock context and scalar LS/instruction helpers, not
+the real runtime. Existing register-region shape fixture, four prior
+region/liveness Python tests and the flag resolver's 125 precedence
+combinations plus diagnostic isolation passed. Tested generator, policy
+and fixtures verified by Git blob hash.
+
+```sh
+python tools/test_spu_ls_gpr_regions.py
+python tools/test_spu_xrd_flags.py
+python tools/test_register_regions.py
+```
+
+Fresh-generation CMake dependencies and pipeline provenance include the
+new module. Production lifter/wrapper integration remains source-reviewed.
+Git ls-remote fails DNS in the execution environment; no full checkout,
+Windows build, actual title re-lift, production LS/spill benchmark or
+gameplay FPS measurement. The archive contents are unchanged and not
+committed.

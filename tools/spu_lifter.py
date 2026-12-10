@@ -54,6 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from register_regions import (_candidate, SPU_PURE_GPR, SPU_FLOAT_GPR, SPU_EXTRA_GPR, PureGprLine,
                               promote_register_regions, promote_spu_cfg_loops)
 from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
+from spu_ls_gpr_regions import LS_GPR_MNEMONICS, promote_spu_ls_gpr_regions
 from spu_const_shuffle import ShuffleFacts
 from spu_opt_flags import add_spu_optimization_arguments, apply_spu_optimization_arguments
 from spu_xrd_flags import xrd_region_enabled
@@ -595,6 +596,8 @@ class SPULifter:
         # leaf inlining, closed CFG and LS/MFC transforms retain their gates.
         if (self.float_regions or xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS")) and xrd_region_enabled("PS3RECOMP_SPU_EXTRA_REGIONS"):
             pure |= SPU_EXTRA_GPR
+        ls_gpr = (xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS") and
+                  xrd_region_enabled("PS3RECOMP_SPU_LS_GPR_REGIONS") and not self.trace)
         leaf_inline = os.environ.get("PS3RECOMP_SPU_INLINE_LEAVES") == "1" and not self.trace
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
@@ -640,7 +643,8 @@ class SPULifter:
                 region = (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma) and not self.trace
                 if ((promote_gprs and insn.mnemonic in pure) or
                         (leaf_inline and insn.mnemonic in SPU_PURE_GPR) or
-                        (region and insn.mnemonic in REGION_MNEMONICS)):
+                        (region and insn.mnemonic in REGION_MNEMONICS) or
+                        (ls_gpr and insn.mnemonic in LS_GPR_MNEMONICS)):
                     emitted = PureGprLine(emitted, "spu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
@@ -1267,6 +1271,10 @@ class SPULifter:
             if not self.trace and xrd_region_enabled("PS3RECOMP_SPU_CFG_REGIONS"):
                 body = promote_spu_cfg_loops(
                     body, elide_entry_loads=xrd_region_enabled("PS3RECOMP_SPU_CFG_ENTRY_LIVENESS"))
+            if (not self.trace and xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS")
+                    and xrd_region_enabled("PS3RECOMP_SPU_LS_GPR_REGIONS")):
+                body = promote_spu_ls_gpr_regions(
+                    body, extra_spu=xrd_region_enabled("PS3RECOMP_SPU_EXTRA_REGIONS"))
             if (self.float_regions or xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS")) and not self.trace:
                 body = promote_register_regions(body, "spu", float_regions=self.float_regions,
                     max_run=self.gpr_region_length,

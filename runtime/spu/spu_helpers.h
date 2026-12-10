@@ -90,6 +90,7 @@ static inline uint8x16_t spu__iota(void) {
 #include <immintrin.h>
 #if defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
 #include "spu_x86_byte_masks.h"
+#include "spu_x86_insert_masks.h"
 #endif
 #define SPU__XI static inline __attribute__((always_inline))
 SPU__XI __m128i spu__xl(u128 a) { __m128i v; memcpy(&v, &a, 16); return v; }
@@ -2235,9 +2236,22 @@ static inline u128 spu_cdd_pos(int pos) {
     r._u32[w] = 0x00010203u; r._u32[w + 1] = 0x04050607u;
     return r;
 }
+static inline u128 spu_cwd_ref(u128 a, int i7){ return spu_cwd_pos((int)a._u32[0]+i7); }
+#if SPU_X86 && defined(SPU_X86_BYTE_MASKS) && SPU_X86_BYTE_MASKS
+/* The same byte-mask profile covers insertion controls. The address
+ * addition is unsigned; only its low four bits participate. Keep the
+ * original position helpers and reference path independent. */
+static inline u128 spu_cbd(u128 a, int i7) { return spu__xs(spu_insert_mask(a._u32[0]+(uint32_t)i7,1)); }
+static inline u128 spu_chd(u128 a, int i7) { return spu__xs(spu_insert_mask(a._u32[0]+(uint32_t)i7,2)); }
+static inline u128 spu_cwd(u128 a, int i7) { return spu__xs(spu_insert_mask(a._u32[0]+(uint32_t)i7,4)); }
+static inline u128 spu_cdd(u128 a, int i7) { return spu__xs(spu_insert_mask(a._u32[0]+(uint32_t)i7,8)); }
+static inline u128 spu_cbx(u128 a, u128 b) { return spu__xs(spu_insert_mask(a._u32[0]+b._u32[0],1)); }
+static inline u128 spu_chx(u128 a, u128 b) { return spu__xs(spu_insert_mask(a._u32[0]+b._u32[0],2)); }
+static inline u128 spu_cwx(u128 a, u128 b) { return spu__xs(spu_insert_mask(a._u32[0]+b._u32[0],4)); }
+static inline u128 spu_cdx(u128 a, u128 b) { return spu__xs(spu_insert_mask(a._u32[0]+b._u32[0],8)); }
+#else
 static inline u128 spu_cbd(u128 a, int i7){ return spu_cbd_pos((int)a._u32[0]+i7); }
 static inline u128 spu_chd(u128 a, int i7){ return spu_chd_pos((int)a._u32[0]+i7); }
-static inline u128 spu_cwd_ref(u128 a, int i7){ return spu_cwd_pos((int)a._u32[0]+i7); }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_cwd(u128 a, int i7) {
     static const uint32_t base[4] = {0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu}, lane[4] = {0, 1, 2, 3};
@@ -2257,6 +2271,7 @@ static inline u128 spu_cbx(u128 a, u128 b){ return spu_cbd_pos((int)(a._u32[0]+b
 static inline u128 spu_chx(u128 a, u128 b){ return spu_chd_pos((int)(a._u32[0]+b._u32[0])); }
 static inline u128 spu_cwx(u128 a, u128 b){ return spu_cwd_pos((int)(a._u32[0]+b._u32[0])); }
 static inline u128 spu_cdx(u128 a, u128 b){ return spu_cdd_pos((int)(a._u32[0]+b._u32[0])); }
+#endif /* SPU_X86_BYTE_MASKS insertion controls */
 
 /* ---- Phase 3: rotate-and-mask family ---- */
 static inline u128 spu_rotm_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=(0-b._u32[i])&0x3F; r._u32[i]=(sh>31)?0:(a._u32[i]>>sh); } return r; }

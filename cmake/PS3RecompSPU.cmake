@@ -21,7 +21,7 @@ function(ps3recomp_generate_spu output_dir)
     endforeach()
     foreach(tool IN ITEMS build_spu_workloads.py spu_program_pipeline.py spu_elf.py
                           extract_spu_images.py spu_lifter.py find_spu_functions.py spu_disasm.py
-                          spu_xrd_flags.py register_regions.py spu_cfg_entry_loads.py)
+                          spu_xrd_flags.py register_regions.py spu_cfg_entry_loads.py spu_ls_gpr_regions.py)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PS3RECOMP_DIR}/tools/${tool}")
     endforeach()
     # Fresh generated sources inherit the build profile, unless the caller

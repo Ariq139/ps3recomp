@@ -21,7 +21,7 @@ optimizations. The profile remains experimental.
 | PS3RECOMP_XRD664_SSE_ESTIMATES | OFF | ON (SSE2-compatible compilation) |
 | PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT | OFF | ON (AVX2 TUs only) |
 | PS3RECOMP_XRD664_SSE_FLOAT_COMPARE | OFF | ON (SSE2 TUs only) |
-| PS3RECOMP_XRD664_X86_BYTE_MASKS | OFF | ON (SSE4.1 TUs only) |
+| PS3RECOMP_XRD664_X86_BYTE_MASKS | OFF | ON (SSE4.1 TUs; byte permutations and insertion controls) |
 | PS3RECOMP_XRD664_AVX2_FLOAT_MUL | OFF | ON (AVX2 TUs only) |
 | PS3RECOMP_XRD664_AVX2_FMA_PACK | OFF | ON (AVX2 TUs without fast math) |
 | PS3RECOMP_XRD664_AVX2_FLOAT_TO_INT | OFF | ON (AVX2 TUs only) |
@@ -87,7 +87,12 @@ $env:PS3RECOMP_XRD_OPTIMIZE = '1'
 ```
 
 This enables PS3RECOMP_PROMOTE_SPU_GPRS, PS3RECOMP_SPU_EXTRA_REGIONS,
-PS3RECOMP_SPU_CFG_REGIONS and PS3RECOMP_SPU_CFG_ENTRY_LIVENESS by default.
+PS3RECOMP_SPU_CFG_REGIONS, PS3RECOMP_SPU_CFG_ENTRY_LIVENESS and
+PS3RECOMP_SPU_LS_GPR_REGIONS by default. The last pass also requires the
+straight-line GPR promotion switch; its fast arm is only active in
+private, interrupt-disabled job contexts with LS probes already compiled
+out using the independent PS3RECOMP_SPU_LS_PROBES=OFF build override.
+The default probe setting remains ON; XRD never disables diagnostics.
 Individual generation environment values override the group. The CMake
 fresh-generation helper also passes the group to the lifter for an ON build
 unless the environment explicitly overrides it. Existing --optimize CLI

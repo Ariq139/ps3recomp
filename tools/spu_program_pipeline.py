@@ -93,7 +93,7 @@ def build_programs(args, registry_writer):
         # source/options/input can never validate an old registration implicitly.
         tool_names = ['spu_program_pipeline.py', 'build_spu_workloads.py', 'spu_elf.py',
                       'find_spu_functions.py', 'spu_disasm.py', 'spu_xrd_flags.py',
-                      'register_regions.py', 'spu_cfg_entry_loads.py']
+                      'register_regions.py', 'spu_cfg_entry_loads.py', 'spu_ls_gpr_regions.py']
         tool_paths = [Path(__file__).with_name(n) for n in tool_names] + [Path(args.lifter).resolve()]
         handled = json.loads(Path(args.handled).read_text()) if getattr(args, 'handled', None) else {}
         pinned_ids = json.loads(Path(args.image_ids).read_text()) if getattr(args, 'image_ids', None) else None
