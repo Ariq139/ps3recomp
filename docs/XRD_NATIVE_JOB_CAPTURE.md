@@ -137,3 +137,90 @@ and Windows builds have not yet run (remote clone DNS is blocked in this
 environment); the current branch hook edits were checked against the
 connected repository source. This is a capture diagnostic, not a validated
 native replacement or a measured gameplay speedup.
+
+## Offline differential replay of captured jobs
+
+On AVX2-capable Linux with Clang and Python 3.9+, extract the original
+user-supplied image/lift archive, and run from the PR #64 checkout:
+
+    python tests/run_xrd_capture_replay.py /path/to/extracted/archive /path/to/spu_replay/run-directory
+
+The runner checks the archive SHA-256 manifest (including the exact raw
+binaries and lift sources/headers used), builds the two unmodified lifts
+and the independent native models once, then checks each local .spcap in
+a separate process with a 15-second replay limit. Use only trusted local
+captures and archives; this is not a sandbox for arbitrary guest code.
+
+The reference runner restores the recorded initial register words and LS
+bytes, verifies the fingerprint, image size, and staged image bytes
+(except the documented kernel-context overlays), then replays the
+captured channel sequence. GET and channel-read values are supplied
+by the recording; PUT bytes and requested DMA/channel operands must
+match, in order. The replay requires the supported manager-return
+sentinel and matching status/stop state. It implements only the ordinary
+MFC and decrementer/tag channels needed by the recovered paths.
+It does not reproduce arbitrary scheduler or channel behavior.
+
+The native model prepares its plan using the captured descriptor and
+staged IO/cache snapshots at the Context2 pointers, using the Context2
+selector rather than the host-worker index. GET callbacks supply recorded
+payloads in order; PUT callbacks check their bytes, EAs, lengths and
+tags without modifying a live guest arena. The range predicate checks
+32-bit span geometry, not real VM ownership or commitment. No reference
+or native invocation touches live title memory.
+
+Per-file outcomes:
+
+- matched: the supported lifted reference and native workload agree with
+  the captured transcript and all ordinary PUT payloads.
+- native-declined: the reference matches, but the strict native ABI,
+  descriptor or format gate rejects the capture.
+- unsupported: e.g. another fingerprint, flagged capture, unsupported
+  completion, or staged binary mismatch.
+- mismatch: the reference or native replay does not match the recording.
+- malformed, crash, timeout: no correctness conclusion.
+
+A matched result is conditional on the captured reads and the selected
+helper/compiler semantics. It is not independent validation of
+decrementer timing, global memory interleaving, coherence, queue retirement,
+or frame performance. Different generated lift/runtime versions can
+produce replay mismatches; provide the exact title build information.
+The 20484 and 103 captures are useful for reverse engineering but do not
+yet have native models in this runner. Native-declined and unsupported
+records are not counted as successful replacements.
+
+### Synthetic capture round-trip regression
+
+    python tests/run_xrd_capture_replay.py /path/to/extracted/archive --self-test --sanitize
+
+An optional --headers /path/to/header-source-root selects a specific
+runtime/header baseline. Locally, Clang 17 AVX2 -O1 -ffp-contract=off
+with the archived November baseline headers was used. ASan/UBSan
+instrumented the new fixture/capture writer and replay/native code,
+not the unchanged original lifted objects.
+
+Results:
+- All 95 archive checksums verified.
+- The synthetic differential fixture ran 2048 cases per image, covering
+  2,076,780 vertices. Its optional recorder emitted the first 32 cases
+  per image, including tails, slots, chunk boundaries and in-place output.
+- All 64 synthetic .spcap files matched both the lifted reference
+  (channel sequence and PUT bytes) and native models (ordered transfers
+  and PUT bytes).
+- Six negative cases classified correctly: corrupt PUT, altered channel
+  write, flagged/truncated recording, incompatible ABI tag (reference
+  passes but native declines), staged image corruption, and malformed
+  file length.
+- The existing noncapture differential script passed again with all
+  4096 cases. The additional header copy keeps its historical-header
+  build supported.
+
+Exact tested blob IDs:
+  tests/replay_xrd_capture.c 0f9d3b9a0c35243b9506905873fb99f27ea94ec6
+  tests/run_xrd_capture_replay.py ec6154d09430653d5be70c699ba0c2b629d544e7
+  tests/test_xrd_native_jobs.c c3f3377092e475d87e8cb19234f638df3b3c6518
+  tests/run_xrd_native_jobs.sh bae199785cf823e38de1600fcd38a7d2f5b53fc4
+
+No genuine title .spcap files have been supplied yet. Full current-runtime
+Windows integration remains unverified (GitHub clone DNS failure persists).
+No live-job activation or new performance claim follows from this test.
