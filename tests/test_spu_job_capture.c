@@ -25,6 +25,11 @@ static void run(unsigned image,unsigned mode)
         if(mode!=1)SPU_CAP_TRANSFER(c,MFC_GET_CMD,0x2000,mode==2?0x100010:0x100000,16,c->ls+0x2000);
         SPU_CAP_CMD_DONE(c);
         SPU_CAP_CHANNEL(c,2,MFC_RdTagStat,8);
+        /* A later PUT must not change the already captured GET bytes. */
+        c->ls[0x2000]=0x5a;c->mfc_eal=0x200000;c->mfc_tag=0;
+        SPU_CAP_CHANNEL(c,1,MFC_Cmd,MFC_PUT_CMD);
+        SPU_CAP_TRANSFER(c,MFC_PUT_CMD,0x2000,0x200000,16,c->ls+0x2000);
+        SPU_CAP_CMD_DONE(c);
         if(mode==3){SPU_CAP_CHANNEL(c,1,MFC_Cmd,MFC_GETLLAR_CMD);SPU_CAP_CMD_DONE(c);}
         if(mode==4)for(unsigned k=0;k<10000;++k)SPU_CAP_CHANNEL(c,3,MFC_RdTagStat,1);
         SPU_CAP_END(c,1,1,0,0,0,0);
