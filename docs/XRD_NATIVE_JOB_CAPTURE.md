@@ -295,3 +295,28 @@ only changes the diagnostic ID; it does not establish a live Release
 submission identity. No five-image aggregate build was run in this
 batch. The next profiling target 20482 can be added to a separate
 capture run; do not infer its input format from the vertex models.
+
+### Batch 10: C281 reference-only replay (20482)
+
+Use a separate capture run with the existing recorder:
+
+    $env:SPU_NATIVE_CAPTURE_IMAGES = "20482"
+
+Collect at least 100 completed jobs from gameplay if possible, and retain
+both the capture files and associated profile. The fingerprint must be
+C2810FE1F32B0D47 (25,696 bytes). To check the captures against the original
+lift without enabling any candidate native implementation:
+
+    python tests/run_xrd_c281_probe.py EXTRACTED_ARCHIVE CAPTURE_DIRECTORY --headers HEADER_SOURCE_ROOT
+
+The synthetic self-test is:
+
+    python tests/run_xrd_c281_probe.py EXTRACTED_ARCHIVE --self-test --headers HEADER_SOURCE_ROOT
+
+The runner classifies matching reference transcripts as reference-matched;
+this is not native equivalence. In the fresh synthetic regression, all
+32 reference captures and five negative cases passed. The independent-record
+two-matrix arithmetic hypothesis failed 2037 of 2048 whole-arena comparisons,
+although its 6110 DMA records matched. It remains a test-only negative
+control. Actual title captures are required to identify the record and
+rolling-buffer contract. There is no C281 production registry entry.
