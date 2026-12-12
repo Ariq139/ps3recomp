@@ -2,9 +2,9 @@
 #define PS3RECOMP_SPU_NATIVE_JOBS_XRD_H
 #include "spu_native_job_registry.h"
 
-/* Append only independently verified workload implementations, before the
- * sentinel. No target fingerprints are executable until their full contracts
- * have been recovered and replayed. No game binaries are embedded here. */
+/* The pre-staging registry stays empty: no replacement has been authorized
+ * to bypass the manager lifecycle. The explicitly gated staged runtime has
+ * its own three-entry registry in spu_native_xrd_runtime.c. */
 static const spu_native_job_replacement spu_xrd_native_jobs[] = {
     {0, 0, NULL, 0, NULL, NULL, NULL}
 };
