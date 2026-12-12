@@ -708,3 +708,107 @@ comparison at parameter +0x62, 8192-byte scratch partitioning and
 tag selection from a table. Do not apply the existing 24/28-byte
 rigid model without new differential evidence. The 20493 dependent
 transform and the embedded video thread protocol also remain unresolved.
+
+## Batch 10: C281 image 20482, reference-only recovery
+
+The supplied registration source maps C2810FE1F32B0D47 to 0x5002
+(20482) with Context2 and selector zero. Raw length is 25,696 bytes.
+Entry transfers to 0x5140, calls CRT initialization at 0x51D0 and
+the main routine at 0x30. The descriptor's input list is converted
+into staged pointers around 0x3008. The transform code reads both
+the IO matrix and a second matrix through the cache pointer. It also
+contains packed-direction conversion, normalization, rolling shuffle
+buffers, and a branch to an additional processing path around 0xCE0.
+
+The synthetic reference fixture has a 256-byte descriptor, one
+256-byte IO block, one 64-byte cache matrix, 32 KiB scratch,
+8192-byte stack, no separate output allocation, Context2 flags 3,
+selector 0 and default manager interface. IO words +0x40/+0x44
+hold source/destination EA, +0x5C the count, and +0x60/+0x64 both
+hold 0x00100010 in this experiment. These are synthetic choices,
+not a recovered live descriptor contract.
+
+The standalone probe tested the hypothesis that four float words
+per 16-byte record could be published by applying the two matrices
+to XYZ in sequence, discarding the fourth input word. First-stage
+arithmetic uses y*m1, FMA(x,m0), FMA(z,m2), then FA(m3);
+second stage uses y*c1, FMA(x,c0), FMA(z,c2), FMA(w,c3).
+Noncommuting scale/translation experiments confirm both matrices
+participate in the output and establish their observed order for
+the initial records. This does not explain all packed-direction
+or rolling-buffer effects.
+
+For the tested 16/16 geometry, the ordinary DMA footprint was
+fully recovered: up to 512 records per 8192-byte chunk, a full
+lookahead GET before the current PUT even at exact multiples of
+512, GET tag 3 and PUT tag 0, with the short PUT publishing only
+the requested records. Separate buffers and exact in-place
+buffers were both exercised. The 20- and 24-byte synthetic strides
+instead select the 8160-byte chunk branch; those modes were not
+validated. Synthetic nonzero +0x54 enters another transfer path
+and is not a recovered secondary-output contract.
+
+### The position-only hypothesis was falsified
+
+Fresh archive-backed regression (Clang 17, AVX2, original lift
+-O0 -ffp-contract=off; fixture, capture writer and replay at -O1
+with ASan/UBSan, November baseline-source headers):
+
+- 95 archive manifest checksums verified; exact C281 fingerprint checked.
+- 2048 original lifted jobs completed with 1,047,499 input records,
+  including 512 cases with arbitrary SPU single bit patterns.
+- 6110 ordered DMA records matched the test-only hypothesis's
+  command/address/size/tag sequence in every invocation.
+- Whole 1-MiB guest-arena comparison: only 11 matched and 2037
+  mismatched. These are NOT native differential passes.
+- First failing zero-based case 5: count 7, in-place, output byte
+  offset 0x50, lifted word 0x4014C137, hypothesis word 0x4000D85C.
+  The original lift is unchanged in the regression. Separate
+  diagnostic source instrumentation showed the next rolling
+  batch differs from the simple independent-record interpretation.
+  The reason is not yet established; do not claim a lifter bug or
+  assume this synthetic layout occurs in the title.
+- The failing arithmetic is retained only in tests as a negative
+  control; no C281 runtime kernel or registry entry is added.
+
+### Reference-only capture replay
+
+```sh
+python tests/run_xrd_c281_probe.py EXTRACTED_ARCHIVE --self-test --headers HEADER_SOURCE_ROOT
+python tests/run_xrd_c281_probe.py EXTRACTED_ARCHIVE CAPTURE_DIRECTORY --headers HEADER_SOURCE_ROOT
+```
+
+The first command freshly builds the supplied lift and runs the
+negative-control experiment, records the first 32 synthetic jobs
+using the existing SPURCAP1 capture writer, then restores each
+snapshot and checks the original reference channel sequence, DMA
+operands and PUT bytes. All 32 reference-only replays and five
+negative classifications passed (changed PUT, changed channel
+value, flagged file, staged binary corruption and truncated
+file). Capture-disabled sanitizer fixture also passed the same
+negative-control totals. The reference executable returns a
+distinct reference-matched status (5), never a native match.
+It rejects unsupported channel and completion paths; recorded
+reads are the oracle. No real guest state or live scheduler
+is modified.
+
+This is a separate targeted runner to avoid rebuilding or changing
+the five prior image replay paths. The ordinary capture file
+format and runtime hooks are unchanged. The exact tested and
+committed files are:
+
+```
+tests/replay_xrd_c281_capture.c adf68b1d9ca31fe0b3ceac7a02c55c6d6184cfda
+tests/test_xrd_c281_probe.c     1a969dbed027a518a2bf93e2969626565d592297
+tests/run_xrd_c281_probe.py     fc975c5bda1023ac2b4f36ce52f15fcb09c5eb96
+runtime/spu/spu_job_capture.c  1f1f759d89965a3603182c63d5b04e526f10fdb0
+runtime/spu/spu_job_capture.h  f70d6c4a87f51d72a5d10686a00c014434910e3c
+```
+
+No other fixture was rerun in batch 10. Full current-runtime Windows
+build remains unverified (clone DNS unavailable), and real gameplay
+payloads remain missing. Do not count 20482 among native workload
+models. The registry remains empty and there is no timing or FPS
+claim. Capture real C281 descriptors, parameter words, both
+matrices and DMA transcripts to resolve its actual formats before
+continuing the native algorithm.
