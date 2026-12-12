@@ -45,6 +45,8 @@
 #include "spu_stage_copy_plan.h"
 #include "spu_job_plan_cache.h"
 #include "spu_mfc_engine.h"
+#include "spu_job_capture.h"
+#include "spu_native_xrd_runtime.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -201,8 +203,10 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
                                      const spu_job_abi* job_abi_in,
                                      const uint8_t* image_copy,
                                      const uint8_t* desc_copy,
-                                     spu_job_phase_times* phases)
+                                     spu_job_phase_times* phases,
+                                     uint64_t native_fp,uint32_t native_size)
 {
+    (void)native_fp;
     if (phases) memset(phases, 0, sizeof(*phases));
     if (!entry || !job_ea) return -1;
     double phase_start = phases ? spu_job_profile_now() : 0.0;
@@ -237,7 +241,7 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
 
     if (n_cache > 4) n_cache = 4;                    /* jm2 caps at 4 */
     if (!size_stk) size_stk = JOB_STACK_DEFAULT;
-    if (!size_bin || size_bin > SPU_LS_SIZE) {
+    if (!size_bin || size_bin > SPU_LS_SIZE || (native_size && native_size != size_bin)) {
         fprintf(stderr, "[spurs-job] job 0x%08X: bad sizeBinary=%u -- not run\n",
                 job_ea, size_bin);
         if (phases) phases->reset = spu_job_profile_now() - phase_start;
@@ -599,9 +603,45 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
             --cpu_remaining;
         }
     }
+    /* Capture only queue-owned immutable images/descriptors, after real staging. */
+    SPU_CAP_BEGIN(ctx, desc_copy ? image_copy : NULL, size_bin, job_ea,
+                  dsz, desc_ls, ctx_ls, g_spurs_job_spu_num, &job_abi);
     const double cpu_wall0=cpu_sample?spu_job_profile_now():-1.0;
     const double cpu0=cpu_sample?ps3_host_cpu_seconds():-1.0;
-    const int halted = spu_run_with_halt(entry, ctx);
+    int halted;
+#if defined(PS3RECOMP_XRD_NATIVE_JOBS) && PS3RECOMP_XRD_NATIVE_JOBS
+    enum spu_native_job_result native=SPU_NATIVE_JOB_DECLINED;
+    if(desc_copy&&image_copy&&native_size==size_bin&&!phases&&!ft_phase&&
+       !trace_desc&&!trace_dump&&!trace_manager&&!spu_job_capture_requested()&&
+       spu_xrd_native_wanted(native_fp,native_size)){
+        /* Diagnostics that observe the original LS addresses, channels or
+         * instruction flow cannot be reproduced by workload-level code. */
+        static SPURS_JOB_TLS int diag_checked,diag_block;
+        if(!diag_checked){
+            static const char* const names[]={
+                "SPU_PCSAMPLE","SPU_LS_WATCH","SPU_LS_LOWREAD","SPU_LS_CHECK",
+                "SPU_CHHIST","SPU_POLLTRACE","SPU_LOCKSTEP","SPURS_JOB_LSWORD",
+                "SPURS_JOB_MBOX","SPU_DMA_LAX","SPU_DMATRACE","SPU_DMATRACE_ALL",
+                "SPU_DMATRACE_RAW","SPU_WATCHEA","SPU_WATCHLSA","SPU_H2LSRC",
+                "SPU_DMA_SKIP_DUMP","SPU_STACKEA_WATCH","SPU_DMA_REPEAT_LOG",
+                "SPU_JOB_MANAGER_TRACE","SPU_DEBUG","SPU_TRACE","SPU_SMC_WATCH"
+            };
+            for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);++i)
+                if(getenv(names[i]))diag_block=1;
+            diag_checked=1;
+        }
+        if(!diag_block){
+            const spu_native_job_invocation invocation={
+                native_fp,image_copy,native_size,job_ea,desc_copy,job_desc_size,image_id
+            };
+            native=spu_xrd_native_run_staged(ctx,&invocation,&job_abi,&halted);
+        }
+    }
+    /* Only decline can fall back. Failure after starting a native job
+     * must reach the normal failed-job teardown, never execute twice. */
+    if(native==SPU_NATIVE_JOB_DECLINED)
+#endif
+        halted=spu_run_with_halt(entry,ctx);
     if(cpu_sample){
         const double cpu1=ps3_host_cpu_seconds(),wall1=spu_job_profile_now();
         if(cpu0>=0&&cpu1>=cpu0&&cpu_wall0>0&&wall1>=cpu_wall0){
@@ -738,6 +778,8 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         fflush(stderr);
     }
 
+    SPU_CAP_END(ctx, completed, halted, g_spurs_job_mbox, g_spurs_job_mbox_intr,
+                g_spurs_job_mbox_valid, g_spurs_job_cmd);
     spu_coh_unregister(ctx);   /* remove callbacks before releasing owned state */
     if (private_mfc_active) {
         ctx->mfc_owner_identity = NULL;
@@ -760,7 +802,7 @@ int spu_run_spurs_job_with_abi(spu_lifted_entry_fn entry, int image_id,
                                const spu_job_abi* job_abi)
 {
     return spu_run_spurs_job_internal(entry, image_id, job_ea, job_desc_size,
-                                      job_abi, NULL, NULL, NULL);
+                                      job_abi, NULL, NULL, NULL, 0, 0);
 }
 
 int spu_run_spurs_job_with_abi_snapshot(spu_lifted_entry_fn entry, int image_id,
@@ -771,8 +813,19 @@ int spu_run_spurs_job_with_abi_snapshot(spu_lifted_entry_fn entry, int image_id,
 {
     if (!image_copy || !desc_copy) return -1;
     return spu_run_spurs_job_internal(entry, image_id, job_ea, job_desc_size,
-                                      job_abi, image_copy, desc_copy, NULL);
+                                      job_abi, image_copy, desc_copy, NULL, 0, 0);
 }
+
+#if defined(PS3RECOMP_XRD_NATIVE_JOBS) && PS3RECOMP_XRD_NATIVE_JOBS
+int spu_run_spurs_job_with_abi_snapshot_native(spu_lifted_entry_fn entry,int image_id,
+    uint32_t job_ea,uint32_t job_desc_size,const spu_job_abi* job_abi,
+    const uint8_t* image_copy,const uint8_t* desc_copy,uint64_t fp,uint32_t image_size)
+{
+    if(!image_copy||!desc_copy||!image_size)return -1;
+    return spu_run_spurs_job_internal(entry,image_id,job_ea,job_desc_size,job_abi,
+                                     image_copy,desc_copy,NULL,fp,image_size);
+}
+#endif
 
 int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                       uint32_t job_ea, uint32_t job_desc_size)
@@ -790,5 +843,5 @@ int spu_run_spurs_job_profiled(spu_lifted_entry_fn entry, int image_id,
                                spu_job_phase_times* phases)
 {
     return spu_run_spurs_job_internal(entry, image_id, job_ea, job_desc_size,
-                                      job_abi, image_copy, desc_copy, phases);
+                                      job_abi, image_copy, desc_copy, phases, 0, 0);
 }

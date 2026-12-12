@@ -20,6 +20,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Options
 # ---------------------------------------------------------------------------
 option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
+option(PS3RECOMP_SPU_NATIVE_CAPTURE "Compile bounded SPU replay capture hooks" OFF)
+option(PS3RECOMP_XRD_NATIVE_JOBS "Compile experimental staged native XRD job implementations" OFF)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PS3RecompOptimization.cmake")
 ps3recomp_resolve_runtime_optimizations()
 
@@ -157,6 +159,12 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+if(PS3RECOMP_SPU_NATIVE_CAPTURE)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_SPU_NATIVE_CAPTURE=1)
+endif()
+if(PS3RECOMP_XRD_NATIVE_JOBS)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_XRD_NATIVE_JOBS=1)
+endif()
 # Share the existing opt-in profile with generated PPU/SPU code and runtime.
 if(PS3RECOMP_OPTIMIZE)
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_OPTIMIZE=1)

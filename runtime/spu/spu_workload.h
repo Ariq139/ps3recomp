@@ -89,6 +89,12 @@ int spu_run_spurs_job_with_abi_snapshot(spu_lifted_entry_fn entry, int image_id,
                                         const uint8_t* image_copy,
                                         const uint8_t* desc_copy);
 
+#if defined(PS3RECOMP_XRD_NATIVE_JOBS) && PS3RECOMP_XRD_NATIVE_JOBS
+int spu_run_spurs_job_with_abi_snapshot_native(spu_lifted_entry_fn entry,int image_id,
+    uint32_t job_ea,uint32_t job_desc_size,const spu_job_abi* job_abi,
+    const uint8_t* image_copy,const uint8_t* desc_copy,uint64_t fp,uint32_t image_size);
+#endif
+
 /* Immutable, pre-scanned raw job region. Its exact initialized length may be
  * unknown. Dispatch requires every submitted image byte to match the region. */
 void spu_workload_register_raw_region(const uint8_t* bytes, uint32_t size,
