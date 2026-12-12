@@ -14,6 +14,7 @@
 
 #include "spu_dma.h"
 #include "spu_job_capture.h"
+#include "spu_native_xrd_runtime.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
 #include "spu_lockstep.h"
@@ -609,6 +610,39 @@ static inline mfc_engine* mfc_for_owner(spu_context* ctx)
 #endif
     return mfc_for(ctx);
 }
+
+#if defined(PS3RECOMP_XRD_NATIVE_JOBS) && PS3RECOMP_XRD_NATIVE_JOBS
+/* No demand commitment or MMIO. Check every covered host region, not just
+ * the endpoints, and reject protected mappings. The JQ caller still owns
+ * payload lifetime and synchronization, exactly as for the lifted job. */
+int spu_xrd_native_ram(uint32_t ea,uint32_t bytes,int writing)
+{
+    if(!vm_base||!bytes||ea<0x10000u||(uint64_t)ea+bytes>0x10000000ull)return 0;
+    uintptr_t p=(uintptr_t)vm_base+ea,end=p+bytes;
+    if(p<(uintptr_t)vm_base||end<p)return 0;
+    while(p<end){
+        MEMORY_BASIC_INFORMATION mbi;
+        if(!VirtualQuery((void*)p,&mbi,sizeof mbi)||mbi.State!=MEM_COMMIT||
+           (mbi.Protect!=PAGE_READWRITE&&(writing||mbi.Protect!=PAGE_READONLY)))return 0;
+        uintptr_t base=(uintptr_t)mbi.BaseAddress;
+        if(base>p||!mbi.RegionSize||mbi.RegionSize>UINTPTR_MAX-base||base+mbi.RegionSize<=p)return 0;
+        p=base+mbi.RegionSize;
+    }
+    return 1;
+}
+int spu_xrd_native_dma(spu_context* ctx,uint32_t lsa,uint32_t ea,uint32_t bytes,uint32_t tag,uint32_t cmd)
+{
+    if(!ctx||!spu_private_job_ls(ctx)||ctx->resv_valid||ctx->list_stall_mask||ctx->stop_request||
+       (cmd!=MFC_GET_CMD&&cmd!=MFC_PUT_CMD)||tag>31||!bytes||bytes>16384||
+       lsa>SPU_LS_SIZE||bytes>SPU_LS_SIZE-lsa||((lsa^ea)&15u)||
+       (bytes>=16?(bytes&15u):((bytes!=4&&bytes!=8)||(ea&(bytes-1u))))||
+       !spu_xrd_native_ram(ea,bytes,cmd==MFC_PUT_CMD))return -1;
+    ctx->mfc_lsa=lsa;ctx->mfc_eah=0;ctx->mfc_eal=ea;ctx->mfc_size=bytes;ctx->mfc_tag=tag;
+    /* The real engine completes synchronously and uses mfc_copy_put and
+     * mfc_publish_put. No second raw guest write and no fake completion. */
+    return mfc_submit(mfc_for_owner(ctx),ctx,cmd);
+}
+#endif
 
 void spu_mfc_release(spu_context* ctx)
 {
