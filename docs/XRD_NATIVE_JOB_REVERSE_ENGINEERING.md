@@ -812,3 +812,94 @@ models. The registry remains empty and there is no timing or FPS
 claim. Capture real C281 descriptors, parameter words, both
 matrices and DMA transcripts to resolve its actual formats before
 continuing the native algorithm.
+
+## Batch 11: actual staged native JQ implementation
+
+The recovered 20489 (weighted 28-byte), 20483 (rigid 24-byte) and
+20484 (rigid 28-byte) modes now have executable runtime dispatch entries,
+not just standalone replay models. Other images and unsupported modes
+remain lifted. This is an experimental intermediate integration: it
+retains the original job allocation, staging, halt boundary and teardown,
+rather than bypassing the SPURS manager lifecycle.
+
+### Enable in a test build
+
+Reconfigure/rebuild the runtime and title with the usual game settings plus:
+
+    -DPS3RECOMP_XRD_NATIVE_JOBS=ON
+
+Then in the launch shell:
+
+    $env:SPU_NATIVE_XRD_EXPERIMENTAL = "1"
+    $env:PS3RECOMP_XRD_OPTIMIZE = "1"
+    $env:SPU_NATIVE_XRD_STATS = "1"
+
+Individual overrides: SPU_NATIVE_XRD_20489, SPU_NATIVE_XRD_20483,
+SPU_NATIVE_XRD_20484. An explicit 0 disables that entry; an explicit 1
+enables it even if the XRD profile is off, but the experimental master
+gate must still equal 1. The CMake option defaults OFF. The profile
+alone does not activate experimental jobs. Do not enable the replay
+capture or phase/PC/DMA diagnostics when measuring this path: these
+observations use the original lift. The first two outcomes for each
+fingerprint/status and (with stats enabled) each 4096th outcome are
+logged as [xrd-native] completed/declined/failed.
+
+### Runtime contract
+
+- Only resolved immutable queue snapshots enter the staged dispatch.
+  Full-image SHA-256 verification is independent of the dispatch
+  fingerprint; per-thread positive caches retain and compare all bytes.
+  No copyrighted game binary is embedded in the repository.
+- The recovered exact descriptor, Context2 geometry, ABI and selector
+  must match the already-staged job. Parameter and palette snapshots
+  come from actual staged LS, not a second guest read. Writes may not
+  overlap the binary, descriptor or staged input/cache source ranges.
+- Ordinary RAM is restricted to 0x10000..0x0fffffff; VirtualQuery checks
+  every covered region, rejecting uncommitted or protected pages.
+  This is not ownership proof. The original queue ownership/lifetime
+  contract remains required, including concurrent consumers.
+- Synchronous GET/PUT callbacks use private LS scratch and the real
+  MFC submission engine, not direct guest-memory writes. This preserves
+  the existing reservation invalidation, publication hooks and transfer
+  ordering. The native handler enters spu_run_with_halt; successful
+  execution uses the existing return sentinel and the unchanged
+  manager completion path. Decline is allowed only before native
+  execution. A transfer/execution failure is terminal, with no lifted
+  retry after a possible publication.
+- The original 256 KiB LS and register context remain allocated and
+  staged in this intermediate path. Instruction-level execution of
+  the accepted workload is bypassed. The additional scratch copies,
+  SHA/cache validation, and page queries need real performance testing.
+  The pre-staging registry remains empty.
+
+### Tests and limitations
+
+Fresh command:
+
+    sh tests/run_xrd_native_runtime.sh EXTRACTED_ARCHIVE HEADER_SOURCE_ROOT
+
+Clang AVX2, unchanged archived lifts compiled at -O0; staged adapter and
+test fixture at -O1 with ASan/UBSan. Archived November baseline-source
+headers were used. This links the actual staged adapter but mocks the
+RAM/MFC transport and halt driver; it is not a full runtime integration
+test. 192 primary differential cases passed: 20489 30,497 vertices,
+20483 30,688 vertices, 20484 33,332 vertices, total 94,517. Whole-arena
+bytes and ordered command/EA/size/tag matched. Tests include four
+selectors, count/chunk boundaries, in-place output, and arbitrary
+palette/packed words. Per image five preflight declines and one
+injected transfer failure after an earlier PUT passed. SHA-256 known
+vector, image mutation, master gate disabled, per-image disable and
+individual enable with profile off passed. The last override repeats
+the 64 image-20489 cases.
+
+Verified source blobs: staged adapter a378ae90693923fc605eadfe177655b76a4823d0;
+identity fa9adef236ae0e1634abd23280fff2750a48e885;
+test 761a4546d432ba49398d0c5fcd8d9ac6807db2a1;
+runner 53ef0959cc8b7d79f7142e4c06b273ece89fdedf.
+Current-runtime full build, real guest RAM/MFC behavior, Windows
+integration, gameplay descriptor acceptance and FPS are unverified.
+No current checkout could be cloned in the test environment. Do not
+treat the experimental entries as complete replacements for all modes.
+Next: build this branch on the actual title, measure completed versus
+declined counts and compare output/gameplay with the lifted baseline.
+Only after that remove remaining staging overhead and extend modes.
