@@ -454,8 +454,6 @@ static MFC_DIAG_COLD void mfc_diag_submit_hist(spu_context* spu, uint32_t lsa, u
 
 }
 
-#undef MFC_DIAG_COLD
-
 /* One coherent PUT implementation shared by the original path and the
  * opt-in ordinary-memory path. Preserve both scans, issuer exclusion and
  * the lockguard. The caller still performs the existing PUT notification. */
@@ -2278,5 +2276,7 @@ static inline uint32_t mfc_channel_read(mfc_engine* mfc, spu_context* spu,
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
+
+#undef MFC_DIAG_COLD
 
 #endif /* SPU_DMA_H */
