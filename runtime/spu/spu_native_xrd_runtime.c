@@ -5,6 +5,10 @@
 #include "../../include/ps3emu/ps3_env_once.h"
 #include <stdio.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+#include "spu_native_xrd_live_stage.h"
+#endif
 
 extern int spu_run_with_halt(spu_lifted_entry_fn,spu_context*);
 extern void spu_halt(spu_context*);
@@ -16,6 +20,11 @@ typedef struct xrd_scope {
     xrd_native_plan plan;
     uint32_t io,cache[2],scratch;
     int rc,halted;
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+    xrd_live_job *live;
+    uint8_t *vertex;
+    xrd_clip_point *points;
+#endif
 } xrd_scope;
 static SPU_THREAD_LOCAL xrd_scope* active;
 
@@ -63,6 +72,51 @@ static int stage_read(void*u,uint32_t ea,void*dst,uint32_t n)
     if(lsa>SPU_LS_SIZE||n>SPU_LS_SIZE-lsa)return -1;
     memcpy(dst,s->ctx->ls+lsa,n);return 0;
 }
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+static int live_range(void *u,uint32_t ea,uint32_t n,int wr)
+{ (void)u;return spu_xrd_native_live_ram(ea,n,wr); }
+static int live_dma(void *u,uint32_t cmd,uint32_t lsa,uint32_t ea,uint32_t n,uint32_t tag,uint8_t *bytes)
+{
+    xrd_scope *s=u;
+    if(lsa>=SPU_LS_SIZE||bytes!=s->ctx->ls+lsa)return -1;
+    return spu_xrd_native_live_dma(s->ctx,lsa,ea,n,tag,cmd);
+}
+static int prepare_live(xrd_scope *s,const spu_native_job_invocation *j)
+{
+    const char *enabled=ps3_env_once("SPU_NATIVE_XRD_LIVE");
+    spu_context *c=s->ctx;
+    if(!enabled||strcmp(enabled,"1")||s->abi->context_tag||
+       c->status!=SPU_STATUS_STOPPED||spu_channel_has_data(&c->ch_out_mbox)||
+       spu_channel_has_data(&c->ch_out_intr_mbox)||!spu_xrd_native_live_ready(c))return 0;
+    /* The existing raw-image SHA-256 registry gates this branch. Select
+     * the canonical implementation by identity, not diagnostic image ID. */
+    const unsigned images[]={20489,20483,20484};
+    const int slot=identity_slot(j->fingerprint,j->image_size);
+    if(slot<0||slot>=3)return 0;
+    s->live=malloc(sizeof(*s->live));
+    if(!s->live||!xrd_live_prepare_staged(s->live,images[slot],j->image_size,j->job_ea,
+                         j->descriptor,c->ls,live_range,NULL))return 0;
+    const xrd_live_job *p=s->live;
+    const uint32_t scr=xrd_index_be16(j->descriptor+0x1e)*16u;
+    if(c->gpr[1]._u32[0]!=p->cache-32||
+       c->gpr[1]._u32[1]!=p->cache-32-(p->layout.base+24576+scr))return 0;
+    /* Additional read-only validation under the existing JQ payload-lifetime
+     * contract. Never discover an unsupported index after publishing a PUT
+     * when it can be rejected at preflight. Normal DMA still reads the data. */
+    const uint8_t *indices=spu_xrd_native_live_peek(p->layout.isrc,p->indices*2u);
+    if(!indices)return 0;
+    for(unsigned i=0;i<p->indices;++i)if(xrd_index_be16(indices+2*i)>=p->vertices)return 0;
+    if(p->image==20489){
+        const uint8_t *src=spu_xrd_native_live_peek(p->layout.vsrc,p->vertices*28u);
+        if(!src)return 0;
+        for(unsigned i=0;i<p->vertices;++i)for(unsigned k=0;k<4;++k)
+            if(src[i*28u+24u+k]>=p->matrices)return 0;
+    }
+    s->vertex=malloc(p->vertices*p->stride);
+    s->points=malloc(p->vertices*sizeof(*s->points));
+    return s->vertex&&s->points;
+}
+#endif
 static int prepare(const spu_native_job_invocation*j)
 {
     xrd_scope*s=active;if(!s||s->job!=j)return 0;
@@ -73,6 +127,9 @@ static int prepare(const spu_native_job_invocation*j)
        c->pc||c->int_enable||c->event_mask||c->resv_valid||c->list_stall_mask||c->stop_request||
        c->gpr[0]._u32[0]!=0x3ff00||c->gpr[3]._u32[0]!=cp||c->gpr[4]._u32[0]!=dp||
        memcmp(c->ls+dp,j->descriptor,256))return 0;
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+    if(xrd6_be_word(j->descriptor+0x14)==144)return prepare_live(s,j);
+#endif
     const uint8_t*p=c->ls+cp;const int weighted=j->image_size==29408;
     s->io=(j->image_size+1023u)&~1023u;s->scratch=s->io+1024+24576;
     s->cache[0]=s->scratch+32768+8192;s->cache[1]=s->cache[0]+1024;
@@ -104,7 +161,15 @@ static void native_entry(spu_context*c)
 {
     xrd_scope*s=active;
     if(!s||s->ctx!=c){c->status=SPU_STATUS_STOPPED_BY_HALT;spu_halt(c);return;}
-    s->rc=xrd_native_execute(&s->plan,native_read,native_write,s);
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+    if(s->live){
+        xrd_live_run run;
+        s->rc=xrd_live_execute(&run,s->live,c->ls+s->live->layout.base,
+                              s->vertex,s->points,live_dma,s);
+        if(!s->rc)s->rc=spu_xrd_native_live_finish(c);
+    }else
+#endif
+        s->rc=xrd_native_execute(&s->plan,native_read,native_write,s);
     if(s->rc)c->status=SPU_STATUS_STOPPED_BY_HALT;
     else c->pc=0x3ff00;
     spu_halt(c);
@@ -138,9 +203,16 @@ enum spu_native_job_result spu_xrd_native_run_staged(spu_context*c,const spu_nat
     const spu_job_abi*a,int*halted)
 {
     if(!c||!j||!halted||!spu_xrd_native_wanted(j->fingerprint,j->image_size))return SPU_NATIVE_JOB_DECLINED;
-    xrd_scope s;s.ctx=c;s.abi=a;s.job=j;s.halted=0;s.rc=-1;active=&s;
+    xrd_scope s;s.ctx=c;s.abi=a;s.job=j;s.halted=0;s.rc=-1;
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+    s.live=NULL;s.vertex=NULL;s.points=NULL;
+#endif
+    active=&s;
     enum spu_native_job_result r=spu_native_job_try(entries,sizeof entries/sizeof entries[0],j,ps3_env_once,XRD_COMPILED_PROFILE);
     active=NULL;
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+    free(s.points);free(s.vertex);free(s.live);
+#endif
     if(r!=SPU_NATIVE_JOB_DECLINED)*halted=s.halted;
     static atomic_uint counts[3][3];unsigned i=(unsigned)identity_slot(j->fingerprint,j->image_size),k=(unsigned)(r+1);
     unsigned n=atomic_fetch_add_explicit(&counts[i][k],1,memory_order_relaxed)+1;
