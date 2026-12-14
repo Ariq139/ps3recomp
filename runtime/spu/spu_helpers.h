@@ -1242,11 +1242,22 @@ SPU__X8_INLINE __m128i spu__x8_trunc0(__m256d d, __m128i* ok, __m128i* zm) {
 SPU__X8_INLINE int spu__x8_all4(__m128i m) { return _mm_movemask_ps(_mm_castsi128_ps(m)) == 0xF; }
 SPU__X8_INLINE __m128i spu__x8_ld(u128 a) { return _mm_loadu_si128((const __m128i*)a._u32); }
 SPU__X8_INLINE u128 spu__x8_st(__m128i v) { u128 r; _mm_storeu_si128((__m128i*)r._u32, v); return r; }
+#if defined(SPU_AVX2_FLOAT_ADD) && SPU_AVX2_FLOAT_ADD
+#include "spu_avx2_float_add.h"
+/* The original ordinary fast path and its admission checks stay unchanged.
+ * Recompute all four lanes only on its existing fallback edge. */
+SPU__X8_SLOW u128 spu__x8_fa_fix(u128 r, __m128i ok, u128 a, u128 b, uint32_t negb) {
+    (void)r; (void)ok;
+    return spu__x8_st(spu_avx2_fa_exact(spu__x8_ld(a),
+        _mm_xor_si128(spu__x8_ld(b), _mm_set1_epi32((int)negb))));
+}
+#else
 SPU__X8_SLOW u128 spu__x8_fa_fix(u128 r, __m128i ok, u128 a, u128 b, uint32_t negb) {
     const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fa_any(a._u32[i], b._u32[i] ^ negb);
     return r;
 }
+#endif
 SPU__X8_SLOW u128 spu__x8_fm_fix(u128 r, __m128i ok, u128 a, u128 b) {
     const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fm_any(a._u32[i], b._u32[i]);

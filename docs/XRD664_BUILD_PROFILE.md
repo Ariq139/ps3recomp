@@ -24,6 +24,7 @@ optimizations. The profile remains experimental.
 | PS3RECOMP_XRD664_SSE_FLOAT_COMPARE | OFF | ON (SSE2 TUs only) |
 | PS3RECOMP_XRD664_X86_BYTE_MASKS | OFF | ON (SSE4.1 TUs; byte permutations and insertion controls) |
 | PS3RECOMP_XRD664_AVX2_FLOAT_MUL | OFF | ON (AVX2 TUs only) |
+| PS3RECOMP_XRD664_AVX2_FLOAT_ADD | OFF | ON (AVX2 TUs only; FA/FS fallback) |
 | PS3RECOMP_XRD664_AVX2_FMA_PACK | OFF | ON (AVX2 TUs without fast math) |
 | PS3RECOMP_XRD664_AVX2_FLOAT_TO_INT | OFF | ON (AVX2 TUs only) |
 | PS3RECOMP_XRD664_X86_INTEGER_LANES | OFF | ON (SSE4.1 TUs only; quadword bit shifts/rotate, CLZ, dynamic bit masks/gathers, selected halfword multiplies, SUMB, XSWD, CGX/BGX) |
@@ -34,6 +35,9 @@ Individual build flags are advanced overrides, not mandatory arguments. ISA
 specific code still needs the corresponding compiler target/CPU support.
 The AVX2 estimate lookup experiment has a separate OFF override because
 gather and dependent-chain costs vary across CPU microarchitectures.
+The FA/FS fallback experiment is also independently reversible; a synthetic
+ordinary-only dependent chain regressed slightly despite unchanged admission
+and fast-path arithmetic.
 On Windows, sharding defaults to using the SPU line index; the runtime
 environment PS3RECOMP_SPU_LINE_INDEX=0 restores the global lock path. Triple
 buffering retains the fences but allocates additional per-slot resources.

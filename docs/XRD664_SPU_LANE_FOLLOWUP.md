@@ -1448,3 +1448,107 @@ Full direct Git checkout still fails DNS; integration in spu_dma.h
 and the full-project test registrations were source-reviewed.
 No native Windows build, live DMA/real-lock replay, AMD timing,
 title capture or gameplay FPS measurement. Keep the PR draft.
+
+
+## Follow-up: full-range AVX2 FA/FS fallback (Dec 14)
+
+Keep the previous widened-double FA/FS fast path and all its exact
+admission checks. Replace only its existing cold fixup when any lane
+is rejected. All four lanes are recomputed by the exact fixed-point
+helper; the already-valid lanes must reproduce their fast-path bits.
+FS uses the same negated second operand as the previous fixup.
+The helper sorts magnitudes, aligns the smaller significand as a
+signed 32-bit fixed-point value with six extra bits, and uses
+arithmetic right shift to retain any borrow from discarded low bits.
+At exponent gaps <= 6 alignment is exact. At larger gaps the magnitude
+can normalize left by at most one bit, so flooring at the fixed-point
+unit cannot change final truncation. The two significands plus carry
+fit below 2^31. For the normalization count, convert an exactly
+representable integer (at most 24 significant bits) to IEEE single;
+keep the original magnitude for the significand. This conversion is
+exact in every rounding mode. Exponent-zero inputs, cancellation,
+underflow, exponent-255 extended range, and signed saturation retain
+the scalar reference behavior. No approximate FP arithmetic on
+guest encodings, FP-mode change, or new ISA requirement.
+
+PS3RECOMP_XRD664_AVX2_FLOAT_ADD inherits the opt-in XRD profile.
+Explicit OFF restores the old scalar fixup; baseline profile, SSE,
+ARM and scalar builds are unchanged. Existing lifts need rebuild
+only. No new title archive or frequency attribution available.
+
+### Validation
+
+Clang 17 C17 ASan/UBSan (-O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG)
+and GCC 14.2 -O2: 272,431,104 differential lane comparisons per
+build, both add and subtract, all exponent pairs and sign combinations
+with selected boundary significands, 800,000 randomized vectors
+including same-exponent and near-cancellation pairs. Eight MXCSR
+rounding/FTZ/DAZ combinations. Direct exact helper compared to the
+scalar integer reference, copied previous AVX2 path with scalar
+fast attempt/fallback, and modeled hybrid path. MXCSR including
+sticky flags checked before and after every direct new-helper call.
+11,351,296 vector-pair cases, two operations, four lanes, three
+reference comparisons. Standalone Release CTest passed (1/1).
+Real CMake policy test passed six configurations for nine SIMD
+settings including override removal. Exact tested blobs:
+helper ed91d67571c6481e10a4190f4f67e8a563b1057a;
+fixture 6d9fe3052fb5aa68796b722b98418f44847f5b5d;
+policy 4a653105648eca11e6f4ffe3bbc27fa027c7e8f3;
+policy test 5e6b57af5a272554ce7a3a8d7826e82b4a9e77b9.
+
+Also register a separate full-header fixture build
+(SPU_ADD_PRODUCTION_WRAPPER) that compares the actual spu_fa/spu_fs
+wrappers in addition to the isolated model; requires that the
+production header select the new helper and does not include the
+helper separately. Its full-project compilation/execution remains
+unverified in this checkout-blocked environment.
+
+### Measurement
+
+Pinned Intel Xeon Platinum 8573C logical CPU 2, Clang 17 -O3,
+256 resident vector pairs, two million iterations per arm, seven
+alternating-order pairs. Independent throughput has four accumulators.
+Dependent XOR-feedback uses the result in the next addition and can
+create arbitrary exponents even for initially ordinary inputs.
+A separate exponent-constrained feedback loop keeps its recurrent
+operand at exponent 127. Results include all loop/feedback overhead;
+the timed baseline and hybrid are copied arithmetic models, not
+the full runtime wrappers or a title instruction distribution.
+
+Final repeat medians in ns/four lanes:
+
+| Input/loop | Old | Hybrid | Reduction |
+| --- | ---: | ---: | ---: |
+| Nearby normals, independent | 5.873 | 5.546 | 5.6% |
+| Nearby normals/zeros, independent | 5.825 | 5.819 | 0.1% |
+| Wide normal exponent spread, independent | 14.262 | 9.407 | 34.0% |
+| Arbitrary bit patterns, independent | 23.891 | 11.025 | 53.9% |
+| Nearby normals, XOR feedback | 23.979 | 16.359 | 31.8% |
+| Nearby normals/zeros, XOR feedback | 22.377 | 15.771 | 29.5% |
+| Wide normal exponent spread, XOR feedback | 27.273 | 15.589 | 42.8% |
+| Arbitrary bit patterns, XOR feedback | 30.494 | 15.622 | 48.8% |
+| Nearby normals, constrained feedback | 10.257 | 10.618 | -3.5% |
+| Nearby normals/zeros, constrained feedback | 10.544 | 10.861 | -3.0% |
+
+A preceding repeat with the same arithmetic gave 30.0%/52.7%
+reductions on wide-normal/arbitrary independent inputs and
+a 4.6% regression on the nearby-normal constrained chain.
+Do not claim an ordinary-path improvement: its arithmetic is
+unchanged, and code layout/compiler effects can still regress it.
+The direct all-vector replacement was rejected after an earlier
+benchmark regressed nearby-normal and nearby-normal/zero independent
+throughput by 11.4% and 18.0%, respectively. Retain only the cold
+fixup, with an independent OFF override for A/B title tests.
+
+```sh
+clang -std=c17 -O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_avx2_float_add.c -o /tmp/test_add
+/tmp/test_add
+clang -std=c17 -O3 -mavx2 -Wall -Wextra -Werror -UNDEBUG -D_POSIX_C_SOURCE=200809L -DSPU_ADD_BENCH tests/test_spu_avx2_float_add.c -o /tmp/bench_add
+taskset -c 2 /tmp/bench_add
+python tools/test_xrd_lane_cmake.py
+```
+
+Direct Git checkout remains DNS-blocked. Full-header integration and
+project test registrations source-reviewed only; wrapper fixture,
+native Windows build, AMD timing, actual lifted job replay and
+gameplay FPS remain unverified. Keep draft; no title speedup inferred.
