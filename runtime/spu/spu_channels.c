@@ -13,6 +13,8 @@
  */
 
 #include "spu_dma.h"
+#include "spu_job_capture.h"
+#include "spu_native_xrd_runtime.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
 #include "spu_lockstep.h"
@@ -609,6 +611,113 @@ static inline mfc_engine* mfc_for_owner(spu_context* ctx)
     return mfc_for(ctx);
 }
 
+#if defined(PS3RECOMP_XRD_NATIVE_JOBS) && PS3RECOMP_XRD_NATIVE_JOBS
+/* No demand commitment or MMIO. Check every covered host region, not just
+ * the endpoints, and reject protected mappings. The JQ caller still owns
+ * payload lifetime and synchronization, exactly as for the lifted job. */
+static int spu_xrd_native_committed(uint32_t ea,uint32_t bytes,int writing)
+{
+    if(!vm_base||!bytes||ea<0x10000u||(uint64_t)ea+bytes>0x100000000ull)return 0;
+    uintptr_t p=(uintptr_t)vm_base+ea,end=p+bytes;
+    if(p<(uintptr_t)vm_base||end<p)return 0;
+    while(p<end){
+        MEMORY_BASIC_INFORMATION mbi;
+        if(!VirtualQuery((void*)p,&mbi,sizeof mbi)||mbi.State!=MEM_COMMIT||
+           (mbi.Protect!=PAGE_READWRITE&&(writing||mbi.Protect!=PAGE_READONLY)))return 0;
+        uintptr_t base=(uintptr_t)mbi.BaseAddress;
+        if(base>p||!mbi.RegionSize||mbi.RegionSize>UINTPTR_MAX-base||base+mbi.RegionSize<=p)return 0;
+        p=base+mbi.RegionSize;
+    }
+    return 1;
+}
+int spu_xrd_native_ram(uint32_t ea,uint32_t bytes,int writing)
+{
+    return (uint64_t)ea+bytes<=0x10000000ull&&spu_xrd_native_committed(ea,bytes,writing);
+}
+int spu_xrd_native_dma(spu_context* ctx,uint32_t lsa,uint32_t ea,uint32_t bytes,uint32_t tag,uint32_t cmd)
+{
+    if(!ctx||!spu_private_job_ls(ctx)||ctx->resv_valid||ctx->list_stall_mask||ctx->stop_request||
+       (cmd!=MFC_GET_CMD&&cmd!=MFC_PUT_CMD)||tag>31||!bytes||bytes>16384||
+       lsa>SPU_LS_SIZE||bytes>SPU_LS_SIZE-lsa||((lsa^ea)&15u)||
+       (bytes>=16?(bytes&15u):((bytes!=4&&bytes!=8)||(ea&(bytes-1u))))||
+       !spu_xrd_native_ram(ea,bytes,cmd==MFC_PUT_CMD))return -1;
+    ctx->mfc_lsa=lsa;ctx->mfc_eah=0;ctx->mfc_eal=ea;ctx->mfc_size=bytes;ctx->mfc_tag=tag;
+    /* The real engine completes synchronously and uses mfc_copy_put and
+     * mfc_publish_put. No second raw guest write and no fake completion. */
+    return mfc_submit(mfc_for_owner(ctx),ctx,cmd);
+}
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+/* Registration tracks the actual GCM lifetime and configured local size.
+ * High main-memory EAs must belong to a tracked LV2 allocation. Neither
+ * condition pins the allocation: the queue owner must retain it until return. */
+static atomic_uint xrd_rsx_end;
+void spu_xrd_native_rsx_window(uint32_t base,uint32_t bytes)
+{
+    const uint32_t end=base==0xc0000000u&&bytes&&bytes<=0x0f900000u?base+bytes:0;
+    atomic_store_explicit(&xrd_rsx_end,end,memory_order_release);
+}
+int spu_xrd_native_live_ram(uint32_t ea,uint32_t bytes,int writing)
+{
+    extern int sys_memory_contains(uint32_t,uint32_t);
+    const uint64_t end=(uint64_t)ea+bytes;
+    if(!bytes||ea<0x10000u||end>0x100000000ull)return 0;
+    if(end<=0x10000000ull) {
+        /* Existing ordinary main-memory domain. */
+    } else if(ea>=0x31000000u&&end<=0x40000000ull) {
+        if(!sys_memory_contains(ea,bytes))return 0;
+    } else if(writing&&ea>=0xc0000000u&&
+              end<=atomic_load_explicit(&xrd_rsx_end,memory_order_acquire)&&g_spu_put_hook) {
+        /* Initialized RSX local aperture, with the normal PUT hook installed. */
+    } else return 0;
+    /* The legacy MFC accessibility cache probes/commits 64 KiB page bases
+     * on a miss. Require those complete pages already committed too, so
+     * this transport never relies on that demand-commit path. */
+    const uint32_t first=ea&~0xffffu;
+    const uint64_t last=(end+0xffffu)&~0xffffull;
+    return last-first<=UINT32_MAX&&
+        spu_xrd_native_committed(first,(uint32_t)(last-first),writing);
+}
+const uint8_t* spu_xrd_native_live_peek(uint32_t ea,uint32_t bytes)
+{
+    return spu_xrd_native_live_ram(ea,bytes,0)?vm_base+ea:NULL;
+}
+int spu_xrd_native_live_ready(spu_context* c)
+{
+    extern uint32_t g_barrier_sync_watch;
+    int watches=0;
+    (void)spu_ls_watch_list(&watches);
+    if(!c||!spu_private_job_ls(c)||c->mfc_owner_identity!=c||!c->mfc_owner_engine||
+       c->mfc_owner_generation||c->resv_valid||c->list_stall_mask||c->list_stall_stat||
+       c->stop_request||c->int_enable||c->event_mask||watches||g_barrier_sync_watch||
+       mfc_diag_mask())return 0;
+    const mfc_engine* m=(const mfc_engine*)c->mfc_owner_engine;
+    return !m->queue_count&&m->tag_completed==UINT32_MAX;
+}
+int spu_xrd_native_live_dma(spu_context* c,uint32_t lsa,uint32_t ea,uint32_t n,uint32_t tag,uint32_t cmd)
+{
+    if(!spu_xrd_native_live_ready(c)||
+       (cmd!=MFC_GET_CMD&&cmd!=MFC_PUT_CMD)||tag!=(cmd==MFC_GET_CMD?3u:0u)||
+       !n||n>8160u||lsa>SPU_LS_SIZE||n>SPU_LS_SIZE-lsa||((lsa^ea)&15u)||
+       (n>=16?(n&15u):((n!=2&&n!=4&&n!=8)||(ea&(n-1u))))||
+       !spu_xrd_native_live_ram(ea,n,cmd==MFC_PUT_CMD))return -1;
+    c->mfc_lsa=lsa;c->mfc_eah=0;c->mfc_eal=ea;c->mfc_size=n;c->mfc_tag=tag;
+    if(mfc_submit(mfc_for_owner(c),c,cmd))return -1;
+    return spu_xrd_native_live_ready(c)?0:-1;
+}
+int spu_xrd_native_live_finish(spu_context* c)
+{
+    if(!spu_xrd_native_live_ready(c))return -1;
+    mfc_engine* m=mfc_for_owner(c);
+    /* Every captured query is immediate with the all-tag mask. The engine
+     * is synchronous, so intermediate queries do not wait or publish data.
+     * Preserve the final latches via the real channel implementation. */
+    mfc_channel_write(m,c,MFC_WrTagMask,UINT32_MAX);
+    mfc_channel_write(m,c,MFC_WrTagUpdate,0);
+    return mfc_channel_read(m,c,MFC_RdTagStat)==UINT32_MAX?0:-1;
+}
+#endif
+#endif
+
 void spu_mfc_release(spu_context* ctx)
 {
     if (!ctx) return;
@@ -1105,6 +1214,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
               for (int i = 0; i < 128; i++) if (w[i])
                   fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
+    SPU_CAP_CHANNEL(ctx,1,channel,v);
 
     /* The MFC parameter channels only latch a value in the context (see
      * mfc_channel_write); the command write is what reaches the engine. Store
@@ -1123,9 +1233,12 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
     if (channel_is_mfc(channel)) {
         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
          * not the plain GET/PUT the DMA engine would do. */
-        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
+        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v)) {
+            SPU_CAP_CMD_DONE(ctx);
             return;
+        }
         mfc_channel_write(mfc_for_owner(ctx), ctx, channel, v);
+        if (channel == MFC_Cmd) SPU_CAP_CMD_DONE(ctx);
         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
          * DMA completes synchronously, so the instant the program arms tag
          * notification (MFC_WrTagUpdate with a non-zero mode = any/all), the
@@ -1448,7 +1561,11 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
 /* ===========================================================================
  * Channel read (returns value in the preferred word slot)
  * ===========================================================================*/
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+static u128 spu_rdch_capture_impl(spu_context* ctx, uint32_t channel)
+#else
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
+#endif
 {
     spu_honour_stop_request(ctx);
     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
@@ -1548,10 +1665,23 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
     return spu_make_preferred_u32(v);
 }
 
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+u128 spu_rdch(spu_context* ctx, uint32_t channel)
+{
+    u128 result=spu_rdch_capture_impl(ctx,channel);
+    SPU_CAP_CHANNEL(ctx,2,channel,result._u32[0]);
+    return result;
+}
+#endif
+
 /* ===========================================================================
  * Channel count (rchcnt) -- how many entries can be read/written right now
  * ===========================================================================*/
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+static uint32_t spu_rchcnt_capture_impl(spu_context* ctx, uint32_t channel)
+#else
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+#endif
 {
     spu_honour_stop_request(ctx);
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
@@ -1744,6 +1874,15 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
     default:                 return 1;  /* default: channel ready */
     }
 }
+
+#if defined(PS3RECOMP_SPU_NATIVE_CAPTURE) && PS3RECOMP_SPU_NATIVE_CAPTURE
+uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+{
+    uint32_t result=spu_rchcnt_capture_impl(ctx,channel);
+    SPU_CAP_CHANNEL(ctx,3,channel,result);
+    return result;
+}
+#endif
 
 /* ===========================================================================
  * Indirect-branch dispatch + function registry

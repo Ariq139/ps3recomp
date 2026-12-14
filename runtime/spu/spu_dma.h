@@ -82,6 +82,7 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
 
 /* MFC queue depth */
 #include "spu_mfc_engine.h"
+#include "spu_job_capture.h"
 
 /* Maximum DMA transfer size per element */
 #define MFC_MAX_DMA_SIZE    (16 * 1024)
@@ -454,8 +455,6 @@ static MFC_DIAG_COLD void mfc_diag_submit_hist(spu_context* spu, uint32_t lsa, u
 
 }
 
-#undef MFC_DIAG_COLD
-
 /* One coherent PUT implementation shared by the original path and the
  * opt-in ordinary-memory path. Preserve both scans, issuer exclusion and
  * the lockguard. The caller still performs the existing PUT notification. */
@@ -637,11 +636,13 @@ static inline int mfc_try_fast_transfer(spu_context* spu,uint32_t lsa,uint64_t e
     uint8_t* ea_ptr=vm_base+(uint32_t)ea;
     if (cmd==MFC_GET_CMD) {
         mfc_copy_bytes(ls_ptr,ea_ptr,size);
+        SPU_CAP_TRANSFER(spu,cmd,lsa,ea,size,ls_ptr);
         /* Required even for ordinary RAM: invalidate/recognize resident code. */
         extern void spu_overlay_note_get(spu_context*,uint32_t,const uint8_t*,uint32_t);
         spu_overlay_note_get(spu,(uint32_t)ea,ls_ptr,size);
     } else {
         mfc_copy_put(spu,(uint32_t)ea,ea_ptr,ls_ptr,size);
+        SPU_CAP_TRANSFER(spu,cmd,lsa,ea,size,ls_ptr);
         mfc_publish_put((uint32_t)ea,size);
     }
     static int profile=-1;
@@ -995,6 +996,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
           } }
         /* GET: main memory -> local store */
         memcpy(ls_ptr, ea_ptr, size);
+        SPU_CAP_TRANSFER(spu,cmd,lsa,ea,size,ls_ptr);
         if (spurs_load_trace) {
             fprintf(stderr, "[spurs-load] complete spu=%u pc=0x%05X"
                             " ls-after=",
@@ -1079,6 +1081,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
          * snapshot may be torn, so it gets its event and loses its reservation
          * rather than committing against a line it never saw whole. */
         mfc_copy_put(spu,(uint32_t)ea,ea_ptr,ls_ptr,size);
+        SPU_CAP_TRANSFER(spu,cmd,lsa,ea,size,ls_ptr);
         /* Tell whoever is listening where this PUT landed.
          *
          * A title whose SPUs build the RSX command stream never tells libgcm
@@ -2287,5 +2290,7 @@ static inline uint32_t mfc_channel_read(mfc_engine* mfc, spu_context* spu,
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
+
+#undef MFC_DIAG_COLD
 
 #endif /* SPU_DMA_H */

@@ -807,7 +807,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
         (unsigned long long)fp, entry, args_ea, image_id);
 
     if (owned)
-        spu_run_lifted_job_abi_context(owned, ls, args_ea, image_id, 0, 0, 0);
+        spu_run_lifted_job_abi_context(owned, fn, ls, args_ea, image_id, 0, NULL, NULL);
     else
         spu_run_lifted_job_img(fn, ls, args_ea, image_id);
 
@@ -1953,12 +1953,19 @@ static int spu_workload_dispatch_job_internal(const uint8_t* image,
     spu_job_phase_times phases;
     const int phase_enabled = profile_period && spu_job_phase_enabled();
     const double phase_dispatch_end = phase_enabled ? spu_job_profile_now() : 0.0;
+    /* Native candidates execute inside the staged manager lifecycle, not
+     * before staging or after completion. The diagnostic paths stay lifted. */
     int rc = phase_enabled
         ? spu_run_spurs_job_profiled(fn, image_id, job_ea, job_desc_size,
                                      &job_abi, desc_copy ? image : NULL, desc_copy, &phases)
         : desc_copy
+#if defined(PS3RECOMP_XRD_NATIVE_JOBS) && PS3RECOMP_XRD_NATIVE_JOBS
+        ? spu_run_spurs_job_with_abi_snapshot_native(
+            fn, image_id, job_ea, job_desc_size, &job_abi, image, desc_copy, fp, image_size)
+#else
         ? spu_run_spurs_job_with_abi_snapshot(
             fn, image_id, job_ea, job_desc_size, &job_abi, image, desc_copy)
+#endif
         : spu_run_spurs_job_with_abi(
             fn, image_id, job_ea, job_desc_size, &job_abi);
     if (phase_enabled) phases.lookup = phase_dispatch_end - profile_start;
