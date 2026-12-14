@@ -56,9 +56,10 @@ static inline int xrd_index_publish(xrd_index_write put,void *u,uint32_t ea,cons
 /* 1360 triangles / 8160 bytes per chunk. Exact recorded transfer geometry,
  * including lookahead. count is the number of 16-bit indices, not triangles. */
 typedef int (*xrd_index_keep_fn)(const void *,unsigned,unsigned,unsigned);
-static inline int xrd_index_phase_impl(const void *points,unsigned vertices,
+typedef int (*xrd_index_chunk_fn)(void *,unsigned,uint32_t);
+static inline int xrd_index_phase_layout(const void *points,unsigned vertices,
     uint32_t src,uint32_t dst,unsigned count,int cull,xrd_index_read get,xrd_index_write put,
-    void *u,unsigned *kept,xrd_index_keep_fn keep)
+    void *u,unsigned *kept,xrd_index_keep_fn keep,xrd_index_chunk_fn begin_chunk)
 {
     if(!keep||!points||!vertices||vertices>65536u||!count||count%3||count>196608u||
        !get||!put||!kept||src<0x10000u||dst<0x10000u||((src|dst)&15u))return -1;
@@ -76,11 +77,16 @@ static inline int xrd_index_phase_impl(const void *points,unsigned vertices,
             if(a>=vertices||q>=vertices||c>=vertices)return -1;
             if(!cull||keep(points,a,q,c)){memmove(b+2*n,b+2*i,6);n+=3;}
         }
+        if(begin_chunk&&begin_chunk(u,done,dst+2*total))return -1;
         if(xrd_index_publish(put,u,dst+2*total,b,2*n))return -1;
         total+=n;done+=current;current=next;slot^=1;
     }
     *kept=total;return 0;
 }
+static inline int xrd_index_phase_impl(const void *points,unsigned vertices,
+    uint32_t src,uint32_t dst,unsigned count,int cull,xrd_index_read get,xrd_index_write put,
+    void *u,unsigned *kept,xrd_index_keep_fn keep)
+{ return xrd_index_phase_layout(points,vertices,src,dst,count,cull,get,put,u,kept,keep,NULL); }
 static inline int xrd_index_keep_double(const void *points,unsigned a,unsigned b,unsigned c)
 { const xrd_index_point *p=points;return xrd_index_keep(p[a],p[b],p[c]); }
 static inline int xrd_index_phase(const xrd_index_point *points,unsigned vertices,
