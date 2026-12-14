@@ -776,6 +776,10 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
       g_spu_put_hook = gcm_note_spu_put; }
 
     s_gcm_initialized = 1;
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+    { extern void spu_xrd_native_rsx_window(uint32_t,uint32_t);
+      spu_xrd_native_rsx_window(s_config.localAddress,s_config.localSize); }
+#endif
     return CELL_OK;
 }
 
@@ -5569,6 +5573,10 @@ void cellGcmTerminate(void)
 {
     printf("[cellGcmSys] Terminate\n");
 
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+    { extern void spu_xrd_native_rsx_window(uint32_t,uint32_t);
+      spu_xrd_native_rsx_window(0,0); }
+#endif
     s_gcm_initialized = 0;
     s_flip_mode   = CELL_GCM_DISPLAY_VSYNC;
     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
@@ -5941,6 +5949,10 @@ u32 cellGcm_syscall_bringup(u32 local_size)
     if (local_size)
         s_config.localSize = local_size;
     s_gcm_syscall_mode = 1;
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+    { extern void spu_xrd_native_rsx_window(uint32_t,uint32_t);
+      spu_xrd_native_rsx_window(s_config.localAddress,s_config.localSize); }
+#endif
     return s_config.localAddress;
 }
 
