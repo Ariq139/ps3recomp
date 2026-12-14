@@ -3,7 +3,7 @@
 
 Only captured staged inputs and GET payloads are fed to the model. PUTs
 are oracles; neither captured vertex outputs nor kept counts are reused.
-RSX post-return padding is deliberately unmodeled; no runtime equivalence.
+DMA-visible LS ring bytes recover RSX post-return padding; no runtime equivalence.
 """
 import argparse
 from collections import Counter
@@ -37,17 +37,21 @@ def combined_fixture(h, ls, events):
     if cache < io+144 or cache+288 > ctx:
         raise ValueError('invalid cache span')
     p = ls[io:io+144]
-    transfers = [(code, ea, n, tag, data) for kind, _, code, _, _, ea, n, tag, data in events if kind == 4]
+    base = io+1024
+    if be32(ls, ctx+0x1c) != base or be32(ls, ctx+0x20) != base+24576 or base+24576 > ctx:
+        raise ValueError('unsupported LS ring geometry')
+    transfers = [(code, ea, n, tag, lsa, data) for kind, _, code, _, lsa, ea, n, tag, data in events if kind == 4]
     if not transfers or len(transfers)>16384:
         raise ValueError('invalid transfer count')
-    out = bytearray(struct.pack('<3I', image, matrices, len(transfers)))
+    out = bytearray(struct.pack('<4I', image, matrices, len(transfers), base))
     out.extend(p)
     out.extend(ls[cache:cache+64])
     out.extend(prefix[24:24+64*matrices])
-    for op,ea,n,tag,data in transfers:
+    out.extend(ls[base:base+24576])
+    for op,ea,n,tag,lsa,data in transfers:
         if op not in (0x20,0x40) or ea>0xffffffff or n!=len(data) or not 0<n<=8160 or tag!=(3 if op==0x40 else 0):
             raise ValueError('unsupported transfer')
-        out.extend(struct.pack('<4I',op,ea,n,tag))
+        out.extend(struct.pack('<5I',op,ea,n,tag,lsa))
         out.extend(data)
     return out
 
@@ -90,7 +94,7 @@ def main():
                 errors+=1;print(path.name,e)
     for im in sorted(selected):
         print(im,', '.join(f'{k}={totals[im,k]}' for k in ('captures','match','mismatch','vertices','input_indices','kept_indices','transfers','packets','semantic','padding')))
-    print(f'input errors={errors}; padding is unmodeled, not full byte equality')
+    print(f'input errors={errors}; all DMA payload bytes compared, including command padding; not full LS/channel equality')
     return int(bool(errors or any(not totals[im,'captures'] or totals[im,'mismatch'] for im in selected)))
 
 if __name__=='__main__':
