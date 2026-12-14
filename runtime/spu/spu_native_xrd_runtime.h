@@ -12,5 +12,15 @@ enum spu_native_job_result spu_xrd_native_run_staged(spu_context* ctx,
  * Neither API is available to guest code. Range checks never commit pages. */
 int spu_xrd_native_ram(uint32_t ea,uint32_t bytes,int writing);
 int spu_xrd_native_dma(spu_context* ctx,uint32_t lsa,uint32_t ea,uint32_t bytes,uint32_t tag,uint32_t cmd);
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+/* Separate experimental graphics DMA transport. The GCM window is
+ * registered by the initialized GCM owner, never inferred from an EA. */
+void spu_xrd_native_rsx_window(uint32_t base,uint32_t bytes);
+int spu_xrd_native_live_ram(uint32_t ea,uint32_t bytes,int writing);
+const uint8_t* spu_xrd_native_live_peek(uint32_t ea,uint32_t bytes);
+int spu_xrd_native_live_ready(spu_context* ctx);
+int spu_xrd_native_live_dma(spu_context* ctx,uint32_t lsa,uint32_t ea,uint32_t bytes,uint32_t tag,uint32_t cmd);
+int spu_xrd_native_live_finish(spu_context* ctx);
+#endif
 #endif
 #endif
