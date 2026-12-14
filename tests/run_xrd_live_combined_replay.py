@@ -28,26 +28,14 @@ def combined_fixture(h, ls, events):
     if image is None:
         raise ValueError('unsupported fingerprint or image size')
     h = dict(h, image=image)
-    # Existing strict capture/descriptor and vertex schedule checks. Only
-    # the staged matrix/palette from the prefix fixture is retained.
-    _, _, _, prefix = fixture(h, ls, events)
-    image, _, _, _, matrices, _ = struct.unpack_from('<6I', prefix)
-    ctx = h['ctx_ls']
-    io, cache = be32(ls, ctx), be32(ls, ctx+4)
-    if cache < io+144 or cache+288 > ctx:
-        raise ValueError('invalid cache span')
-    p = ls[io:io+144]
-    base = io+1024
-    if be32(ls, ctx+0x1c) != base or be32(ls, ctx+0x20) != base+24576 or base+24576 > ctx:
-        raise ValueError('unsupported LS ring geometry')
+    # Retain the independently checked capture framing/vertex schedule.
+    # C preflight now decodes the complete staged LS and descriptor itself.
+    fixture(h, ls, events)
     transfers = [(code, ea, n, tag, lsa, data) for kind, _, code, _, lsa, ea, n, tag, data in events if kind == 4]
     if not transfers or len(transfers)>16384:
         raise ValueError('invalid transfer count')
-    out = bytearray(struct.pack('<4I', image, matrices, len(transfers), base))
-    out.extend(p)
-    out.extend(ls[cache:cache+64])
-    out.extend(prefix[24:24+64*matrices])
-    out.extend(ls[base:base+24576])
+    out = bytearray(struct.pack('<4I', image, h['bin_size'], h['job_ea'], len(transfers)))
+    out.extend(ls)
     for op,ea,n,tag,lsa,data in transfers:
         if op not in (0x20,0x40) or ea>0xffffffff or n!=len(data) or not 0<n<=8160 or tag!=(3 if op==0x40 else 0):
             raise ValueError('unsupported transfer')
