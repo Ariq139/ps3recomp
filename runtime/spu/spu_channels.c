@@ -615,9 +615,9 @@ static inline mfc_engine* mfc_for_owner(spu_context* ctx)
 /* No demand commitment or MMIO. Check every covered host region, not just
  * the endpoints, and reject protected mappings. The JQ caller still owns
  * payload lifetime and synchronization, exactly as for the lifted job. */
-int spu_xrd_native_ram(uint32_t ea,uint32_t bytes,int writing)
+static int spu_xrd_native_committed(uint32_t ea,uint32_t bytes,int writing)
 {
-    if(!vm_base||!bytes||ea<0x10000u||(uint64_t)ea+bytes>0x10000000ull)return 0;
+    if(!vm_base||!bytes||ea<0x10000u||(uint64_t)ea+bytes>0x100000000ull)return 0;
     uintptr_t p=(uintptr_t)vm_base+ea,end=p+bytes;
     if(p<(uintptr_t)vm_base||end<p)return 0;
     while(p<end){
@@ -629,6 +629,10 @@ int spu_xrd_native_ram(uint32_t ea,uint32_t bytes,int writing)
         p=base+mbi.RegionSize;
     }
     return 1;
+}
+int spu_xrd_native_ram(uint32_t ea,uint32_t bytes,int writing)
+{
+    return (uint64_t)ea+bytes<=0x10000000ull&&spu_xrd_native_committed(ea,bytes,writing);
 }
 int spu_xrd_native_dma(spu_context* ctx,uint32_t lsa,uint32_t ea,uint32_t bytes,uint32_t tag,uint32_t cmd)
 {
@@ -642,6 +646,76 @@ int spu_xrd_native_dma(spu_context* ctx,uint32_t lsa,uint32_t ea,uint32_t bytes,
      * mfc_publish_put. No second raw guest write and no fake completion. */
     return mfc_submit(mfc_for_owner(ctx),ctx,cmd);
 }
+#if defined(PS3RECOMP_XRD_LIVE_JOBS) && PS3RECOMP_XRD_LIVE_JOBS
+/* Registration tracks the actual GCM lifetime and configured local size.
+ * High main-memory EAs must belong to a tracked LV2 allocation. Neither
+ * condition pins the allocation: the queue owner must retain it until return. */
+static atomic_uint xrd_rsx_end;
+void spu_xrd_native_rsx_window(uint32_t base,uint32_t bytes)
+{
+    const uint32_t end=base==0xc0000000u&&bytes&&bytes<=0x0f900000u?base+bytes:0;
+    atomic_store_explicit(&xrd_rsx_end,end,memory_order_release);
+}
+int spu_xrd_native_live_ram(uint32_t ea,uint32_t bytes,int writing)
+{
+    extern int sys_memory_contains(uint32_t,uint32_t);
+    const uint64_t end=(uint64_t)ea+bytes;
+    if(!bytes||ea<0x10000u||end>0x100000000ull)return 0;
+    if(end<=0x10000000ull) {
+        /* Existing ordinary main-memory domain. */
+    } else if(ea>=0x31000000u&&end<=0x40000000ull) {
+        if(!sys_memory_contains(ea,bytes))return 0;
+    } else if(writing&&ea>=0xc0000000u&&
+              end<=atomic_load_explicit(&xrd_rsx_end,memory_order_acquire)&&g_spu_put_hook) {
+        /* Initialized RSX local aperture, with the normal PUT hook installed. */
+    } else return 0;
+    /* The legacy MFC accessibility cache probes/commits 64 KiB page bases
+     * on a miss. Require those complete pages already committed too, so
+     * this transport never relies on that demand-commit path. */
+    const uint32_t first=ea&~0xffffu;
+    const uint64_t last=(end+0xffffu)&~0xffffull;
+    return last-first<=UINT32_MAX&&
+        spu_xrd_native_committed(first,(uint32_t)(last-first),writing);
+}
+const uint8_t* spu_xrd_native_live_peek(uint32_t ea,uint32_t bytes)
+{
+    return spu_xrd_native_live_ram(ea,bytes,0)?vm_base+ea:NULL;
+}
+int spu_xrd_native_live_ready(spu_context* c)
+{
+    extern uint32_t g_barrier_sync_watch;
+    int watches=0;
+    (void)spu_ls_watch_list(&watches);
+    if(!c||!spu_private_job_ls(c)||c->mfc_owner_identity!=c||!c->mfc_owner_engine||
+       c->mfc_owner_generation||c->resv_valid||c->list_stall_mask||c->list_stall_stat||
+       c->stop_request||c->int_enable||c->event_mask||watches||g_barrier_sync_watch||
+       mfc_diag_mask())return 0;
+    const mfc_engine* m=(const mfc_engine*)c->mfc_owner_engine;
+    return !m->queue_count&&m->tag_completed==UINT32_MAX;
+}
+int spu_xrd_native_live_dma(spu_context* c,uint32_t lsa,uint32_t ea,uint32_t n,uint32_t tag,uint32_t cmd)
+{
+    if(!spu_xrd_native_live_ready(c)||
+       (cmd!=MFC_GET_CMD&&cmd!=MFC_PUT_CMD)||tag!=(cmd==MFC_GET_CMD?3u:0u)||
+       !n||n>8160u||lsa>SPU_LS_SIZE||n>SPU_LS_SIZE-lsa||((lsa^ea)&15u)||
+       (n>=16?(n&15u):((n!=2&&n!=4&&n!=8)||(ea&(n-1u))))||
+       !spu_xrd_native_live_ram(ea,n,cmd==MFC_PUT_CMD))return -1;
+    c->mfc_lsa=lsa;c->mfc_eah=0;c->mfc_eal=ea;c->mfc_size=n;c->mfc_tag=tag;
+    if(mfc_submit(mfc_for_owner(c),c,cmd))return -1;
+    return spu_xrd_native_live_ready(c)?0:-1;
+}
+int spu_xrd_native_live_finish(spu_context* c)
+{
+    if(!spu_xrd_native_live_ready(c))return -1;
+    mfc_engine* m=mfc_for_owner(c);
+    /* Every captured query is immediate with the all-tag mask. The engine
+     * is synchronous, so intermediate queries do not wait or publish data.
+     * Preserve the final latches via the real channel implementation. */
+    mfc_channel_write(m,c,MFC_WrTagMask,UINT32_MAX);
+    mfc_channel_write(m,c,MFC_WrTagUpdate,0);
+    return mfc_channel_read(m,c,MFC_RdTagStat)==UINT32_MAX?0:-1;
+}
+#endif
 #endif
 
 void spu_mfc_release(spu_context* ctx)
