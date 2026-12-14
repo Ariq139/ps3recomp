@@ -1,6 +1,6 @@
 /* Exercise the shared staged-job core through a synchronous mock MFC.
  * Recorded GETs are inputs; all PUT bytes and transfer metadata are oracles. */
-#include "../runtime/spu/spu_native_xrd_live_job.h"
+#include "../runtime/spu/spu_native_xrd_live_stage.h"
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
@@ -31,19 +31,19 @@ int main(void)
 #ifdef _WIN32
     if(_setmode(_fileno(stdin),_O_BINARY)==-1)return 2;
 #endif
-    uint32_t image,matrices,events,base,weights[256*16];uint8_t p[144],projection[64],ring[XRD_LIVE_RING_BYTES];
-    if(word(&image)||word(&matrices)||word(&events)||word(&base)||!matrices||matrices>256||!events||events>16384||
-       fread(p,1,144,stdin)!=144||fread(projection,1,64,stdin)!=64)return 2;
-    for(unsigned i=0;i<matrices*16;++i)if(word(&weights[i]))return 2;
-    if(fread(ring,1,sizeof ring,stdin)!=sizeof ring)return 2;
+    uint32_t image,image_size,job_ea,events;
+    uint8_t *ls=malloc(262144);if(!ls)return 2;
+    if(word(&image)||word(&image_size)||word(&job_ea)||word(&events)||!events||events>16384||fread(ls,1,262144,stdin)!=262144){free(ls);return 2;}
     xrd_live_job j;
-    if(!xrd_live_prepare(&j,image,base,p,projection,weights,matrices,range,NULL)){fprintf(stderr,"preflight declined\n");return 2;}
+    if(!xrd_live_prepare_staged(&j,image,image_size,job_ea,ls+0x3fc00,ls,range,NULL)){
+        fprintf(stderr,"staged preflight declined\n");free(ls);return 2;
+    }
     uint8_t *vertex=malloc(j.vertices*j.stride);xrd_clip_point *points=malloc(j.vertices*sizeof(*points));
-    if(!vertex||!points){free(vertex);free(points);return 2;}
+    if(!vertex||!points){free(vertex);free(points);free(ls);return 2;}
     replay oracle={events,0};xrd_live_run r;
-    int rc=xrd_live_execute(&r,&j,ring,vertex,points,dma,&oracle)||oracle.left||fgetc(stdin)!=EOF;
+    int rc=xrd_live_execute(&r,&j,ls+j.layout.base,vertex,points,dma,&oracle)||oracle.left||fgetc(stdin)!=EOF;
     if(!rc)printf("matched %u vertices %u input_indices %u kept_indices %u transfers %u packets %u semantic %u padding\n",
                   j.vertices,j.indices,r.kept,r.transfers,r.packets,r.semantic,r.padding);
     else fprintf(stderr,"phase %u failed after %u transfers\n",r.phase,oracle.consumed);
-    free(points);free(vertex);return rc;
+    free(points);free(vertex);free(ls);return rc;
 }
