@@ -17,7 +17,7 @@ optimizations. The profile remains experimental.
 | Existing PS3RECOMP_OPTIMIZE CPU profile | Legacy setting | ON |
 | PS3RECOMP_XRD664_WIDE_VMX | OFF | ON |
 | PS3RECOMP_XRD664_SPU_HALFWORD | OFF | ON |
-| PS3RECOMP_XRD664_SMALL_DMA | OFF | ON |
+| PS3RECOMP_XRD664_SMALL_DMA | OFF | ON (constant-length copies and single-line coherent PUTs) |
 | PS3RECOMP_XRD664_SSE_ESTIMATES | OFF | ON (SSE2-compatible compilation) |
 | PS3RECOMP_XRD664_AVX2_ESTIMATES | OFF | ON (AVX2 TUs only; FREST/FRSQEST lookup) |
 | PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT | OFF | ON (AVX2 TUs only) |

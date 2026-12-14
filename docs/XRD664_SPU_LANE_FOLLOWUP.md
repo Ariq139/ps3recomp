@@ -1345,3 +1345,106 @@ with the existing AVX2 compiler flags. That full regression,
 native Windows build, AMD-host timing, actual job replay and
 gameplay FPS remain unverified. Do not interpret the isolated
 results as an XRD664 speedup.
+
+
+## Follow-up: coherent single-line MFC PUT specialization (Dec 14)
+
+When the existing SPU_DMA_SMALL_COPY option is enabled, a nonempty
+PUT that fits completely in one 128-byte reservation line can use
+two direct authoritative leaf checks rather than the general range
+scanner. The containment test avoids EA+size overflow. The first
+acquire decides whether the copy needs the reservation lock; a fresh
+second acquire after the copy detects a reservation published while
+an initially unreserved line was being written. In the latter case
+notify under the lock without recopying. Preserve issuer exclusion,
+the lockguard call before either path, one copy, and the caller's
+existing PUT publication, validation, diagnostics and completion.
+The single-line notification has identical lock scope under either
+existing batch-notify setting. Multi-line transfers, GETs, list
+planning, the reservation bitmap, summary publication and all
+general range scans are unchanged. The existing independent
+PS3RECOMP_XRD664_SMALL_DMA=OFF override disables this path; the
+consolidated profile inherits it. Rebuild only.
+
+### Why not optimize the general scanner?
+
+An initial two-leaf shortcut improved fixed short ranges but
+regressed mixed-size empty/sparse-address-space workloads. A second
+candidate that retained the coarse summary skip also had mixed-size
+regressions. Neither is included. The unchanged authoritative
+leaf API is used only at the single-line PUT call site.
+
+### Validation and measurement
+
+Clang 17 C17 ASan/UBSan (-O2 -Wall -Wextra -Werror -UNDEBUG)
+and GCC at -O2: 462,336 full payload and ordered mock lock/copy/
+notify comparisons against the previous single-line branches,
+plus 132,096 containment guards. All nonempty sizes and offsets
+within four representative lines (including the last 32-bit guest
+line), null/flat/indexed/mismatched-summary bitmap publishers,
+unrelated same-byte marks, preexisting marks, publication at copy
+time and first bitmap publication. Issuer identity, notification
+order, lock balance, and bytes outside the copied interval checked.
+
+Separate C++20 ASan/UBSan and GCC fixtures using the original
+bitmap header: 35,751,591 range comparisons against the scalar
+oracle, 4,196,891 direct leaf comparisons, and 4,096 synchronized
+two-mark publication rounds across leaf, subgroup and coarse-group
+boundaries. The threaded case uses the existing production monotonic
+bitmap publication primitives with release/acquire handshakes;
+it does not exercise the production DMA lock or guest-memory races.
+Standalone Release CMake/CTest registration passed both tests (2/2).
+Exact tested helper, mock fixture, benchmark and concurrent fixture
+blob hashes verified against the published files:
+066161750e9fc520d176dea8761802246f74b097,
+fc82f03ee9a8665c617eabf8d299c45d2d8a1ca5,
+d07d1b53543010ed9339c33f0fc803d4e316a9c2,
+024af7d547634fc8cf450877e7089a98ccc223dd.
+The unchanged production bitmap header also matched its original
+blob 1ba59e8f5067c26824607c0e6517ece323001479.
+
+Pinned Intel Xeon Platinum 8573C logical CPU 2, Clang 17 -O3,
+2,048 resident address/size pairs, one million modeled PUTs per
+arm, seven alternating-order pairs. The previous uncoalesced path
+and new specialization use the same constant-length copy helper,
+real bitmap queries, an uncontended atomic mock lock, and mock
+notification counting. Includes actual resident-buffer copies and
+loop overhead; excludes live guest memory, lockguard, reservation
+holder walks, real lock contention, environment lookup and the
+optional multi-line coalescing/batch-notify paths.
+
+| Bitmap pattern | PUT size | Previous ns/PUT | New ns/PUT | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 16 B | 13.137 | 3.584 | 72.7% |
+| Empty | 128 B | 13.115 | 4.398 | 66.5% |
+| Empty | 1024 B | 22.304 | 23.197 | -4.0% |
+| Empty | Mixed | 21.532 | 12.827 | 40.4% |
+| Sparse | 16 B | 26.543 | 4.485 | 83.1% |
+| Sparse | 128 B | 25.595 | 5.214 | 79.6% |
+| Sparse | 1024 B | 75.856 | 75.184 | 0.9% |
+| Sparse | Mixed | 41.406 | 27.152 | 34.4% |
+| Dense | 16 B | 18.810 | 13.390 | 28.8% |
+| Dense | 128 B | 18.810 | 12.842 | 31.7% |
+| Dense | 1024 B | 58.356 | 57.537 | 1.4% |
+| Dense | Mixed | 40.654 | 30.745 | 24.4% |
+
+Mixed inputs select 16, 128 or 1024 bytes randomly. The empty
+1024-byte arm regressed by 4.0% despite unchanged multi-line copy
+logic, reflecting guard/code-layout and measurement effects;
+no multi-line gain is claimed. No title-specific DMA size or
+reservation distribution was available, so do not extrapolate to
+gameplay. Reproduction:
+
+```sh
+clang -std=c17 -O2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_dma_single_put.c -o /tmp/test_put
+/tmp/test_put
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined -pthread tests/test_spu_coh_leaf_publication.cpp -o /tmp/test_leaf
+/tmp/test_leaf
+clang -std=c17 -O3 -Wall -Wextra -Werror tests/bench_spu_dma_single_put.c -o /tmp/bench_put
+taskset -c 2 /tmp/bench_put
+```
+
+Full direct Git checkout still fails DNS; integration in spu_dma.h
+and the full-project test registrations were source-reviewed.
+No native Windows build, live DMA/real-lock replay, AMD timing,
+title capture or gameplay FPS measurement. Keep the PR draft.

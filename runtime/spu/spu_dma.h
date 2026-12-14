@@ -475,11 +475,21 @@ static inline void mfc_copy_bytes(void* dst,const void* src,uint32_t size)
     memcpy(dst,src,size);
 }
 
+#if defined(SPU_DMA_SMALL_COPY) && SPU_DMA_SMALL_COPY
+#include "spu_dma_single_put.h"
+#endif
+
 static inline void mfc_copy_put(spu_context* spu,uint32_t ea,uint8_t* ea_ptr,
                                 const uint8_t* ls_ptr,uint32_t size)
 {
     extern void spu_lockguard_check(spu_context*,uint32_t,const uint8_t*,uint32_t,const char*);
     spu_lockguard_check(spu, ea, (const uint8_t*)ls_ptr, size, "PUT");
+#if defined(SPU_DMA_SMALL_COPY) && SPU_DMA_SMALL_COPY
+    if (mfc_put_fits_single_line(ea,size)) {
+        mfc_copy_put_single(spu,ea & ~127u,ea_ptr,ls_ptr,size);
+        return;
+    }
+#endif
     uint32_t a0 = ea & ~127u;
     uint32_t a1 = (ea + size - 1u) & ~127u;
     const int span_reserved = spu_coh_next_reserved(a0, a1) != UINT32_MAX;
