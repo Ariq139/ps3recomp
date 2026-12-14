@@ -147,3 +147,92 @@ and aliases before starting native execution, and test the actual
 Windows build. Captured GETs are supplied by the offline oracle, not
 by a live MFC engine. No production dispatch was added, and no
 Release compatibility or FPS claim is made.
+
+
+## Batch 16: staged runtime adapter and guarded graphics transport
+
+The shared staged workload core now has a side-effect-free preparation
+phase and an execution phase that takes a synchronous DMA callback and
+caller-owned local store / temporary buffers. Offline combined replay
+uses the same preparation and execution code as the new runtime path,
+rather than a separate replay implementation. The private replay fixture
+now carries the original complete staged LS and descriptor; rebuild any
+previous prebuilt replay executable.
+
+Preparation verifies the captured Context2 layout, 144-byte IO block,
+24576-byte output ring, variable scratch size (16 bytes per vertex plus
+64), 24576-byte stack, cache geometry, variable affine palette, descriptor
+reserved fields, formats and modes. Bounds are deliberately restricted to
+8192 vertices and 32766 indices. All possible output spans are checked
+before starting DMA, including the full padded lookahead reads, the
+maximum possible rounded command packets, and overlaps with inputs,
+other outputs, image, descriptor and staged metadata. An unused command
+pointer is ignored if its corresponding pass is disabled (observed in
+16 of the supplied captures).
+
+The new runtime transport preserves the original raw image SHA-256
+registry. Only images 20483, 20484 and 20489 have independently verified
+raw identity entries; 20482 remains offline-only until its raw image
+SHA-256 is available. A staged-image digest cannot substitute for the
+original image digest because staging overlays kernel-context bytes.
+
+The transport requires a private MFC engine, no outstanding queue/list
+or reservation state, no enabled interrupt/event mask, committed
+readable/writable pages, and no relevant diagnostics. High main-memory
+ranges must be in tracked LV2 allocations (0x31000000..0x3fffffff);
+RSX local writes must be in the actual GCM-registered local aperture
+and retain the normal PUT hook. The existing ordinary-RAM native gate is
+unchanged. No new demand-commit or direct guest PUT path is introduced.
+The original MFC submit path handles 2/4/8-byte tails and publication.
+The captured tag queries are immediate/all-mask; the adapter checks
+synchronous completion and restores final tag latches through the
+existing channel implementation, rather than recreating each query
+instruction. Existing halt/teardown handles successful completion or
+terminal failure. Decline before DMA falls back; execution failure never
+replays the job.
+
+The extra read-only index/bone-index preflight assumes that the queue's
+payloads are stable for the duration of the synchronous job. Allocation
+membership and committed-page checks do not pin allocations or prove
+cross-worker lifetime, and this assumption still needs real-runtime
+verification. The extra scan and address queries also have a performance
+cost. Full LS/register/channel-history equivalence is not claimed.
+
+### Validation
+
+Fresh local Clang -O2 ASan/UBSan with extracted scalar reference helpers:
+all 400 captures matched through the new shared core and staged decoder,
+including 5,618 ordered DMA records and all 10,657,586 PUT bytes. Thirteen
+local negative cases were rejected (bad image size, scratch geometry,
+selector, reserved descriptor word, non-affine palette, input/output
+overlap, protected descriptor overlap, count limit, mode, overflowing
+output, missing required packet destination, changed DMA tag, truncated
+fixture). Eleven failed in preflight and two during mock transport.
+The exact new core/decoder/driver/runner blobs were checked against the
+local test files. This is a synchronous mock-MFC test, not an execution
+of the new real runtime adapter or a Windows/production SIMD build.
+
+### Experimental build configuration (not yet runtime-validated)
+
+Both build options are OFF by default:
+
+    -DPS3RECOMP_XRD_NATIVE_JOBS=ON
+    -DPS3RECOMP_XRD_LIVE_JOBS=ON
+
+The new path additionally requires the existing master
+`SPU_NATIVE_XRD_EXPERIMENTAL=1`, explicit
+`SPU_NATIVE_XRD_LIVE=1`, the relevant per-image enable/profile, and a
+private MFC engine (`SPU_MFC_PRIVATE_ENGINE=1`). Capture and diagnostics
+continue to select lifted execution. Do not enable these settings for
+normal gameplay before a successful actual runtime build and controlled
+acceptance test. Start by compiling with the flags and executing with
+the live gate disabled; then validate one enabled image at a time
+against the lifted baseline, including counts, completion, RSX output
+and audio/video correctness. A decline can be expected if the live
+allocation is not in the tracked range or pages are uncommitted.
+
+No full current-runtime build was possible here (GitHub clone DNS
+failure). No actual high-address allocation membership/ownership,
+real MFC execution, Windows integration, Release gameplay or FPS
+improvement has been verified. Keep the PR draft and all new gates
+disabled by default.
