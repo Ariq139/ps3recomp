@@ -11,6 +11,7 @@ static inline __m128i pack(vec a){__m128i r;memcpy(&r,&a,16);return r;}
 static inline __m128i old_mpyh(__m128i a,__m128i b,__m128i t){(void)t;return _mm_slli_epi32(_mm_mullo_epi32(_mm_srli_epi32(a,16),b),16);}
 static inline __m128i old_mpyhh(__m128i a,__m128i b,__m128i t){(void)t;return _mm_mullo_epi32(_mm_srai_epi32(a,16),_mm_srai_epi32(b,16));}
 static inline __m128i old_mpyhhu(__m128i a,__m128i b,__m128i t){(void)t;return _mm_mullo_epi32(_mm_srli_epi32(a,16),_mm_srli_epi32(b,16));}
+static inline __m128i old_mpyhha(__m128i a,__m128i b,__m128i t){return _mm_add_epi32(old_mpyhh(a,b,t),t);}
 static inline __m128i old_sumb(__m128i a,__m128i b,__m128i t){(void)t;vec x=unpack(a),y=unpack(b),r;for(int i=0;i<4;i++){uint32_t wa=x.u32[i],wb=y.u32[i];uint32_t sa=((wa>>24)&255)+((wa>>16)&255)+((wa>>8)&255)+(wa&255);uint32_t sb=((wb>>24)&255)+((wb>>16)&255)+((wb>>8)&255)+(wb&255);r.u32[i]=(sb<<16)|sa;}return pack(r);}
 static inline __m128i old_xswd(__m128i a,__m128i b,__m128i t){(void)b;(void)t;vec x=unpack(a),r;for(int d=0;d<2;d++){int32_t v=x.s32[2*d+1];r.u32[2*d]=(uint32_t)(v>>31);r.u32[2*d+1]=(uint32_t)v;}return pack(r);}
 static inline __m128i old_cgx(__m128i a,__m128i b,__m128i t){vec x=unpack(a),y=unpack(b),z=unpack(t),r;for(int i=0;i<4;i++)r.u32[i]=(uint32_t)(((uint64_t)(z.u32[i]&1u)+x.u32[i]+y.u32[i])>>32);return pack(r);}
@@ -20,7 +21,8 @@ static inline __m128i old_bgx(__m128i a,__m128i b,__m128i t){vec x=unpack(a),y=u
 NEW2(mpyh) NEW2(mpyhh) NEW2(mpyhhu) NEW2(sumb) NEW1(xswd)
 #define new_cgx spu_x86_cgx
 #define new_bgx spu_x86_bgx
-#define OPS(X) X(mpyh) X(mpyhh) X(mpyhhu) X(sumb) X(xswd) X(cgx) X(bgx)
+#define new_mpyhha spu_x86_mpyhha
+#define OPS(X) X(mpyh) X(mpyhh) X(mpyhhu) X(sumb) X(xswd) X(cgx) X(bgx) X(mpyhha)
 static uint32_t rng=0xa96f7bfcu;
 static uint32_t next(void){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return rng;}
 static inline __m128i randomv(void){vec r;for(unsigned i=0;i<4;i++)r.u32[i]=next();return pack(r);}
@@ -31,18 +33,19 @@ static void check(__m128i a,__m128i b,__m128i t){
 #define CHECK(n) equal(old_##n(a,b,t),new_##n(a,b,t));
     OPS(CHECK)
 #undef CHECK
-    vec x=unpack(a),y=unpack(b),z=unpack(t),rh,rhh,rhhu,rs,rx={0},rc,rb;
+    vec x=unpack(a),y=unpack(b),z=unpack(t),rh,rhh,rhhu,rs,rx={0},rc,rb,rhha;
     for(unsigned i=0;i<4;i++){
         rh.u32[i]=((uint32_t)x.u16[2*i+1]*y.u16[2*i])<<16;
         rhh.u32[i]=(uint32_t)((int32_t)x.s16[2*i+1]*y.s16[2*i+1]);
         rhhu.u32[i]=(uint32_t)x.u16[2*i+1]*y.u16[2*i+1];
+        rhha.u32[i]=rhh.u32[i]+z.u32[i];
         uint32_t sa=0,sb=0;for(unsigned j=0;j<4;j++){sa+=x.u8[4*i+j];sb+=y.u8[4*i+j];}rs.u32[i]=sa|(sb<<16);
         rc.u32[i]=(uint64_t)x.u32[i]+y.u32[i]+(z.u32[i]&1u)>UINT32_MAX;
         rb.u32[i]=y.u32[i]>x.u32[i]||(y.u32[i]==x.u32[i]&&(z.u32[i]&1u));
         rx.u32[i]=i&1?x.u32[i]:(x.u32[i+1]&0x80000000u?UINT32_MAX:0);
     }
 #define REF(n,r) equal(new_##n(a,b,t),pack(r));
-    REF(mpyh,rh) REF(mpyhh,rhh) REF(mpyhhu,rhhu) REF(sumb,rs) REF(xswd,rx) REF(cgx,rc) REF(bgx,rb)
+    REF(mpyh,rh) REF(mpyhh,rhh) REF(mpyhhu,rhhu) REF(sumb,rs) REF(xswd,rx) REF(cgx,rc) REF(bgx,rb) REF(mpyhha,rhha)
 #undef REF
 }
 static __attribute__((noinline)) int run_tests(void){

@@ -1660,3 +1660,96 @@ establish a real-header pass or native Windows build. Hosted CI
 execution and results must be verified independently. Actual
 SPURS replay, fresh CPU attribution, AMD performance and gameplay
 FPS remain outstanding. No new optimization or FPS claim.
+
+
+## Follow-up: signed halfword accumulate and explicit full-range FMA experiment (Dec 14)
+
+MPYHHA now uses the already validated signed high-halfword product
+(PMADDWD with the low halfword of RB masked out) and the existing
+modulo-2^32 accumulation under SPU_X86_INTEGER_LANES. No new flag
+or ISA requirement. MPYHHAU was tested with a similar unsigned
+product construction but not retained: AVX2 median regressed
+0.840 -> 0.898 ns/vector. The original unsigned helper remains.
+
+The new explicit PS3RECOMP_XRD664_AVX2_FMA_EXTENDED option requires
+SPU_AVX2_FMA_PACK in an existing AVX2 non-scalar TU without fast math.
+It admits ordinary binary32 values and signed zero before conversion;
+for any nonordinary input, construct all four exact binary64 values
+from integer bits. Exponent zero maps to +0, exponent 255 is finite.
+Every product has at most 48 significant bits and all nonzero
+products and sums fit the binary64 exponent range. Reuse the existing
+FMA pack and its rounded-boundary correction without modification.
+If every lane has an exponent-zero multiplicand, the result is the
+addend (with its exponent-zero lanes made +0). Preserve FMA/FMS/FNMS
+sign selection and exact guest output bits. This is not a claim of
+identical host FP sticky exception flags: the new path avoids treating
+extended SPU encodings as host NaNs/Inf. MXCSR control bits tested.
+The alternative is deliberately OFF even with XRD ON because ordinary
+dependent chains sometimes regress. Separate opt-in for title A/B;
+no forced ISA, generation change, scheduler or guest-memory change.
+
+### Local validation
+
+Clang 17 C17 ASan/UBSan and GCC 14.2 -O2, -mavx2,
+-ffp-contract=off -frounding-math -UNDEBUG: 236,418,048
+differential lane comparisons per build, covering every pair of
+multiplicand exponents with eleven selected addend exponents,
+selected fractions, cancellation/zero/extended cases, 100,000
+randomized vectors per mode and eight MXCSR rounding/FTZ/DAZ
+combinations. Compare the direct extended helper, new dispatch and
+a copied previous packed AVX2 model to the existing integer
+reference. The model uses SIMD argument ABI, not full production
+wrapper call costs. Clang ASan/UBSan SSE4.1 and AVX2: 4,259,392
+integer full-vector comparisons per ISA including signed accumulate,
+with independent scalar arithmetic. The unchanged pack dependency
+hash matches 772217ecaa1d9e3d8830157010c48c5accae2f4d. Exact tested
+new header, fixture, integer header/fixture blobs:
+b351f8b11fe8762fb4c9d97fed11e39b22abc858,
+106c106d156395d23a65287e38e28835ccfe2658,
+ea29ecbc09c7af5e1af102b21b18a80706deee62,
+5fd7632f82ef53e33056d48704bb363cb43fac54.
+Updated CMake policy test passed 58 real configure/reconfigure
+configurations, including independent explicit ON and removal
+under XRD ON and OFF. Workflow YAML parsed; new hosted real-header
+wrapper step added alongside the unchanged default-profile matrix.
+Local direct Git access still DNS-blocked. Native Windows build and
+actual job replay/FPS remain outstanding; hosted CI must be checked.
+
+### Isolated benchmark
+
+Pinned Intel Xeon Platinum 8573C logical CPU 2, Clang 17 -O3,
+256 resident vectors, seven alternating-order pairs. MPYHHA four
+million operations per arm: SSE4.1 0.642 -> 0.489 ns/vector
+(23.8% lower), AVX2 0.703 -> 0.635 (9.7% lower).
+
+FMA two million iterations per arm, four independent accumulators
+or a dependent feedback chain (previous result sign/fraction and
+next input exponent). Previous model uses same pack and scalar
+fixups, not the full production wrapper. Final medians in ns:
+
+| Input pattern | Independent old | New | Dependent old | New |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary | 7.186 | 6.656 | 11.137 | 11.829 |
+| One exceptional lane | 17.295 | 12.048 | 32.079 | 18.556 |
+| Two exceptional lanes | 20.704 | 11.944 | 36.189 | 20.656 |
+| Three exceptional lanes | 26.357 | 13.578 | 39.595 | 22.234 |
+| Four exceptional lanes | 29.178 | 12.444 | 42.062 | 20.802 |
+| Arbitrary bit patterns | 10.465 | 9.149 | 20.865 | 19.907 |
+| All products exponent-zero | 21.333 | 4.519 | 36.965 | 3.999 |
+| Ordinary with zero addends | 7.255 | 6.546 | 11.372 | 12.692 |
+
+Exceptional lanes choose one operand with exponent 0 or 255;
+zero-heavy pattern uses exponent-zero multiplicands. Ordinary
+chains regressed 6.2% and 11.6% in the final repeat, despite
+independent throughput gains. Tested cold-only alternatives,
+single-invalid-lane specialization and a one-permute pack
+alternative; none removed the performance tradeoff consistently.
+Only the independent experiment is retained. No title distribution
+or new per-image frequency evidence, no FPS claim.
+
+```sh
+clang -std=c17 -O2 -mavx2 -ffp-contract=off -frounding-math -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_avx2_fma_extended.c -o /tmp/test_ext -lm
+/tmp/test_ext
+clang -std=c17 -O3 -mavx2 -ffp-contract=off -frounding-math -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSPU_FMA_EXTENDED_BENCH tests/test_spu_avx2_fma_extended.c -o /tmp/bench_ext -lm
+taskset -c 2 /tmp/bench_ext
+```

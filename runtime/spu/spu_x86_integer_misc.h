@@ -19,6 +19,10 @@ static inline __m128i spu_x86_mpyhhu(__m128i a,__m128i b)
     const __m128i lo=_mm_mullo_epi16(a,b),hi=_mm_mulhi_epu16(a,b);
     return _mm_blend_epi16(_mm_srli_epi32(lo,16),hi,0xaa);
 }
+static inline __m128i spu_x86_mpyhha(__m128i a,__m128i b,__m128i t)
+{
+    return _mm_add_epi32(spu_x86_mpyhh(a,b),t);
+}
 static inline __m128i spu_x86_sumb(__m128i a,__m128i b)
 {
     const __m128i ones8=_mm_set1_epi8(1),ones16=_mm_set1_epi16(1);

@@ -1310,10 +1310,17 @@ SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
  * per-lane fallback via plain0, as before. */
 #if defined(SPU_AVX2_FMA_PACK) && SPU_AVX2_FMA_PACK && !defined(__FAST_MATH__)
 #include "spu_avx2_float_pack.h"
+#if defined(SPU_AVX2_FMA_EXTENDED) && SPU_AVX2_FMA_EXTENDED
+#include "spu_avx2_fma_extended.h"
+#endif
 #endif
 SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
     const __m128i x = _mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp)), y = spu__x8_ld(b);
     const __m128i z = _mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc));
+#if defined(SPU_AVX2_FMA_PACK) && SPU_AVX2_FMA_PACK && !defined(__FAST_MATH__) && \
+    defined(SPU_AVX2_FMA_EXTENDED) && SPU_AVX2_FMA_EXTENDED
+    return spu__x8_st(spu_avx2_fma_full(x,y,z));
+#else
     const __m256d p = _mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), zz = spu__x8_wide(z);
 #if defined(SPU_AVX2_FMA_PACK) && SPU_AVX2_FMA_PACK && !defined(__FAST_MATH__)
     __m128i ok;
@@ -1335,6 +1342,7 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
 #endif
     ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)), spu__x8_plain0(z)));
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
+#endif
 }
 SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0); }            /* a*b + c */
 SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
@@ -2830,9 +2838,15 @@ static inline u128 spu_rotmai(u128 a, int i7) {
 static inline u128 spu_mpya(u128 a, u128 b, u128 c) {
     return spu__xs(_mm_add_epi32(_mm_madd_epi16(spu__xl(a), _mm_and_si128(spu__xl(b), _mm_set1_epi32(0xFFFF))), spu__xl(c)));
 }
+#if defined(SPU_X86_INTEGER_LANES) && SPU_X86_INTEGER_LANES
+static inline u128 spu_mpyhha(u128 a, u128 b, u128 t) {
+    return spu__xs(spu_x86_mpyhha(spu__xl(a),spu__xl(b),spu__xl(t)));
+}
+#else
 static inline u128 spu_mpyhha(u128 a, u128 b, u128 t) {
     return spu__xs(_mm_add_epi32(_mm_mullo_epi32(_mm_srai_epi32(spu__xl(a), 16), _mm_srai_epi32(spu__xl(b), 16)), spu__xl(t)));
 }
+#endif
 static inline u128 spu_mpyhhau(u128 a, u128 b, u128 t) {
     return spu__xs(_mm_add_epi32(_mm_mullo_epi32(_mm_srli_epi32(spu__xl(a), 16), _mm_srli_epi32(spu__xl(b), 16)), spu__xl(t)));
 }

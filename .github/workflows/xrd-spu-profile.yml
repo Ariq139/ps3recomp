@@ -36,3 +36,8 @@ jobs:
           python3 tools/test_xrd_spu_profile_report.py
       - name: Build and test actual headers with XRD ON then OFF
         run: python3 tools/run_xrd_spu_profile.py --build-dir build/xrd-profile-check --jobs 2
+      - name: Verify explicitly enabled extended-input FMA wrappers
+        run: |
+          cmake -S tests/xrd_spu_profile -B build/xrd-fma-check -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_XRD_OPTIMIZE=ON -DPS3RECOMP_XRD664_AVX2_FMA_EXTENDED=ON
+          cmake --build build/xrd-fma-check --target xrd_spu_fma_extended_avx2 --parallel 2
+          build/xrd-fma-check/xrd_spu_fma_extended_avx2

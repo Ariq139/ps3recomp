@@ -26,8 +26,9 @@ optimizations. The profile remains experimental.
 | PS3RECOMP_XRD664_AVX2_FLOAT_MUL | OFF | ON (AVX2 TUs only) |
 | PS3RECOMP_XRD664_AVX2_FLOAT_ADD | OFF | ON (AVX2 TUs only; FA/FS fallback) |
 | PS3RECOMP_XRD664_AVX2_FMA_PACK | OFF | ON (AVX2 TUs without fast math) |
+| PS3RECOMP_XRD664_AVX2_FMA_EXTENDED | OFF | OFF (explicit experiment; requires AVX2 FMA pack) |
 | PS3RECOMP_XRD664_AVX2_FLOAT_TO_INT | OFF | ON (AVX2 TUs only) |
-| PS3RECOMP_XRD664_X86_INTEGER_LANES | OFF | ON (SSE4.1 TUs only; quadword bit shifts/rotate, CLZ, dynamic bit masks/gathers, selected halfword multiplies, SUMB, XSWD, CGX/BGX) |
+| PS3RECOMP_XRD664_X86_INTEGER_LANES | OFF | ON (SSE4.1 TUs only; quadword bit shifts/rotate, CLZ, dynamic bit masks/gathers, selected halfword multiplies/MPYHHA, SUMB, XSWD, CGX/BGX) |
 | PS3RECOMP_XRD664_LOCK_SHARDS | OFF | ON on Windows |
 | PS3RECOMP_D3D12_FRAME_COUNT | 2 | 3 on Windows |
 
@@ -200,3 +201,19 @@ option mapping, strict result gate, and real-header matrix. Existing
 disabled platform workflows are untouched. A passing result covers
 the standalone arithmetic regression, not the Windows runtime, job
 synchronization or gameplay performance.
+
+
+### Additional explicit FMA experiment
+
+`-DPS3RECOMP_XRD664_AVX2_FMA_EXTENDED=ON` together with
+`PS3RECOMP_XRD664_AVX2_FMA_PACK=ON` enables full-range SIMD FMA,
+FMS and FNMS in existing AVX2 translation units without fast math.
+It checks operand encodings before native float conversion and widens
+nonordinary SPU values directly to finite binary64 or positive zero.
+Rebuild only. This switch deliberately does NOT inherit XRD ON:
+ordinary dependent synthetic chains regressed while exceptional
+inputs improved. Use title-specific A/B measurements before enabling
+it for a release. The ordinary pack implementation and all other
+ISA paths remain available. Explicit opt-in registers the
+`xrd_spu_fma_extended_avx2` production-wrapper test in the standalone
+matrix; the strict default ON/OFF runner remains nine/seven tests.

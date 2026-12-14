@@ -70,6 +70,9 @@ macro(ps3recomp_resolve_runtime_optimizations)
             PS3RECOMP_XRD664_X86_INTEGER_LANES)
         ps3recomp_optimization_value(${_ps3_feature} "${PS3RECOMP_XRD_OPTIMIZE}")
     endforeach()
+    # Separate experiment: ordinary dependent FMA chains can regress.
+    # Do not inherit this switch until a title-specific A/B justifies it.
+    ps3recomp_optimization_value(PS3RECOMP_XRD664_AVX2_FMA_EXTENDED OFF)
     if(WIN32)
         ps3recomp_optimization_value(PS3RECOMP_XRD664_LOCK_SHARDS "${PS3RECOMP_XRD_OPTIMIZE}")
     else()
@@ -109,7 +112,8 @@ function(ps3recomp_xrd_spu_compile_definitions out)
             AVX2_FMA_PACK:SPU_AVX2_FMA_PACK
             AVX2_FLOAT_ADD:SPU_AVX2_FLOAT_ADD
             AVX2_FLOAT_MUL:SPU_AVX2_FLOAT_MUL
-            AVX2_INT_TO_FLOAT:SPU_AVX2_INT_TO_FLOAT)
+            AVX2_INT_TO_FLOAT:SPU_AVX2_INT_TO_FLOAT
+            AVX2_FMA_EXTENDED:SPU_AVX2_FMA_EXTENDED)
         string(REPLACE ":" ";" pair "${pair}")
         list(GET pair 0 option_suffix)
         list(GET pair 1 definition)

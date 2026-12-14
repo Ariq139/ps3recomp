@@ -46,6 +46,9 @@
 #if (XRD_TEST_ISA == 3 && SPU_AVX2_FMA_PACK) != defined(PS3RECOMP_SPU_AVX2_FLOAT_PACK_H)
 #error "unexpected AVX2 FMA pack selection"
 #endif
+#if (XRD_TEST_ISA == 3 && SPU_AVX2_FMA_PACK && SPU_AVX2_FMA_EXTENDED) != defined(PS3RECOMP_SPU_AVX2_FMA_EXTENDED_H)
+#error "unexpected AVX2 extended FMA selection"
+#endif
 #if (XRD_TEST_ISA == 3 && SPU_AVX2_FLOAT_TO_INT) != defined(PS3RECOMP_SPU_AVX2_FLOAT_TO_INT_H)
 #error "unexpected AVX2 float to int selection"
 #endif

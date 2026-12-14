@@ -75,3 +75,10 @@ if(PS3RECOMP_XRD664_SSE_ESTIMATES)
     xrd_spu_check(xrd_spu_estimate_sse2 ${estimate_test} 1 SPU_REQUIRE_SSE_ESTIMATES=1)
     xrd_spu_check(xrd_spu_estimate_sse41 ${estimate_test} 2 SPU_REQUIRE_SSE_ESTIMATES=1)
 endif()
+
+# The extended-input experiment is deliberately not inherited by XRD ON.
+# Build this production-wrapper fixture only for an explicit opt-in.
+if(PS3RECOMP_XRD664_AVX2_FMA_PACK AND PS3RECOMP_XRD664_AVX2_FMA_EXTENDED)
+    xrd_spu_check(xrd_spu_fma_extended_avx2 tests/test_spu_avx2_fma_extended.c 3
+        SPU_FMA_EXTENDED_PRODUCTION_WRAPPER=1)
+endif()
