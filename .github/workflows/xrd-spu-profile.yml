@@ -47,3 +47,10 @@ jobs:
           cmake --build build/xrd-reset-check --target xrd_spu_reset_match_sse2 xrd_spu_reset_match_avx2 --parallel 2
           build/xrd-reset-check/xrd_spu_reset_match_sse2
           build/xrd-reset-check/xrd_spu_reset_match_avx2
+      - name: Verify DMA list planner bounds and exact prefix
+        run: |
+          mkdir -p build/xrd-dma-list-check
+          for fixture in test_spu_dma_list_runs test_spu_dma_list_limits; do
+            "$CC" -std=c17 -O2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined "tests/$fixture.c" -o "build/xrd-dma-list-check/$fixture"
+            "build/xrd-dma-list-check/$fixture"
+          done

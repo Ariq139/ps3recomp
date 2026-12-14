@@ -1851,3 +1851,17 @@ python tools/test_xrd_lane_cmake.py
 
 Native Windows integration, actual SPURS jobs and workload
 frequency remain unverified. Keep the PR draft.
+
+
+## Follow-up: cheaper DMA list run planning (Dec 14)
+
+Hoist the contiguous-run page/LS/list/16 KiB bounds out of the per-entry
+loop in the existing opt-in private-image GET/PUT list planner. Preserve
+all prefix/result fields, descriptor read order, scalar fallback and
+original caller-side VM/coherence/notification policy. No new flag or
+re-lift. Clang and GCC ASan/UBSan each passed 634,441 complete planner
+comparisons. Mixed contiguous lengths took 45.087 -> 31.090 ns/plan
+(Clang) and 47.007 -> 25.107 ns/plan (GCC) on the pinned synthetic
+host. See XRD664_DMA_AND_COMPILER_EXPERIMENTS.md for exact hashes,
+rejection cases, detailed timings and reproduction. Full runtime,
+actual DMA replay, Windows and gameplay remain unverified.

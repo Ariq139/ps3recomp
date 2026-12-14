@@ -328,3 +328,94 @@ now use the same effective setting resolver as their runtime code instead
 of interpreting absent legacy variables as disabled. CI includes the
 grouped descriptor arena and an explicit fragment-associativity override.
 These are scheduled integration checks, not local native test results.
+
+
+## Follow-up: hoist DMA list run limits (Dec 14, PR #63)
+
+The existing private-image contiguous GET/PUT list planner now validates
+the first entry as before, then computes the maximum safe contiguous prefix
+once: the minimum of 16 KiB, bytes left in the same 64 KiB commitment-cache
+region, bytes left in LS, and (if the destination is before the list) bytes
+before the descriptor list begins. Ordinary guest RAM bounds are preserved:
+the first EA is validated in [0x10000,0x10000000), and that range ends on a
+64 KiB boundary. A later entry must have a nonzero 16-byte-aligned size no
+larger than the remaining limit and an EA exactly equal to the first EA
+plus the accepted byte count. This implies the previous per-entry EA
+alignment, ordinary RAM, maximum size and same-page checks. Keep the
+32-entry cap, first invalid entry termination, partial-prefix result fields
+(including zero or one accepted entries), and initial no-overlap admission.
+No descriptor prefetch or read past the first failed entry. Existing callers
+use separate stack-owned result structures and private job LS.
+
+Only the pure planner changed. The existing selected-image opt-in,
+diagnostics checks, dynamic VM commitment validation, reservation checks,
+GET overlay callbacks, PUT publications, list stall handling and scalar
+fallback remain at their original call sites. There is no new flag or
+default activation, no change to DMA payload copies, no re-lift or
+additional ISA requirement.
+
+### Local validation
+
+The exact previous planner header has Git blob hash
+5837a20862c93298de5c279874e8b832f801579e. Compare the actual new header
+against its original planner body using sentinel-initialized full result
+structures and matching return values. Clang 17 and GCC 14.2 C17
+-O2 -Wall -Wextra -Werror -UNDEBUG ASan/UBSan passed 634,441
+complete planner comparisons per compiler (309,396 accepted runs,
+27,308 one-entry prefixes). Includes 500,000 randomized list cases,
+oversized counts, unaligned descriptors, reserved/stall/zero sizes,
+invalid EAs, 64 KiB and ordinary RAM boundaries, LS/list overlap,
+0..40 entries, the 16 KiB/32-entry caps and exact allocation-end
+descriptors. Original fixed-case fixture also passed under Clang
+ASan/UBSan; its exact blob is 0b7bb751292c0305b441ba3714ccf59232614cfe.
+New tested header and fixture blobs:
+5c5aa9bbfc71a9994b19f696291a0bf111cc4e75,
+7b1d08f3c712f95da8cef7a4a25c22d8106238be.
+Both fixtures are now registered in the root test configuration and
+the branch-scoped hosted regression workflow. Local full checkout still
+fails DNS; root integration has been source-reviewed, not built here.
+
+### Isolated planner timings
+
+Pinned Intel Xeon Platinum 8573C logical CPU 2, Clang 17/GCC 14.2
+-O3, 512 resident descriptor lists, one million planner calls per
+timed arm, seven alternating-order pairs. Each row measures the
+same planner input sequences, with complete result equality established
+by the differential test. Fully contiguous runs have random aligned
+16..128-byte entries and page-aligned first EAs. The mixed-length row
+randomly chooses 2, 4, 8, 16 or 32 entries. Time includes the planner
+and the loop/checksum overhead, but no payload copy, VM query, hook,
+scheduler or lock. Final repeat Clang and GCC medians, ns/plan:
+
+| Contiguous entries | Clang old | Clang new | GCC old | GCC new |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 14.999 | 13.319 | 12.884 | 9.466 |
+| 4 | 22.705 | 16.704 | 21.626 | 13.843 |
+| 8 | 31.914 | 24.377 | 40.390 | 17.517 |
+| 16 | 59.998 | 40.329 | 62.773 | 32.759 |
+| 32 | 106.511 | 70.948 | 102.670 | 56.507 |
+| Mixed | 45.087 | 31.090 | 47.007 | 25.107 |
+
+Mixed-length rejection scenarios (same input length distribution):
+
+| Pattern | Clang old | Clang new | GCC old | GCC new |
+| --- | ---: | ---: | ---: | ---: |
+| Discontinuous second EA | 14.401 | 13.676 | 11.080 | 9.777 |
+| Discontinuous middle EA | 30.029 | 23.547 | 32.934 | 17.408 |
+| First entry stalled | 7.963 | 6.836 | 5.459 | 4.272 |
+| Zero size at varying entry | 24.533 | 19.213 | 22.824 | 16.183 |
+
+All 30 final-repeat Clang and GCC benchmark scenarios improved;
+an initial Clang two-entry varying-zero case regressed 0.4%, so
+do not infer universal improvements from nanosecond timing noise.
+This is a planner-only win (mixed contiguous lists about 31.0% and
+46.6% lower time respectively), not an MFC transfer or title FPS
+measurement. Actual selected-image eligibility and list lengths in
+XRD664 remain unmeasured. Native Windows and job replay remain unverified.
+
+```sh
+clang -std=c17 -O2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_dma_list_limits.c -o /tmp/test_list
+/tmp/test_list
+clang -std=c17 -O3 -Wall -Wextra -Werror -UNDEBUG -D_POSIX_C_SOURCE=200809L -DSPU_LIST_LIMITS_BENCH tests/test_spu_dma_list_limits.c -o /tmp/bench_list
+taskset -c 2 /tmp/bench_list
+```
