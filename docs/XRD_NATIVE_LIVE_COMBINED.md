@@ -91,3 +91,59 @@ identity, acceptance and performance remain unverified.
 
 Existing production dispatch and default-off gating are unchanged.
 No FPS gain, runtime equivalence, or new live enablement is claimed.
+
+
+## Batch 15: complete DMA payload and local-store address replay
+
+Recovered the original three-slot, 8192-byte-per-slot output ring from
+the staged Context2 output/scratch pointers. The vertex phase cycles
+through the slots using its input/output chunk sizes (8160/8160,
+7840/7840, or 7840/5600 bytes). Index GETs start 32 bytes into their
+slot; filtered index PUTs begin at the destination's low four address
+bits, whereas unfiltered PUTs retain the 32-byte offset. The command
+packets occupy separate 2048-byte regions starting at offset 32 of
+the next packet slot, selected from the index lookahead count.
+
+The combined replay now initializes the ring from the immutable staged
+LS snapshot, overlays captured GET payloads at **predicted** offsets,
+and overlays native-generated PUT bytes. Packet construction overwrites
+the semantic words through the return command and preserves the
+remaining bytes in the rounded DMA span. The observed LSAs and all
+recorded PUT bytes are used only as comparison oracles, not to select
+ring offsets or provide padding. No full final LS image is reconstructed.
+
+Fresh ASan/UBSan combined replay of all 400 selected captures:
+
+| Image | Matches | Ordered DMA records | Command padding bytes matched |
+|---|---:|---:|---:|
+| 20482 | 100/100 | 769 | 940 |
+| 20483 | 100/100 | 1,463 | 712 |
+| 20484 | 100/100 | 2,121 | 476 |
+| 20489 | 100/100 | 1,265 | 1,172 |
+| Total | 400/400 | 5,618 | 3,300 |
+
+All 10,657,586 PUT bytes matched, including 97,788 semantic packet
+bytes and the previously unmodeled 3,300 padding bytes. All transfer
+commands, EA, LSA, sizes and tags matched. The 14,547,280 captured
+GET bytes remain replay inputs. No sanitizer findings were reported.
+Nine local negative checks rejected changed vertex GET LSA, packet
+LSA, padding oracle, initial staged padding, ring base, semantic
+packet word, GET tag, truncated fixture, and trailing data.
+The exact four changed code blobs were checked against GitHub.
+The local test build still uses extracted scalar reference helpers;
+a full production-header/SIMD build is not established.
+
+The reproduction command remains:
+
+    python tests/run_xrd_live_combined_replay.py CAPTURE_DIRECTORY --sanitize
+
+Prebuilt drivers from Batch 14 must be rebuilt: the private replay
+fixture now includes the staged ring and expected LSA per transfer.
+
+The remaining boundary is live integration, not command padding:
+recover high-address guest memory mapping and publication/ownership
+contracts, verify channel and completion effects, bound live inputs
+and aliases before starting native execution, and test the actual
+Windows build. Captured GETs are supplied by the offline oracle, not
+by a live MFC engine. No production dispatch was added, and no
+Release compatibility or FPS claim is made.
