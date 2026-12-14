@@ -45,6 +45,7 @@
 #include "spu_job_reset_plan.h"
 #include "spu_job_reset_tail.h"
 #include "spu_stage_copy_plan.h"
+#include "spu_job_header.h"
 #include "spu_job_plan_cache.h"
 #include "spu_mfc_engine.h"
 
@@ -88,23 +89,6 @@ static void ls16(uint8_t* ls, uint32_t o, uint16_t v)
 {
     ls[o] = (uint8_t)(v >> 8); ls[o+1] = (uint8_t)v;
 }
-
-/* CellSpursJobHeader, 48 B — job_descriptor.h */
-enum {
-    JH_EA_BINARY           = 0x00,   /* be u64; low bit = CACHE_INHIBIT flag */
-    JH_SIZE_BINARY         = 0x08,   /* be u16; bytes >> 4                   */
-    JH_SIZE_DMA_LIST       = 0x0A,   /* be u16; input list size in BYTES     */
-    JH_EA_HIGH_INPUT       = 0x0C,
-    JH_USE_INOUT_BUFFER    = 0x10,
-    JH_SIZE_IN_OR_INOUT    = 0x14,
-    JH_SIZE_OUT            = 0x18,
-    JH_SIZE_STACK          = 0x1C,   /* be u16; quadwords */
-    JH_SIZE_SCRATCH        = 0x1E,   /* be u16; quadwords */
-    JH_EA_HIGH_CACHE       = 0x20,
-    JH_SIZE_CACHE_DMA_LIST = 0x24,   /* be u32; bytes */
-    JH_JOB_TYPE            = 0x2C,
-    JH_SIZE                = 0x30,
-};
 
 /* CellSpursJobContext2, 48 B — job_context_types.h. SPU pointers are 32-bit LS
  * offsets and the struct lives in local store, so every field is big-endian. */
@@ -227,15 +211,33 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- descriptor ---------------------------------------------------- */
-    uint32_t ea_bin   = (uint32_t)(job_g64(job_ea, desc_copy, job_desc_size, job_ea + JH_EA_BINARY) & ~1ull);
-    uint32_t size_bin = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_BINARY) << 4;
-    uint32_t n_dma    = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_DMA_LIST) / 8u;
-    uint32_t use_io   = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_USE_INOUT_BUFFER);
-    uint32_t size_io  = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_IN_OR_INOUT);
-    uint32_t size_out = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_OUT);
-    uint32_t size_stk = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_STACK) << 4;
-    uint32_t size_scr = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_SCRATCH) << 4;
-    uint32_t n_cache  = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_CACHE_DMA_LIST) / 8u;
+    static SPURS_JOB_TLS int coalesce_mode, direct_stage_mode;
+    if (!coalesce_mode) {
+        const char* e = ps3_opt_env("SPU_JOB_COALESCE_DMA");
+        coalesce_mode = e && !strcmp(e, "1") ? 2 : 1;
+        e = ps3_opt_env("SPU_JOB_DIRECT_STAGE");
+        direct_stage_mode = e && !strcmp(e, "1") ? 2 : 1;
+    }
+    const uint8_t* direct_header = image_copy && direct_stage_mode == 2 ?
+        spu_job_snapshot_header(desc_copy, job_ea, job_desc_size) : NULL;
+    uint32_t ea_bin, size_bin, n_dma, use_io, size_io, size_out, size_stk, size_scr, n_cache;
+    if (direct_header) {
+        const spu_job_header_fields h = spu_job_decode_header(direct_header);
+        ea_bin = h.ea_bin; size_bin = h.size_bin; n_dma = h.n_dma;
+        use_io = h.use_io; size_io = h.size_io; size_out = h.size_out;
+        size_stk = h.size_stk; size_scr = h.size_scr; n_cache = h.n_cache;
+    } else {
+        /* Keep the old field read order and individual live-guest fallbacks. */
+        ea_bin   = (uint32_t)(job_g64(job_ea, desc_copy, job_desc_size, job_ea + JH_EA_BINARY) & ~1ull);
+        size_bin = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_BINARY) << 4;
+        n_dma    = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_DMA_LIST) / 8u;
+        use_io   = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_USE_INOUT_BUFFER);
+        size_io  = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_IN_OR_INOUT);
+        size_out = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_OUT);
+        size_stk = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_STACK) << 4;
+        size_scr = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_SCRATCH) << 4;
+        n_cache  = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_CACHE_DMA_LIST) / 8u;
+    }
 
     if (n_cache > 4) n_cache = 4;                    /* jm2 caps at 4 */
     if (!size_stk) size_stk = JOB_STACK_DEFAULT;
@@ -349,13 +351,6 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
     uint32_t io_cur = io_ls, io_used = 0;
-    static SPURS_JOB_TLS int coalesce_mode, direct_stage_mode;
-    if (!coalesce_mode) {
-        const char* e = ps3_opt_env("SPU_JOB_COALESCE_DMA");
-        coalesce_mode = e && !strcmp(e, "1") ? 2 : 1;
-        e = ps3_opt_env("SPU_JOB_DIRECT_STAGE");
-        direct_stage_mode = e && !strcmp(e, "1") ? 2 : 1;
-    }
     /* Both optimized paths require the whole immutable list to be in
      * the snapshot. No cached guest payloads or altered DMA ordering. */
     const uint8_t* stage_list = image_copy && desc_copy &&

@@ -67,7 +67,7 @@ by the resolver):
 - SPURS_JQ_WAIT_BOOST, SPURS_JQ_LAZY_BOOST
 - SPU_MFC_PRIVATE_ENGINE, SPU_JOB_SKIP_EMPTY_COH_UNREGISTER,
   SPU_JOB_RESET_WRITE_WATCH (the existing Windows-only path)
-- SPU_JOB_DIRECT_STAGE (complete immutable 128/256-byte descriptor lists)
+- SPU_JOB_DIRECT_STAGE (complete immutable 128/256-byte descriptor headers and lists)
 
 The Windows write-watch reset now clears only the dirty LS suffix after
 the next image's exact, validated prefix. That prefix is fully staged
@@ -85,11 +85,13 @@ subset while keeping compiled SIMD features, set PS3RECOMP_XRD_OPTIMIZE=0
 before launching. This is not a full baseline: individual overrides,
 other groups, and existing title defaults still apply.
 
-SPU_JOB_DIRECT_STAGE removes repeated snapshot-bound checks from the
-existing uncoalesced cache/input staging loops when the entire immutable
-descriptor list fits in its snapshot without 32-bit EA wrap. It retains
-all guest payload reads, copy order and layout arithmetic. Explicit 0
-restores the previous reader. SPU_JOB_PLAN_CACHE and SPU_JOB_COALESCE_DMA
+SPU_JOB_DIRECT_STAGE decodes the header directly from a complete immutable
+128/256-byte descriptor snapshot without 32-bit EA wrap, and removes
+repeated snapshot-bound checks from the existing uncoalesced cache/input
+staging loops when the complete list fits. The original per-field header
+reader and list reader remain as fallbacks. It retains all guest payload
+reads, copy order and layout arithmetic. Explicit 0 restores the previous
+readers. SPU_JOB_PLAN_CACHE and SPU_JOB_COALESCE_DMA
 remain independent opt-ins: the revised borrowed-plan cache is faster
 than the previous cached path in synthetic unmerged-list tests, but
 a direct uncached loop remains faster there. No automatic change to

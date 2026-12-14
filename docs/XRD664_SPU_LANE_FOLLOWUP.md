@@ -1124,3 +1124,54 @@ unavailable). The latter is source-reviewed and unrun in this
 Linux environment. Full checkout remains DNS-blocked. No Windows
 SDK build, actual title replay, live phase profile or FPS claim.
 No supplied game files modified or committed.
+
+
+## Follow-up: direct immutable descriptor header decode (Dec 14)
+
+Extend the existing SPU_JOB_DIRECT_STAGE option (no new flag) to the
+nine header fields parsed before context allocation. Only immutable
+image+descriptor snapshots of 128/256 bytes that do not wrap the
+32-bit guest address space use the direct path. Preserve low binary EA
+extraction (discard upper word and clear bit zero), quadword byte
+sizes, DMA entry counts and all subsequent clamping/defaults/layout
+arithmetic. Keep the original sequential field reads and live-guest
+fallback for every other descriptor and when the option is disabled.
+List admission, payload reads, reset, copy ordering and worker behavior
+are unchanged. No re-lift required.
+
+### Validation and measurement
+
+Clang 17 C17 ASan/UBSan, -O2 -Wall -Wextra -Werror -UNDEBUG:
+200,000 randomized unaligned header cases (26,981 direct and 173,019
+fallback), all nine fields compared to the previous arithmetic in both
+switch settings; null, truncated, unsupported-size, wrapping, exact
+end-of-address-space, zero and all-one descriptors included. Mock
+fallback read counts agree; this is a model, not live guest memory.
+The exact helper and fixture blob hashes match the tested local sources
+(c4f4d6431317f239a50123518af46f2c934a8709 and
+42e5366cf93e0d29951375c0e7378faaeb50c4c8). The unchanged dependency
+spu_stage_copy_plan.h also matched its repository blob hash
+c3e2938e86111bac8ae4d4316f257862b92356b4.
+
+Pinned Intel Xeon Platinum 8573C logical CPU 2, Clang -O3,
+256 resident alternating 128/256-byte snapshots, two million decodes
+per arm, seven alternating-order pairs: median 18.974 -> 5.628
+ns/header (70.3% lower). Includes loop/field reduction overhead;
+the baseline copies the original reader and uses ordinary mock
+memory reads for the untaken fallback arm. This is an isolated
+microbenchmark, not a production wrapper or FPS measurement. Absolute
+saving about 13 ns/header; no title-level speedup inferred.
+
+```sh
+clang -std=c17 -O2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_job_header.c -o /tmp/test_header
+/tmp/test_header
+clang -std=c17 -O3 -Wall -Wextra -Werror -UNDEBUG -D_POSIX_C_SOURCE=200809L -DSPU_JOB_HEADER_BENCH tests/test_spu_job_header.c -o /tmp/bench_header
+taskset -c 2 /tmp/bench_header
+```
+
+Portable fixture registered with CTest; runtime integration and
+CMake registration source-reviewed, not compiled together. Direct
+Git checkout still fails DNS. No native Windows integration,
+actual job replay, game files, phase profile or FPS measurement.
+The previous supplied raw-image archive was not present in this
+environment; no new title-specific frequency attribution.
