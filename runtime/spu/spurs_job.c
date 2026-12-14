@@ -38,11 +38,14 @@
 #include "spu_coherency.h"
 #include "spu_workload.h"
 #include "spu_job_profile.h"
+#include "spu_job_cpu_stride.h"
 #include "spu_context.h"
 #include "spu_job_context_cache.h"
+#include "spu_job_cleanup_policy.h"
 #include "spu_job_reset_plan.h"
 #include "spu_job_reset_tail.h"
 #include "spu_stage_copy_plan.h"
+#include "spu_job_header.h"
 #include "spu_job_plan_cache.h"
 #include "spu_mfc_engine.h"
 #include "spu_job_capture.h"
@@ -88,23 +91,6 @@ static void ls16(uint8_t* ls, uint32_t o, uint16_t v)
 {
     ls[o] = (uint8_t)(v >> 8); ls[o+1] = (uint8_t)v;
 }
-
-/* CellSpursJobHeader, 48 B — job_descriptor.h */
-enum {
-    JH_EA_BINARY           = 0x00,   /* be u64; low bit = CACHE_INHIBIT flag */
-    JH_SIZE_BINARY         = 0x08,   /* be u16; bytes >> 4                   */
-    JH_SIZE_DMA_LIST       = 0x0A,   /* be u16; input list size in BYTES     */
-    JH_EA_HIGH_INPUT       = 0x0C,
-    JH_USE_INOUT_BUFFER    = 0x10,
-    JH_SIZE_IN_OR_INOUT    = 0x14,
-    JH_SIZE_OUT            = 0x18,
-    JH_SIZE_STACK          = 0x1C,   /* be u16; quadwords */
-    JH_SIZE_SCRATCH        = 0x1E,   /* be u16; quadwords */
-    JH_EA_HIGH_CACHE       = 0x20,
-    JH_SIZE_CACHE_DMA_LIST = 0x24,   /* be u32; bytes */
-    JH_JOB_TYPE            = 0x2C,
-    JH_SIZE                = 0x30,
-};
 
 /* CellSpursJobContext2, 48 B — job_context_types.h. SPU pointers are 32-bit LS
  * offsets and the struct lives in local store, so every field is big-endian. */
@@ -229,15 +215,33 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- descriptor ---------------------------------------------------- */
-    uint32_t ea_bin   = (uint32_t)(job_g64(job_ea, desc_copy, job_desc_size, job_ea + JH_EA_BINARY) & ~1ull);
-    uint32_t size_bin = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_BINARY) << 4;
-    uint32_t n_dma    = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_DMA_LIST) / 8u;
-    uint32_t use_io   = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_USE_INOUT_BUFFER);
-    uint32_t size_io  = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_IN_OR_INOUT);
-    uint32_t size_out = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_OUT);
-    uint32_t size_stk = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_STACK) << 4;
-    uint32_t size_scr = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_SCRATCH) << 4;
-    uint32_t n_cache  = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_CACHE_DMA_LIST) / 8u;
+    static SPURS_JOB_TLS int coalesce_mode, direct_stage_mode;
+    if (!coalesce_mode) {
+        const char* e = ps3_opt_env("SPU_JOB_COALESCE_DMA");
+        coalesce_mode = e && !strcmp(e, "1") ? 2 : 1;
+        e = ps3_opt_env("SPU_JOB_DIRECT_STAGE");
+        direct_stage_mode = e && !strcmp(e, "1") ? 2 : 1;
+    }
+    const uint8_t* direct_header = image_copy && direct_stage_mode == 2 ?
+        spu_job_snapshot_header(desc_copy, job_ea, job_desc_size) : NULL;
+    uint32_t ea_bin, size_bin, n_dma, use_io, size_io, size_out, size_stk, size_scr, n_cache;
+    if (direct_header) {
+        const spu_job_header_fields h = spu_job_decode_header(direct_header);
+        ea_bin = h.ea_bin; size_bin = h.size_bin; n_dma = h.n_dma;
+        use_io = h.use_io; size_io = h.size_io; size_out = h.size_out;
+        size_stk = h.size_stk; size_scr = h.size_scr; n_cache = h.n_cache;
+    } else {
+        /* Keep the old field read order and individual live-guest fallbacks. */
+        ea_bin   = (uint32_t)(job_g64(job_ea, desc_copy, job_desc_size, job_ea + JH_EA_BINARY) & ~1ull);
+        size_bin = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_BINARY) << 4;
+        n_dma    = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_DMA_LIST) / 8u;
+        use_io   = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_USE_INOUT_BUFFER);
+        size_io  = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_IN_OR_INOUT);
+        size_out = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_OUT);
+        size_stk = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_STACK) << 4;
+        size_scr = (uint32_t)job_g16(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_SCRATCH) << 4;
+        n_cache  = job_g32(job_ea, desc_copy, job_desc_size, job_ea + JH_SIZE_CACHE_DMA_LIST) / 8u;
+    }
 
     if (n_cache > 4) n_cache = 4;                    /* jm2 caps at 4 */
     if (!size_stk) size_stk = JOB_STACK_DEFAULT;
@@ -272,11 +276,17 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
         plan_cache_mode = e && !strcmp(e, "1") ? 2 : 1;
     }
     spu_job_plan_cache* plans = plan_cache_mode == 2 ? &plan_cache : NULL;
+    /* Write-watch clears the dirty LS suffix. The validated image prefix
+     * is unconditionally overwritten below, after resetting the watch;
+     * even a smaller next image will then see the previous prefix as dirty.
+     * Do not calculate a separate range plan unless this reset fails. */
+    const int watched_reset=job_context_clear_watched_ls(ctx,ctx->ls_store+size_bin,
+                                                        sizeof(ctx->ls_store)-size_bin);
     spu_job_reset_plan reset_plan;
-    int planned = reset_mode == 2 && image_copy && desc_copy &&
+    int planned = !watched_reset && reset_mode == 2 && image_copy && desc_copy &&
         spu_job_reset_cached(plans, &reset_plan, desc_copy, job_desc_size, size_bin,
                           size_io, size_out, size_stk, size_scr, n_dma, n_cache);
-    if (reset_tail_mode == 2 && image_copy && desc_copy) {
+    if (!watched_reset && reset_tail_mode == 2 && image_copy && desc_copy) {
         if (!planned) {
             reset_plan.count = reset_plan.saved = 0;
             if (spu_job_reset_append(&reset_plan, 0, size_bin))
@@ -285,7 +295,6 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
             (void)spu_job_reset_add_tail(&reset_plan, job_desc_size);
         }
     }
-    const int watched_reset=job_context_clear_watched_ls(ctx,ctx->ls_store,sizeof(ctx->ls_store));
     if (watched_reset) {
         const size_t ls_offset=offsetof(spu_context,ls_store);
         const size_t ls_end=ls_offset+sizeof(ctx->ls_store);
@@ -346,22 +355,31 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
     uint32_t io_cur = io_ls, io_used = 0;
-    static SPURS_JOB_TLS int coalesce_mode;
-    if (!coalesce_mode) {
-        const char* e = ps3_opt_env("SPU_JOB_COALESCE_DMA");
-        coalesce_mode = e && !strcmp(e, "1") ? 2 : 1;
-    }
+    /* Both optimized paths require the whole immutable list to be in
+     * the snapshot. No cached guest payloads or altered DMA ordering. */
+    const uint8_t* stage_list = image_copy && desc_copy &&
+        (coalesce_mode == 2 || direct_stage_mode == 2) ?
+        spu_stage_snapshot_list(desc_copy, job_ea, job_desc_size, n_dma, n_cache) : NULL;
     spu_stage_plan copies;
-    if (coalesce_mode == 2 && image_copy && desc_copy &&
-        spu_stage_cached(plans, &copies, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p)) {
-        spu_stage_execute(&copies, ls, vm_base);
-        memcpy(cache_ls, copies.cache_ls, sizeof(cache_ls));
-        p = copies.cache_end;
-        io_cur = copies.io_end;
+    const spu_stage_plan* stage = NULL;
+    if (coalesce_mode == 2 && stage_list) {
+        if (plans)
+            stage = spu_stage_cached_view(plans, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p);
+        else if (spu_stage_make(&copies, desc_copy, job_desc_size, n_dma, n_cache, io_ls, p))
+            stage = &copies;
+    }
+    if (stage) {
+        spu_stage_execute(stage, ls, vm_base);
+        memcpy(cache_ls, stage->cache_ls, sizeof(cache_ls));
+        p = stage->cache_end;
+        io_cur = stage->io_end;
         io_used = io_cur - io_ls;
     } else {
+        const uint8_t* direct_list = direct_stage_mode == 2 ? stage_list : NULL;
         for (uint32_t i = 0; i < n_cache; i++) {
-            uint64_t e   = job_g64(job_ea, desc_copy, job_desc_size, cache_base + i * 8u);
+            uint64_t e   = direct_list ?
+                spu_stage_snapshot_entry(direct_list + 8u*(n_dma+i)) :
+                job_g64(job_ea, desc_copy, job_desc_size, cache_base + i * 8u);
             uint32_t sz  = (uint32_t)(e >> 32);
             uint32_t eal = (uint32_t)e;
             if (!sz || !eal) continue;
@@ -373,7 +391,9 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
 
         /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
         for (uint32_t i = 0; i < n_dma; i++) {
-            uint64_t e   = job_g64(job_ea, desc_copy, job_desc_size, dma_base + i * 8u);
+            uint64_t e   = direct_list ?
+                spu_stage_snapshot_entry(direct_list + 8u*i) :
+                job_g64(job_ea, desc_copy, job_desc_size, dma_base + i * 8u);
             uint32_t sz  = (uint32_t)((e >> 32) & 0x7FFFu);
             uint32_t eal = (uint32_t)e;
             if (!sz || !eal) continue;
@@ -534,7 +554,7 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
      * Retain the registry path for PC-sampling, which enumerates its slots. */
     static SPURS_JOB_TLS int private_mfc_mode;
     if (!private_mfc_mode) {
-        const char* e = getenv("SPU_MFC_PRIVATE_ENGINE");
+        const char* e = ps3_opt_env("SPU_MFC_PRIVATE_ENGINE");
         private_mfc_mode = e && !strcmp(e, "1") && !getenv("SPU_PCSAMPLE") ? 2 : 1;
     }
     mfc_engine private_mfc;
@@ -590,18 +610,19 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
     /* Only sample on a profiled call; per-thread stride avoids a shared
      * counter, but can alias a periodic workload. Use stride 1 for exact
      * coverage and long worker windows for Windows accounting granularity. */
-    static SPURS_JOB_TLS int cpu_configured;
+    static SPURS_JOB_TLS int cpu_configured,cpu_per_image;
     static SPURS_JOB_TLS unsigned cpu_every,cpu_remaining;
+    static SPURS_JOB_TLS spu_job_cpu_stride cpu_stride;
     int cpu_sample=0;
     if(phases){
         if(!cpu_configured){
             cpu_every=ps3_host_sample_every("SPU_JOBCPU_EVERY");
+            const char* e=getenv("SPU_JOBCPU_PER_IMAGE");
+            cpu_per_image=e&&!strcmp(e,"1");
             cpu_configured=1;
         }
-        if(cpu_every){
-            if(!cpu_remaining){cpu_sample=1;cpu_remaining=cpu_every;}
-            --cpu_remaining;
-        }
+        cpu_sample=cpu_per_image?spu_job_cpu_sample_image(&cpu_stride,image_id,cpu_every)
+                               :spu_job_cpu_tick(&cpu_remaining,cpu_every);
     }
     /* Capture only queue-owned immutable images/descriptors, after real staging. */
     SPU_CAP_BEGIN(ctx, desc_copy ? image_copy : NULL, size_bin, job_ea,
@@ -784,7 +805,20 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
 
     SPU_CAP_END(ctx, completed, halted, g_spurs_job_mbox, g_spurs_job_mbox_intr,
                 g_spurs_job_mbox_valid, g_spurs_job_cmd);
-    spu_coh_unregister(ctx);   /* remove callbacks before releasing owned state */
+
+    /* An unpublished, private-engine job which never registered a holder
+     * has no registry observer to synchronize with at this boundary.
+     * Other contexts (including PC-sampled jobs) retain the locked path. */
+    static SPURS_JOB_TLS int skip_empty_coh;
+    if(!skip_empty_coh){
+        const char* e=ps3_opt_env("SPU_JOB_SKIP_EMPTY_COH_UNREGISTER");
+        skip_empty_coh=e&&!strcmp(e,"1")?2:1;
+    }
+    if(!spu_job_empty_coh_cleanup(skip_empty_coh==2,private_mfc_active,
+        spu_private_job_ls(ctx),__atomic_load_n(&ctx->coh_listed,__ATOMIC_RELAXED),
+        ctx->coh_holder_slot,ctx->coh_index_line,ctx->coh_live_counted,
+        __atomic_load_n(&ctx->resv_valid,__ATOMIC_RELAXED)))
+        spu_coh_unregister(ctx);   /* remove callbacks before releasing owned state */
     if (private_mfc_active) {
         ctx->mfc_owner_identity = NULL;
         ctx->mfc_owner_engine = NULL;

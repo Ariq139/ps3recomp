@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "spu_coherency.h"
 #include "../platform/win32_compat.h"
+#include "../../include/ps3emu/ps3_ftrace.h"
 
 static inline int spu_dma_poll_range(uint64_t ea,uint32_t lsa,uint32_t size,uint32_t cmd)
 {
@@ -22,8 +23,13 @@ static inline int spu_dma_poll_range(uint64_t ea,uint32_t lsa,uint32_t size,uint
 static inline void spu_dma_poll_written(void* opaque)
 {
     uint32_t* fired=(uint32_t*)opaque;
-    __atomic_store_n(fired,1u,__ATOMIC_RELEASE);
-    WakeByAddressAll(fired);
+    /* Callbacks are serialized under the coherence lock; the armed flag
+     * cannot be reset until this watch is disarmed. Only the first write
+     * needs an OS wake. WaitOnAddress still compares against zero. */
+    if(!__atomic_load_n(fired,__ATOMIC_RELAXED)){
+        __atomic_store_n(fired,1u,__ATOMIC_RELEASE);
+        WakeByAddressAll(fired);
+    }
 }
 static inline void spu_dma_poll_arm(spu_coh_watch* watch,uint32_t ea,uint32_t* fired)
 {
@@ -50,5 +56,22 @@ static inline int spu_dma_poll_wait_hint(uint32_t ea)
         (void)WaitOnAddress(&fired,&expected,sizeof(fired),1);
     spu_dma_poll_disarm(&watch);
     return __atomic_load_n(&fired,__ATOMIC_ACQUIRE)!=0;
+}
+/* Diagnostic only: elapsed includes watch registration/removal and host
+ * parking, not a proof that the guest's polling condition is satisfied. */
+static inline void spu_dma_poll_backoff(uint32_t image,uint32_t ea,int watch)
+{
+    static int mode=-1;
+    int trace=__atomic_load_n(&mode,__ATOMIC_RELAXED);
+    if(trace<0){
+        const char* e=getenv("SPU_DMA_POLL_TRACE");
+        trace=e&&!strcmp(e,"1");
+        __atomic_store_n(&mode,trace,__ATOMIC_RELAXED);
+    }
+    const uint64_t t0=trace&&PS3_FT_ON()?ps3_ft_now():0;
+    uint32_t outcome=0;
+    if(watch)outcome=spu_dma_poll_wait_hint(ea)?2u:1u;
+    else Sleep(1);
+    if(t0)ps3_ft_span(PS3_FT_SPU_DMA_POLL_WAIT,ps3_ft_host_tid(),image,outcome,t0,ps3_ft_now());
 }
 #endif

@@ -19,15 +19,18 @@ static inline void spu_coh_watch_link(spu_coh_watch** heads, spu_coh_watch* w, i
     w->next = *head;
     *head = w;
 }
-static inline void spu_coh_watch_unlink(spu_coh_watch** heads, spu_coh_watch* w, int indexed)
+/* Return actual membership removal, so the caller can update its count
+ * without traversing the same bucket twice under the coherence lock. */
+static inline int spu_coh_watch_unlink(spu_coh_watch** heads, spu_coh_watch* w, int indexed)
 {
     for (spu_coh_watch** link = &heads[spu_coh_watch_bucket(w->line, indexed)];
          *link; link = &(*link)->next) {
         if (*link != w) continue;
         *link = w->next;
         w->next = 0;
-        return;
+        return 1;
     }
+    return 0;
 }
 static inline void spu_coh_watch_notify(spu_coh_watch** heads, uint32_t line, int indexed)
 {
