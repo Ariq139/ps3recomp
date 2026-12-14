@@ -58,9 +58,23 @@ macro(ps3recomp_resolve_runtime_optimizations)
             PS3RECOMP_XRD664_WIDE_VMX
             PS3RECOMP_XRD664_SPU_HALFWORD
             PS3RECOMP_XRD664_SMALL_DMA
-            PS3RECOMP_XRD664_SSE_ESTIMATES)
+            PS3RECOMP_XRD664_SSE_ESTIMATES
+            PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT
+            PS3RECOMP_XRD664_SSE_FLOAT_COMPARE
+            PS3RECOMP_XRD664_X86_BYTE_MASKS
+            PS3RECOMP_XRD664_AVX2_FLOAT_MUL
+            PS3RECOMP_XRD664_AVX2_FLOAT_ADD
+            PS3RECOMP_XRD664_AVX2_FMA_PACK
+            PS3RECOMP_XRD664_AVX2_FLOAT_TO_INT
+            PS3RECOMP_XRD664_AVX2_ESTIMATES
+            PS3RECOMP_XRD664_X86_INTEGER_LANES)
         ps3recomp_optimization_value(${_ps3_feature} "${PS3RECOMP_XRD_OPTIMIZE}")
     endforeach()
+    # Separate experiment: ordinary dependent FMA chains can regress.
+    # Do not inherit this switch until a title-specific A/B justifies it.
+    ps3recomp_optimization_value(PS3RECOMP_XRD664_AVX2_FMA_EXTENDED OFF)
+    # Long reset-cache hits benefit; short and miss-heavy lists can regress.
+    ps3recomp_optimization_value(PS3RECOMP_XRD664_RESET_SIMD_MATCH OFF)
     if(WIN32)
         ps3recomp_optimization_value(PS3RECOMP_XRD664_LOCK_SHARDS "${PS3RECOMP_XRD_OPTIMIZE}")
     else()
@@ -83,6 +97,35 @@ macro(ps3recomp_resolve_runtime_optimizations)
     unset(_ps3_feature)
     unset(_ps3_victim_default)
 endmacro()
+
+# Shared by the runtime target and the standalone production-header tests.
+# Resolve options first; this function never changes their values or ISA flags.
+function(ps3recomp_xrd_spu_compile_definitions out)
+    set(definitions)
+    foreach(pair IN ITEMS
+            SPU_HALFWORD:SPU_WIDE_HALFWORD_SHIFTS
+            SMALL_DMA:SPU_DMA_SMALL_COPY
+            SSE_ESTIMATES:SPU_SSE_ESTIMATES
+            AVX2_ESTIMATES:SPU_AVX2_ESTIMATES
+            X86_BYTE_MASKS:SPU_X86_BYTE_MASKS
+            X86_INTEGER_LANES:SPU_X86_INTEGER_LANES
+            SSE_FLOAT_COMPARE:SPU_SSE_FAST_FLOAT_COMPARE
+            AVX2_FLOAT_TO_INT:SPU_AVX2_FLOAT_TO_INT
+            AVX2_FMA_PACK:SPU_AVX2_FMA_PACK
+            AVX2_FLOAT_ADD:SPU_AVX2_FLOAT_ADD
+            AVX2_FLOAT_MUL:SPU_AVX2_FLOAT_MUL
+            AVX2_INT_TO_FLOAT:SPU_AVX2_INT_TO_FLOAT
+            AVX2_FMA_EXTENDED:SPU_AVX2_FMA_EXTENDED
+            RESET_SIMD_MATCH:SPU_JOB_RESET_SIMD_MATCH)
+        string(REPLACE ":" ";" pair "${pair}")
+        list(GET pair 0 option_suffix)
+        list(GET pair 1 definition)
+        if(PS3RECOMP_XRD664_${option_suffix})
+            list(APPEND definitions "${definition}=1")
+        endif()
+    endforeach()
+    set(${out} "${definitions}" PARENT_SCOPE)
+endfunction()
 
 # One ISA selector replaces the old AVX2 boolean. LEGACY is a compatibility
 # mode, so a cached old -DP5_SPU_AVX2=ON still works unless explicitly replaced.

@@ -49,6 +49,20 @@ static u128 ref_cwd_pos(int pos) { u128 r; for (int t = 0; t < 16; t++) r._u8[SP
 static u128 ref_cdd_pos(int pos) { u128 r; for (int t = 0; t < 16; t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
     int p = (pos & 0xF) & ~7; for (int k = 0; k < 8; k++) r._u8[SPU_W(p + k)] = (uint8_t)k; return r; }
 
+/* Independent architectural 128-bit value, most-significant SPU word first.
+ * Counts are masked before shifting, including the zero rotate case. */
+static u128 ref_quad_bits(u128 a, unsigned count, unsigned kind) {
+    unsigned __int128 x=0;
+    for (unsigned i=0;i<4;i++) x=(x<<32)|a._u32[i];
+    unsigned sh=count&7u;
+    if(kind==0) x<<=sh;
+    else if(kind==1) { if(sh) x=(x<<sh)|(x>>(128u-sh)); }
+    else x>>=sh;
+    u128 r;
+    for (int i=3;i>=0;i--) { r._u32[i]=(uint32_t)x; x>>=32; }
+    return r;
+}
+
 #define T2(f)  cmp(#f, f(a, b), f##_ref(a, b), a, b, z, 0)
 #define T3(f)  cmp(#f, f(a, b, c), f##_ref(a, b, c), a, b, c, 0)
 #define T1(f)  cmp(#f, f(a), f##_ref(a), a, z, z, 0)
@@ -75,6 +89,33 @@ int main(void) {
         TI(spu_rothi); TI(spu_roti); TI(spu_rotmahi); TI(spu_rotmai);
         T3(spu_mpya); T3(spu_mpyhha); T3(spu_mpyhhau); T3(spu_addx); T3(spu_sfx);
         T1(spu_cntb); T1(spu_xsbh); T1(spu_xshw);
+        /* Exercise the new optimized public wrappers, not just the isolated
+         * intrinsic fixtures. Keep the existing scalar references. */
+        T2(spu_shlh); T2(spu_roth); T2(spu_rothm); T2(spu_rothma);
+        T2(spu_sumb); T3(spu_cgx); T3(spu_bgx); T1(spu_xswd); T1(spu_clz);
+        T1(spu_gb); T1(spu_gbh); T1(spu_gbb); T1(spu_fsm); T1(spu_fsmh); T1(spu_fsmb);
+        u128 count=b;
+        /* Original scalar right-bit shift negates a signed count; avoid its
+         * INT_MIN overflow in this differential test, retain random high bits. */
+        if(count._u32[0]==0x80000000u) count._u32[0]++;
+        const int i7=(int)(rnd()&127u)-64;
+        cmp("shlqbi",spu_shlqbi(a,count),ref_quad_bits(a,count._u32[0],0),a,count,z,0);
+        cmp("rotqbi",spu_rotqbi(a,count),ref_quad_bits(a,count._u32[0],1),a,count,z,0);
+        cmp("rotqmbi",spu_rotqmbi(a,count),ref_quad_bits(a,0u-count._u32[0],2),a,count,z,0);
+        cmp("shlqbii",spu_shlqbii(a,i7),ref_quad_bits(a,(unsigned)i7,0),a,z,z,i7);
+        cmp("rotqbii",spu_rotqbii(a,i7),ref_quad_bits(a,(unsigned)i7,1),a,z,z,i7);
+        cmp("rotqmbii",spu_rotqmbii(a,i7),ref_quad_bits(a,0u-(unsigned)i7,2),a,z,z,i7);
+        u128 addr=a; addr._u32[0]&=0x7fffffu;
+        const int dp=(int)addr._u32[0]+i7;
+        const int xp=(int)((addr._u32[0]+b._u32[0])&15u);
+        cmp("cbd",spu_cbd(addr,i7),ref_cbd_pos(dp),addr,z,z,i7);
+        cmp("chd",spu_chd(addr,i7),ref_chd_pos(dp),addr,z,z,i7);
+        cmp("cwd",spu_cwd(addr,i7),ref_cwd_pos(dp),addr,z,z,i7);
+        cmp("cdd",spu_cdd(addr,i7),ref_cdd_pos(dp),addr,z,z,i7);
+        cmp("cbx",spu_cbx(addr,b),ref_cbd_pos(xp),addr,b,z,0);
+        cmp("chx",spu_chx(addr,b),ref_chd_pos(xp),addr,b,z,0);
+        cmp("cwx",spu_cwx(addr,b),ref_cwd_pos(xp),addr,b,z,0);
+        cmp("cdx",spu_cdx(addr,b),ref_cdd_pos(xp),addr,b,z,0);
         const int pos = (int)rnd();
         cmp("cbd_pos", spu_cbd_pos(pos), ref_cbd_pos(pos), z, z, z, pos);
         cmp("chd_pos", spu_chd_pos(pos), ref_chd_pos(pos), z, z, z, pos);

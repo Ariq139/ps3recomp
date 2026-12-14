@@ -51,11 +51,13 @@ import sys
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from register_regions import (_candidate, SPU_PURE_GPR, SPU_FLOAT_GPR, PureGprLine,
+from register_regions import (_candidate, SPU_PURE_GPR, SPU_FLOAT_GPR, SPU_EXTRA_GPR, PureGprLine,
                               promote_register_regions, promote_spu_cfg_loops)
 from spu_region_opts import REGION_MNEMONICS, optimize_spu_regions
+from spu_ls_gpr_regions import LS_GPR_MNEMONICS, promote_spu_ls_gpr_regions
 from spu_const_shuffle import ShuffleFacts
 from spu_opt_flags import add_spu_optimization_arguments, apply_spu_optimization_arguments
+from spu_xrd_flags import xrd_region_enabled
 
 try:
     from spu_disasm import SPUInstruction, disassemble_spu, spu_decode, CHANNEL_NAMES
@@ -525,6 +527,8 @@ class SPULifter:
         self.branch_targets: set[int] = set()
         self.unsupported: dict[str, int] = {}
         self.trace = trace
+        # Diagnostic generation only; normal emitted code is unchanged.
+        self.block_trace = not trace and os.environ.get("PS3RECOMP_SPU_BLOCK_TRACE") == "1"
         self.float_regions = False
         self.gpr_region_length = 8
         self.fuse_mfc_setup = False
@@ -585,9 +589,15 @@ class SPULifter:
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
         last_insn = None
         shuffle_facts = ShuffleFacts()
-        promote_gprs = (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1"
-                        or os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1") and not self.trace
+        promote_gprs = (self.float_regions or xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS")
+                        or xrd_region_enabled("PS3RECOMP_SPU_CFG_REGIONS")) and not self.trace
         pure = SPU_PURE_GPR | (SPU_FLOAT_GPR if self.float_regions else frozenset())
+        # Extended helpers are admitted only to the straight-line pass;
+        # leaf inlining, closed CFG and LS/MFC transforms retain their gates.
+        if (self.float_regions or xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS")) and xrd_region_enabled("PS3RECOMP_SPU_EXTRA_REGIONS"):
+            pure |= SPU_EXTRA_GPR
+        ls_gpr = (xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS") and
+                  xrd_region_enabled("PS3RECOMP_SPU_LS_GPR_REGIONS") and not self.trace)
         leaf_inline = os.environ.get("PS3RECOMP_SPU_INLINE_LEAVES") == "1" and not self.trace
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
@@ -602,6 +612,12 @@ class SPULifter:
                     f"    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) "
                     f"{{ ctx->pc = {self._pc(insn.addr)}; g_spu_trampoline_fn = "
                     f"{self.prefix}spu_func_{insn.addr:08X}; return; }}")
+            if self.block_trace and (last_insn is None or
+                    last_insn.addr + 4 != insn.addr or insn.addr in internal or
+                    insn.addr in merged_starts):
+                # Canonical lifted address, not the runtime relocation delta.
+                # No write to guest PC or registers. This call is a region barrier.
+                func.body_lines.append(f"    spu_block_trace_visit(ctx, 0x{insn.addr:X}u);")
             c = self._translate(insn, func)
             if not self.trace:
                 c = shuffle_facts.rewrite(insn.mnemonic, c, SPU_PURE_GPR | SPU_FLOAT_GPR)
@@ -627,7 +643,8 @@ class SPULifter:
                 region = (self.fuse_mfc_setup or self.forward_private_ls or self.pair_fma) and not self.trace
                 if ((promote_gprs and insn.mnemonic in pure) or
                         (leaf_inline and insn.mnemonic in SPU_PURE_GPR) or
-                        (region and insn.mnemonic in REGION_MNEMONICS)):
+                        (region and insn.mnemonic in REGION_MNEMONICS) or
+                        (ls_gpr and insn.mnemonic in LS_GPR_MNEMONICS)):
                     emitted = PureGprLine(emitted, "spu", insn.addr, insn.mnemonic)
                 func.body_lines.append(emitted)
                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
@@ -1229,6 +1246,8 @@ class SPULifter:
 
     def emit_source(self,header_name: str) -> str:
         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
+        if self.block_trace:
+            lines.append('#include "../../runtime/spu/spu_block_trace.h"')
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
         leaves = self._inlineable_leaves()
         for f in self.functions:
@@ -1249,11 +1268,17 @@ class SPULifter:
                 body = optimize_spu_regions(body,dma=self.fuse_mfc_setup,
                                             ls=self.forward_private_ls,pair=self.pair_fma,
                                             ls_region=self.forward_private_ls and os.environ.get("PS3RECOMP_SPU_LS_REGION")=="1")
-            if not self.trace and os.environ.get("PS3RECOMP_SPU_CFG_REGIONS") == "1":
-                body = promote_spu_cfg_loops(body)
-            if (self.float_regions or os.environ.get("PS3RECOMP_PROMOTE_SPU_GPRS") == "1") and not self.trace:
+            if not self.trace and xrd_region_enabled("PS3RECOMP_SPU_CFG_REGIONS"):
+                body = promote_spu_cfg_loops(
+                    body, elide_entry_loads=xrd_region_enabled("PS3RECOMP_SPU_CFG_ENTRY_LIVENESS"))
+            if (not self.trace and xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS")
+                    and xrd_region_enabled("PS3RECOMP_SPU_LS_GPR_REGIONS")):
+                body = promote_spu_ls_gpr_regions(
+                    body, extra_spu=xrd_region_enabled("PS3RECOMP_SPU_EXTRA_REGIONS"))
+            if (self.float_regions or xrd_region_enabled("PS3RECOMP_PROMOTE_SPU_GPRS")) and not self.trace:
                 body = promote_register_regions(body, "spu", float_regions=self.float_regions,
-                                                max_run=self.gpr_region_length)
+                    max_run=self.gpr_region_length,
+                    extra_spu=xrd_region_enabled("PS3RECOMP_SPU_EXTRA_REGIONS"))
             for b in body:
                 lines.append(b if b.endswith(":") else f"    {b}")
             lines.append("}")
