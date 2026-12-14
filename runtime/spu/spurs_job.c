@@ -624,7 +624,11 @@ static int spu_run_spurs_job_internal(spu_lifted_entry_fn entry, int image_id,
                 "SPURS_JOB_MBOX","SPU_DMA_LAX","SPU_DMATRACE","SPU_DMATRACE_ALL",
                 "SPU_DMATRACE_RAW","SPU_WATCHEA","SPU_WATCHLSA","SPU_H2LSRC",
                 "SPU_DMA_SKIP_DUMP","SPU_STACKEA_WATCH","SPU_DMA_REPEAT_LOG",
-                "SPU_JOB_MANAGER_TRACE","SPU_DEBUG","SPU_TRACE","SPU_SMC_WATCH"
+                "SPU_JOB_MANAGER_TRACE","SPU_DEBUG","SPU_TRACE","SPU_SMC_WATCH",
+                "SPU_TAGPROBE","SPU_WHOPOLLS","SPU_FLOATFIX_STATS","SPU_DMA_WATCH",
+                "SPU_DMA_RANGE","SPU_DMACHK","SPU_CMDHIST","SPU_PUTEA",
+                "SPU_SPURS_LOAD_TRACE","SPU_DUMP_GET","SPU_OVL_DIAG",
+                "PS3RECOMP_SPU_PUT_WATCH","SPU_POISON_DMA_WATCH"
             };
             for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);++i)
                 if(getenv(names[i]))diag_block=1;
