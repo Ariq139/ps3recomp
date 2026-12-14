@@ -1,0 +1,38 @@
+# Narrow validation for PR #63. No renderer, game data, or full runtime build.
+# Existing disabled platform workflows remain disabled.
+name: XRD SPU profile regression
+
+"on":
+  push:
+    branches: [perf/xrd664-spu-lane-followup-20261210]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  production-headers:
+    name: XRD real headers (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # existing repository pin
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: |
+          "$CC" --version
+          cmake --version
+          ctest --version
+      - name: Check option inheritance and strict result gate
+        run: |
+          python3 tools/test_xrd_lane_cmake.py
+          python3 tools/test_xrd_spu_profile_report.py
+      - name: Build and test actual headers with XRD ON then OFF
+        run: python3 tools/run_xrd_spu_profile.py --build-dir build/xrd-profile-check --jobs 2

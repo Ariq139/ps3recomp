@@ -171,3 +171,32 @@ The ordinary existing paired-FMA dispatcher is disabled for these
 tests so they exercise the individual SPU helpers. The same tests
 are registered by PS3RECOMP_BUILD_TESTS (prefix xrd_spu_).
 These are arithmetic regressions, not runtime DMA/queue or FPS tests.
+
+
+### Strict ON/OFF regression runner
+
+With CMake/CTest 3.21 or newer, use the standalone runner to configure
+the real-header matrix ON, build and test it, then reconfigure the same
+build OFF and repeat. Use a fresh output directory per compiler/run:
+
+```sh
+CC=clang python3 tools/run_xrd_spu_profile.py --build-dir build/xrd-check-clang --jobs 2
+CC=gcc python3 tools/run_xrd_spu_profile.py --build-dir build/xrd-check-gcc --jobs 2
+```
+
+The runner explicitly disables the legacy-only profile, retains separate
+JUnit reports, requires exactly nine ON and seven OFF tests, and rejects
+failures, missing/extra/duplicate tests and skipped tests by default.
+It still attempts OFF after an ON failure, and returns nonzero if either
+phase fails. On an older local CPU, `--allow-isa-skips` permits only the
+existing SSE4.1/AVX2 launchers' explicit return-77 skips; those are
+reported separately, not counted as executed passes. CI does not use
+this exception.
+
+The dedicated XRD SPU profile regression workflow automatically runs
+on pushes to the PR #63 head branch only, with GCC and Clang on Linux;
+it can also be manually dispatched where GitHub permits. It checks the
+option mapping, strict result gate, and real-header matrix. Existing
+disabled platform workflows are untouched. A passing result covers
+the standalone arithmetic regression, not the Windows runtime, job
+synchronization or gameplay performance.

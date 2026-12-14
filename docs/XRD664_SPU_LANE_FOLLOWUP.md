@@ -1617,3 +1617,46 @@ requires a complete checkout; instructions in
 XRD664_BUILD_PROFILE.md. Windows integration, actual job replay,
 title profiling and FPS remain unverified. No new performance
 claim; keep the PR draft.
+
+
+## Follow-up: strict real-header regression execution (Dec 14)
+
+Add tools/run_xrd_spu_profile.py as the reproducible ON/OFF driver
+for the production-header matrix from 17684f5. A dedicated fresh
+output directory avoids inherited cached overrides. Reconfigure
+the same build ON -> OFF, explicitly setting the legacy-only
+profile OFF. Retain the two JUnit reports and check exact test names
+and counts (9 ON, 7 OFF). Missing, extra, duplicate, failed, disabled
+or unexpected skipped tests fail closed; explicit CPU admission
+skips are permitted only with the local --allow-isa-skips flag.
+Attempt the baseline even after an ON failure. No changes to
+production arithmetic, feature defaults, compiler options or ISA
+selection.
+
+Local validation: seven report-gate unittests passed, including
+malformed XML, missing/extra/duplicate tests, failure/not-run,
+strict versus explicit ISA skip handling and OFF continuation after
+ON fails. A real CTest return-77 skip report confirmed the parser's
+expected representation. The existing 52-configure CMake policy
+test passed again. The exact new runner executed both profiles in
+the earlier explicitly mocked standalone CMake tree on GCC 14.2
+and Clang 17: 9 ON + 7 OFF test executions per compiler, 32 total.
+The nonempty-output guard also rejected reuse. These are runner
+and report-gate checks, not new production arithmetic results.
+
+Add a narrowly scoped GitHub Actions workflow for pushes to the
+existing PR #63 branch, plus manual dispatch, with the existing
+repository checkout pin and read-only contents permission. The
+Linux jobs run the actual GCC/Clang production headers, not mocks,
+and reject any skipped test. No existing disabled platform workflow
+is re-enabled. YAML parsed locally, branch scope and compiler matrix
+checked. Exact tested source blobs:
+8a5c985b4ba71985f0028178977a267a12891d42,
+0c3d211e7fb68b133e767f9c5fe4019afbd27bef,
+7b3f92eeeedb1427046d66b9db934175341c3a78.
+
+Direct local Git checkout still fails DNS; this work does not
+establish a real-header pass or native Windows build. Hosted CI
+execution and results must be verified independently. Actual
+SPURS replay, fresh CPU attribution, AMD performance and gameplay
+FPS remain outstanding. No new optimization or FPS claim.
