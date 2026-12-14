@@ -93,6 +93,33 @@ macro(ps3recomp_resolve_runtime_optimizations)
     unset(_ps3_victim_default)
 endmacro()
 
+# Shared by the runtime target and the standalone production-header tests.
+# Resolve options first; this function never changes their values or ISA flags.
+function(ps3recomp_xrd_spu_compile_definitions out)
+    set(definitions)
+    foreach(pair IN ITEMS
+            SPU_HALFWORD:SPU_WIDE_HALFWORD_SHIFTS
+            SMALL_DMA:SPU_DMA_SMALL_COPY
+            SSE_ESTIMATES:SPU_SSE_ESTIMATES
+            AVX2_ESTIMATES:SPU_AVX2_ESTIMATES
+            X86_BYTE_MASKS:SPU_X86_BYTE_MASKS
+            X86_INTEGER_LANES:SPU_X86_INTEGER_LANES
+            SSE_FLOAT_COMPARE:SPU_SSE_FAST_FLOAT_COMPARE
+            AVX2_FLOAT_TO_INT:SPU_AVX2_FLOAT_TO_INT
+            AVX2_FMA_PACK:SPU_AVX2_FMA_PACK
+            AVX2_FLOAT_ADD:SPU_AVX2_FLOAT_ADD
+            AVX2_FLOAT_MUL:SPU_AVX2_FLOAT_MUL
+            AVX2_INT_TO_FLOAT:SPU_AVX2_INT_TO_FLOAT)
+        string(REPLACE ":" ";" pair "${pair}")
+        list(GET pair 0 option_suffix)
+        list(GET pair 1 definition)
+        if(PS3RECOMP_XRD664_${option_suffix})
+            list(APPEND definitions "${definition}=1")
+        endif()
+    endforeach()
+    set(${out} "${definitions}" PARENT_SCOPE)
+endfunction()
+
 # One ISA selector replaces the old AVX2 boolean. LEGACY is a compatibility
 # mode, so a cached old -DP5_SPU_AVX2=ON still works unless explicitly replaced.
 # The release port has not validated the dual-ISA source transforms.

@@ -141,3 +141,33 @@ fixture and the native regression tests before enabling all paths in a release.
 
 See [additional hot-path experiments](XRD664_NEXT_HOTPATHS_ROUND2.md) for
 independent runtime/generation switches, eligibility and validation.
+
+
+### Standalone production-header regression matrix
+
+The SPU arithmetic checks do not require the full runtime, graphics SDK
+or a lifted title. From the repository root, on x86-64 GCC/Clang:
+
+```sh
+cmake -S tests/xrd_spu_profile -B build/xrd-spu-check -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_XRD_OPTIMIZE=ON
+cmake --build build/xrd-spu-check --config Release
+ctest --test-dir build/xrd-spu-check -C Release --output-on-failure
+
+cmake -S tests/xrd_spu_profile -B build/xrd-spu-check -DPS3RECOMP_XRD_OPTIMIZE=OFF
+cmake --build build/xrd-spu-check --config Release
+ctest --test-dir build/xrd-spu-check -C Release --output-on-failure
+```
+
+The matrix uses the same resolved SPU compile definitions as
+ps3recomp_runtime and checks the actual production header's ISA/feature
+include guards. Explicit individual feature overrides still apply.
+It exercises float arithmetic/comparisons across four host rounding
+modes, integer helpers, and estimates/conversions. With XRD ON it
+registers nine tests; with default OFF, seven (SSE estimates are not
+registered when their implementation is disabled). A separate baseline
+launcher skips unsupported SSE4.1/AVX2 bodies rather than executing
+unsupported instructions; IPO is disabled across this boundary.
+The ordinary existing paired-FMA dispatcher is disabled for these
+tests so they exercise the individual SPU helpers. The same tests
+are registered by PS3RECOMP_BUILD_TESTS (prefix xrd_spu_).
+These are arithmetic regressions, not runtime DMA/queue or FPS tests.

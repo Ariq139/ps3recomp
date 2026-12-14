@@ -1552,3 +1552,68 @@ Direct Git checkout remains DNS-blocked. Full-header integration and
 project test registrations source-reviewed only; wrapper fixture,
 native Windows build, AMD timing, actual lifted job replay and
 gameplay FPS remain unverified. Keep draft; no title speedup inferred.
+
+
+## Follow-up: production-header profile regression matrix (Dec 14)
+
+The isolated SIMD fixtures are not a substitute for compiling the
+actual public wrappers with all inherited options at once. Add
+a standalone CMake project under tests/xrd_spu_profile, also
+registered by PS3RECOMP_BUILD_TESTS. It compiles the existing
+production-header float-rounding, estimate/conversion and x86
+integer regressions as separate scalar, SSE2, SSE4.1 and AVX2
+translation units. Extend the integer regression for the added
+halfword, extended carry/borrow, bit-gather/mask, quadword bit
+and insertion-control wrappers; extend the four-rounding-mode
+regression for the exact float comparisons. The compile gate
+checks actual selected helper-header guards, including scalar and
+explicit feature-OFF builds. Each ISA-specific body is behind a
+separately compiled baseline CPU-checking launcher with no IPO.
+No new production ISA flags or runtime optimization: the existing
+12 SPU option-to-definition pairs are moved verbatim into a shared
+CMake function and consumed by both the runtime and the tests.
+The user can configure either XRD ON or OFF without a game build.
+No disabled repository workflows were re-enabled.
+
+### Executed validation
+
+The previous commit's FA/FS wrapper has now been tested beyond
+the copied wrapper model. Extracted the exact common AVX2
+conversion/admission code, conditional FA fixup and public FA/FS
+wrappers from production spu_helpers.h at 9a4c3db. The extracted
+4,112-byte source has Git blob-format hash
+4bed9648af4b3468a5c47aeb5c4189ea59ef6145, verified against the
+connector source. Compiled this source with the production u128
+layout, the exact helper ed91d67571c6481e10a4190f4f67e8a563b1057a
+and fixture 6d9fe3052fb5aa68796b722b98418f44847f5b5d, with
+SPU_AVX2_FLOAT_ADD=1 and SPU_ADD_PRODUCTION_WRAPPER=1.
+Clang 17 -O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG ASan/UBSan:
+363,241,472 differential lane comparisons passed, including the
+actual extracted wrapper result, four rounding modes and FTZ/DAZ
+settings. This tests the exact FA/FS wrapper source, but not the
+complete production header or the full project.
+
+The updated Python CMake test ran 52 configure/reconfigure cases,
+checking all 12 original option-to-definition pairs, inherited
+ON/OFF, every independent OFF override and ON override, override
+removal and legacy-profile isolation. All passed. The new
+standalone CMake/launcher wiring was built and run in Release
+with Clang 17 and GCC 14.2 using explicitly mocked test bodies
+and mocked header guards: 9/9 ON and 7/7 OFF for each compiler
+(32 smoke runs total). These smoke tests prove the wiring, not
+the real wrapper arithmetic or availability-skip path on an older
+host. The exact tested policy, CMake project, launcher, gate and
+Python fixture blob hashes match:
+8300e9ce72c992a4d5254ebbb017755a3b5de59e,
+5a747ddd1fbd7c82ee23e9f7b402140bda111a7b,
+9935ff4ca0415ac073bbbf7c30e53eb3d2813e84,
+300d3c7d06ab13cc37d4c582690b1fd475c39143,
+2d345fc58f4cf2bf6ea8d8e0cac4990c46e60a86.
+Existing production-source test extensions and root CMake
+registration were source-reviewed, not compiled here. Direct Git
+checkout and raw GitHub access remain DNS-blocked, and there were
+no CI runs at the starting head. The full real-header matrix
+requires a complete checkout; instructions in
+XRD664_BUILD_PROFILE.md. Windows integration, actual job replay,
+title profiling and FPS remain unverified. No new performance
+claim; keep the PR draft.

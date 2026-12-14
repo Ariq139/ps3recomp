@@ -43,6 +43,8 @@ int main(void)
 #define CHECK_OP(op,...) do { if(!same(spu_##op(__VA_ARGS__),spu_##op##_ref(__VA_ARGS__))) { \
     fprintf(stderr,"mode=%u iteration=%u op=" #op "\n",m,i); return 1; } } while(0)
             CHECK_OP(fa,a,b); CHECK_OP(fs,a,b); CHECK_OP(fm,a,b);
+            CHECK_OP(fceq,a,b); CHECK_OP(fcgt,a,b);
+            CHECK_OP(fcmeq,a,b); CHECK_OP(fcmgt,a,b);
             CHECK_OP(fma,a,b,c); CHECK_OP(fms,a,b,c); CHECK_OP(fnms,a,b,c);
 #undef CHECK_OP
 #define CHECK_PAIR(op,kind) do { spu_fma_pair_result r=spu_fma_pair(op,a,b,c,b,c,a); \
