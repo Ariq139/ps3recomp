@@ -82,3 +82,10 @@ if(PS3RECOMP_XRD664_AVX2_FMA_PACK AND PS3RECOMP_XRD664_AVX2_FMA_EXTENDED)
     xrd_spu_check(xrd_spu_fma_extended_avx2 tests/test_spu_avx2_fma_extended.c 3
         SPU_FMA_EXTENDED_PRODUCTION_WRAPPER=1)
 endif()
+
+# Long-list reset cache matching is independently opt-in. Exercise the
+# actual resolved runtime definition in both existing x86 ISA variants.
+if(PS3RECOMP_XRD664_RESET_SIMD_MATCH)
+    xrd_spu_check(xrd_spu_reset_match_sse2 tests/test_spu_job_reset_match.c 1)
+    xrd_spu_check(xrd_spu_reset_match_avx2 tests/test_spu_job_reset_match.c 3)
+endif()

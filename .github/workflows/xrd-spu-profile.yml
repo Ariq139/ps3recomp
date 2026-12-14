@@ -41,3 +41,9 @@ jobs:
           cmake -S tests/xrd_spu_profile -B build/xrd-fma-check -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_XRD_OPTIMIZE=ON -DPS3RECOMP_XRD664_AVX2_FMA_EXTENDED=ON
           cmake --build build/xrd-fma-check --target xrd_spu_fma_extended_avx2 --parallel 2
           build/xrd-fma-check/xrd_spu_fma_extended_avx2
+      - name: Verify explicitly enabled SPURS reset-cache matcher
+        run: |
+          cmake -S tests/xrd_spu_profile -B build/xrd-reset-check -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_XRD_OPTIMIZE=ON -DPS3RECOMP_XRD664_RESET_SIMD_MATCH=ON
+          cmake --build build/xrd-reset-check --target xrd_spu_reset_match_sse2 xrd_spu_reset_match_avx2 --parallel 2
+          build/xrd-reset-check/xrd_spu_reset_match_sse2
+          build/xrd-reset-check/xrd_spu_reset_match_avx2

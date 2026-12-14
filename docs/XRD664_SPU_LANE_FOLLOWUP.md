@@ -1753,3 +1753,101 @@ clang -std=c17 -O2 -mavx2 -ffp-contract=off -frounding-math -Wall -Wextra -Werro
 clang -std=c17 -O3 -mavx2 -ffp-contract=off -frounding-math -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSPU_FMA_EXTENDED_BENCH tests/test_spu_avx2_fma_extended.c -o /tmp/bench_ext -lm
 taskset -c 2 /tmp/bench_ext
 ```
+
+
+## Follow-up: SIMD long SPURS reset-cache key matching (Dec 14)
+
+The worker-private reset-plan cache recognizes equivalent input
+geometry despite varying nonzero source EAs. Its original matcher
+repeatedly decodes the big-endian size/address pair for every entry
+of each candidate. In the opt-in PS3RECOMP_XRD664_RESET_SIMD_MATCH
+build, the validated long-list path (16 or more input entries)
+compares two entries at a time with SSE2 or four with existing
+AVX2. Only the masked 15-bit input sizes matter when both source
+addresses are nonzero and provably cannot wrap. In little-endian
+raw bytes the size mask is 0xff7f0000 in every even dword. Check
+the odd address dwords for zero and conservatively for a top
+16-bit guest address field of 0xffff (including an OR-induced
+false positive); then compare effective sizes. Every possible
+wrap/zero-EA chunk falls back to the original scalar rule from
+the first unprocessed entry. The scalar check still covers
+cache entries with full 32-bit sizes, tails, short lists and
+all invalid descriptor shapes. No vector access past the
+validated complete input list. No new cache fields, cached
+payloads or pointers, replacement/rejection semantics, staging
+key, copy order, locking or LS clear policy change. The default
+compiled path is unchanged. This optimization requires the
+existing reset-range/plan-cache runtime switches and is bypassed
+when write-watch reset succeeds; it is not a faster LS memset.
+No re-lift and no forced ISA flags.
+
+### Validation
+
+Exact local production header and fixture blobs:
+90fef812abd02fd6ad7174a36eed09980ea02059,
+5dc43537915b7262ffa3013ed2220467232a326a.
+The copied original cache, reset-plan and stage-plan dependencies
+matched their repository hashes
+78a7f2cb8f0fc52b373cb7ffd0fdde03e5810440,
+dcb66d1edcc3d1cbee5b5bdaac762d11a674e4cd,
+c3e2938e86111bac8ae4d4316f257862b92356b4.
+
+Clang 17 C17 -O2 -Wall -Wextra -Werror -UNDEBUG ASan/UBSan:
+1,223,770 exact matcher comparisons and 750,000 full cached-plan
+comparisons per build with SSE2-only, AVX2, explicit feature OFF,
+and a simulated non-SSE2 preprocessor fallback. GCC -O2 passed both
+enabled ISA variants. Compare actual new matcher against the old
+scalar rule and cache result/entire plan against the previous
+cache and fresh uncached planner, including identical replacement
+counts. Covers all legal descriptor list shapes, selected size
+and EA extrema at every entry, exact end/wrap and skipped-entry
+cases, input flags, 250,000 randomized descriptor pairs, invalid
+counts, scalar-key mutations and one-byte-unaligned allocations
+ending at the descriptor boundary. The simulated non-SSE2 path
+is not an ARM host test. All 64 real CMake configure/reconfigure
+cases for 14 mappings passed, including independent explicit
+ON/OFF and removal. Root registration source-reviewed; local
+direct Git checkout remains DNS-blocked. Added branch CI for the
+actual production header using the existing separately compiled
+baseline launchers and resolved runtime definitions, both SSE2
+and AVX2; default nine/seven regression matrix retained.
+
+### Measurement and rejected alternatives
+
+Pinned Xeon Platinum 8573C logical CPU 2, Clang 17 -O3,
+1,024 resident descriptors, 300,000 complete cached reset-plan
+lookups per arm, seven alternating-order pairs. Identical old
+and new wrapper signatures and cache structures; both perform
+plan copies and miss planning. Medians ns/lookup, not gameplay:
+
+| Input count / shape pattern | SSE2 old | New | AVX2 old | New |
+| --- | ---: | ---: | ---: | ---: |
+| 16, one layout / varying EAs | 50.900 | 28.108 | 55.333 | 20.372 |
+| 24, one layout / varying EAs | 75.058 | 33.919 | 80.467 | 24.341 |
+| 16, four randomly selected layouts | 66.451 | 35.117 | 81.137 | 33.024 |
+| 24, four randomly selected layouts | 82.076 | 41.186 | 120.050 | 35.730 |
+| 16, sixteen layouts / cache pressure | 76.694 | 81.305 | 80.970 | 89.620 |
+| 24, sixteen layouts / cache pressure | 111.960 | 109.097 | 125.564 | 122.018 |
+
+For repeated 16/24-entry geometry with varying EAs, the savings
+are 44.8–54.8% on SSE2 and 63.2–69.8% on AVX2. The short-list
+scalar path still shows guard/code-layout timing effects in some
+arms (worst final short-list median regression 15.0%). The
+16-layout 16-entry miss-heavy arm regressed 6.0% SSE2 and 10.7%
+AVX2. Early candidates that canonicalized every list into a
+new normalized key, used full-list memcmp before scalar comparison,
+or applied MRU and SIMD to all lengths had additional mixed/miss
+regressions. Retain only the independent long-list experiment,
+OFF by default even with XRD ON. No workload distribution,
+actual LS reset, Windows job replay or FPS gain established.
+
+```sh
+clang -std=c17 -O2 -mavx2 -DSPU_JOB_RESET_SIMD_MATCH=1 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_job_reset_match.c -o /tmp/test_reset_match
+/tmp/test_reset_match
+clang -std=c17 -O3 -mavx2 -DSPU_JOB_RESET_SIMD_MATCH=1 -D_POSIX_C_SOURCE=200809L -DSPU_RESET_MATCH_BENCH -Wall -Wextra -Werror -UNDEBUG tests/test_spu_job_reset_match.c -o /tmp/bench_reset_match
+taskset -c 2 /tmp/bench_reset_match
+python tools/test_xrd_lane_cmake.py
+```
+
+Native Windows integration, actual SPURS jobs and workload
+frequency remain unverified. Keep the PR draft.

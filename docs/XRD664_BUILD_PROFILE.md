@@ -27,6 +27,7 @@ optimizations. The profile remains experimental.
 | PS3RECOMP_XRD664_AVX2_FLOAT_ADD | OFF | ON (AVX2 TUs only; FA/FS fallback) |
 | PS3RECOMP_XRD664_AVX2_FMA_PACK | OFF | ON (AVX2 TUs without fast math) |
 | PS3RECOMP_XRD664_AVX2_FMA_EXTENDED | OFF | OFF (explicit experiment; requires AVX2 FMA pack) |
+| PS3RECOMP_XRD664_RESET_SIMD_MATCH | OFF | OFF (explicit experiment; long reset-cache keys) |
 | PS3RECOMP_XRD664_AVX2_FLOAT_TO_INT | OFF | ON (AVX2 TUs only) |
 | PS3RECOMP_XRD664_X86_INTEGER_LANES | OFF | ON (SSE4.1 TUs only; quadword bit shifts/rotate, CLZ, dynamic bit masks/gathers, selected halfword multiplies/MPYHHA, SUMB, XSWD, CGX/BGX) |
 | PS3RECOMP_XRD664_LOCK_SHARDS | OFF | ON on Windows |
@@ -217,3 +218,23 @@ it for a release. The ordinary pack implementation and all other
 ISA paths remain available. Explicit opt-in registers the
 `xrd_spu_fma_extended_avx2` production-wrapper test in the standalone
 matrix; the strict default ON/OFF runner remains nine/seven tests.
+
+
+### Additional explicit SPURS reset-cache experiment
+
+`-DPS3RECOMP_XRD664_RESET_SIMD_MATCH=ON` enables vectorized reset
+geometry matching in existing x86 SSE2/AVX2 GCC/Clang translation
+units. It is relevant only when `SPU_JOB_PLAN_CACHE=1` and
+`SPU_JOB_RESET_RANGES=1` select reset-plan caching for immutable job
+descriptors and write-watch reset has not already succeeded. Only
+complete validated 256-byte descriptors with at least 16 input
+entries are considered for SIMD matching. Cache entries, short lists,
+possible address wraps and skipped/zero-EA cases retain scalar
+matching. The staging key, replacement policy, reset plan and actual
+LS clearing/copies are unchanged. No new ISA requirement or re-lift.
+It deliberately does not inherit XRD ON because short and cache-miss
+heavy synthetic workloads can regress. Enable it only after a
+representative title A/B. Explicit opt-in also registers two additional
+standalone tests, `xrd_spu_reset_match_sse2` and
+`xrd_spu_reset_match_avx2`; the default strict nine/seven test counts
+remain unchanged.

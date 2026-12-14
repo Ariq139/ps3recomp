@@ -20,8 +20,10 @@ MAPPING = (
     ("AVX2_FLOAT_MUL", "SPU_AVX2_FLOAT_MUL"),
     ("AVX2_INT_TO_FLOAT", "SPU_AVX2_INT_TO_FLOAT"),
     ("AVX2_FMA_EXTENDED", "SPU_AVX2_FMA_EXTENDED"),
+    ("RESET_SIMD_MATCH", "SPU_JOB_RESET_SIMD_MATCH"),
 )
 OPTIONS = tuple("PS3RECOMP_XRD664_" + option for option, _ in MAPPING)
+EXPLICIT_ONLY = frozenset(("PS3RECOMP_XRD664_AVX2_FMA_EXTENDED", "PS3RECOMP_XRD664_RESET_SIMD_MATCH"))
 
 
 class XrdLaneCmake(unittest.TestCase):
@@ -48,7 +50,7 @@ class XrdLaneCmake(unittest.TestCase):
             n = len(OPTIONS)
             check(("OFF",)*n)
             check(("OFF",)*n, "-DPS3RECOMP_OPTIMIZE=ON")
-            inherited = ("ON",)*(n-1) + ("OFF",)
+            inherited = tuple("OFF" if name in EXPLICIT_ONLY else "ON" for name in OPTIONS)
             check(inherited, "-DPS3RECOMP_XRD_OPTIMIZE=ON")
             cache = (p / "build/CMakeCache.txt").read_text()
             for name in OPTIONS:
@@ -57,8 +59,10 @@ class XrdLaneCmake(unittest.TestCase):
             for i, name in enumerate(OPTIONS):
                 check(tuple("OFF" if j == i else inherited[j] for j in range(n)), "-D"+name+"=OFF")
                 check(inherited, "-U"+name)
-            check(("ON",)*n, "-D"+OPTIONS[-1]+"=ON")
-            check(inherited, "-U"+OPTIONS[-1])
+            for i, name in enumerate(OPTIONS):
+                if name in EXPLICIT_ONLY:
+                    check(tuple("ON" if j == i else inherited[j] for j in range(n)), "-D"+name+"=ON")
+                    check(inherited, "-U"+name)
             check(("OFF",)*n, "-DPS3RECOMP_XRD_OPTIMIZE=OFF")
             for i, name in enumerate(OPTIONS):
                 check(tuple("ON" if j == i else "OFF" for j in range(n)), "-D"+name+"=ON")
