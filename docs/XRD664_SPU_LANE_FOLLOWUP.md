@@ -1256,3 +1256,92 @@ full-project registration are source-reviewed only. Windows
 build, production regression suite, actual job replay, AMD host
 performance and XRD664 gameplay FPS remain unmeasured.
 These isolated results are not a frame-rate speedup claim.
+
+
+## Follow-up: lower-cost exact AVX2 reciprocal estimate lookup (Dec 14)
+
+The previous AVX2 FREST and FRSQEST helpers look up each fraction
+by permuting every eight-entry row (four or eight rows) and blending
+the results. Retain the measured 32/64-entry production fraction
+tables and the exact integer exponent/sign rules. FREST instead
+extracts four bounded indices and loads the four scalar entries;
+FRSQEST uses one AVX2 gather with four bounded indices. FREST's
+exponent is max(253-exp,0), patched to 255 at exp=0. FRSQEST retains
+190-(exp+1)/2 and the exp=0 patch. Sign preservation for FREST and
+the unsigned FRSQEST result are unchanged. No approximate host
+reciprocal, floating arithmetic, guest-state or memory-order change.
+FI interpolation is unchanged.
+
+The new independent build override
+PS3RECOMP_XRD664_AVX2_ESTIMATES inherits PS3RECOMP_XRD_OPTIMIZE
+(default OFF). Disable independently with
+-DPS3RECOMP_XRD664_AVX2_ESTIMATES=OFF if a target CPU has unfavorable
+gather behavior. Only existing AVX2 non-scalar translation units
+use the alternative; SSE2, ARM and scalar paths and the original
+AVX2 path remain. Existing lifts need a rebuild, not a re-lift.
+The production LUT data and its existing provenance review marker
+are unchanged. No title archive or new static/dynamic frequency
+attribution was available in this session.
+
+### Validation and measurement
+
+Clang 17 C17 ASan/UBSan (-O2 -mavx2 -Wall -Wextra -Werror
+-UNDEBUG) and GCC 14.2 at -O2 each passed 9,083,136 differential
+lane comparisons (283,848 vector-pair cases, four operations/pairs,
+two references, four lanes). All 256 exponents, both signs, all
+fraction-table indices, selected low-bit and boundary patterns,
+250,000 randomized pairs, direct estimates and both composed
+estimate->FI results. Compares to the copied previous AVX2
+arithmetic and scalar integer formulation; the fixture's 96
+fraction values were checked against the production source.
+The exact tested helper and fixture blobs match
+24c81b3b3570d7681ef37008c08546b97e8c5bc2 and
+a2fba3a8313d8786662a35af4ed3fc2130933d54.
+
+Standalone Release CMake/CTest using the new fixture registration
+passed (1/1); the baseline x86-64 launcher skips when AVX2 is
+unavailable. The exact updated policy and reconfigure test
+(351c7e1741fda91f17f1c04c2ea17cba728e98d5 and
+7e0c161356d188a4069afececde8d19a03136635) passed all six real
+configure/reconfigure configurations for eight SIMD options,
+including explicit OFF, override removal and profile OFF.
+
+Pinned Intel Xeon Platinum 8573C logical CPU 2, Clang 17 -O3,
+256 resident input vectors, four million iterations per timed arm,
+seven alternating-order pairs. Independent throughput uses four
+accumulators; dependent chains feed each estimate into unchanged
+FI, XOR a varying input and feed the result into the next estimate.
+Both are isolated synthetic workloads, not a title instruction mix.
+
+| Operation | Previous ns/iteration | New ns/iteration | Reduction |
+| --- | ---: | ---: | ---: |
+| FREST independent | 4.306 | 3.265 | 24.2% |
+| FRSQEST independent | 6.957 | 2.556 | 63.3% |
+| FREST + FI dependent | 15.229 | 13.834 | 9.2% |
+| FRSQEST + FI dependent | 18.013 | 16.791 | 6.8% |
+
+The FREST gather alternative improved independent throughput but
+regressed the dependent estimate+FI chain in a preliminary run
+(14.891 -> 17.589 ns with the preliminary FI candidate). The
+alternative FI variable-shift/single-zero-check implementation
+was not consistently faster (repeat independent median
+3.261 -> 3.381 ns). Rejected both; selected the FREST scalar lookup
+and FRSQEST gather only. The final comparisons use unchanged FI
+in both arms.
+
+```sh
+clang -std=c17 -O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_avx2_estimates.c -o /tmp/test_est
+/tmp/test_est
+clang -std=c17 -O3 -mavx2 -Wall -Wextra -Werror -UNDEBUG -D_POSIX_C_SOURCE=200809L -DSPU_ESTIMATE_BENCH tests/test_spu_avx2_estimates.c -o /tmp/bench_est
+taskset -c 2 /tmp/bench_est
+python tools/test_xrd_lane_cmake.py
+```
+
+Full checkout still fails DNS; production wrapper/CMake target
+integration source-reviewed only. The existing
+runtime/spu/tests/test_spu_float_est.c can exercise the public
+wrappers after a full checkout by enabling SPU_AVX2_ESTIMATES=1
+with the existing AVX2 compiler flags. That full regression,
+native Windows build, AMD-host timing, actual job replay and
+gameplay FPS remain unverified. Do not interpret the isolated
+results as an XRD664 speedup.

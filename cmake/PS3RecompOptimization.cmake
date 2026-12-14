@@ -65,6 +65,7 @@ macro(ps3recomp_resolve_runtime_optimizations)
             PS3RECOMP_XRD664_AVX2_FLOAT_MUL
             PS3RECOMP_XRD664_AVX2_FMA_PACK
             PS3RECOMP_XRD664_AVX2_FLOAT_TO_INT
+            PS3RECOMP_XRD664_AVX2_ESTIMATES
             PS3RECOMP_XRD664_X86_INTEGER_LANES)
         ps3recomp_optimization_value(${_ps3_feature} "${PS3RECOMP_XRD_OPTIMIZE}")
     endforeach()

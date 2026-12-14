@@ -19,6 +19,7 @@ optimizations. The profile remains experimental.
 | PS3RECOMP_XRD664_SPU_HALFWORD | OFF | ON |
 | PS3RECOMP_XRD664_SMALL_DMA | OFF | ON |
 | PS3RECOMP_XRD664_SSE_ESTIMATES | OFF | ON (SSE2-compatible compilation) |
+| PS3RECOMP_XRD664_AVX2_ESTIMATES | OFF | ON (AVX2 TUs only; FREST/FRSQEST lookup) |
 | PS3RECOMP_XRD664_AVX2_INT_TO_FLOAT | OFF | ON (AVX2 TUs only) |
 | PS3RECOMP_XRD664_SSE_FLOAT_COMPARE | OFF | ON (SSE2 TUs only) |
 | PS3RECOMP_XRD664_X86_BYTE_MASKS | OFF | ON (SSE4.1 TUs; byte permutations and insertion controls) |
@@ -31,6 +32,8 @@ optimizations. The profile remains experimental.
 
 Individual build flags are advanced overrides, not mandatory arguments. ISA
 specific code still needs the corresponding compiler target/CPU support.
+The AVX2 estimate lookup experiment has a separate OFF override because
+gather and dependent-chain costs vary across CPU microarchitectures.
 On Windows, sharding defaults to using the SPU line index; the runtime
 environment PS3RECOMP_SPU_LINE_INDEX=0 restores the global lock path. Triple
 buffering retains the fences but allocates additional per-slot resources.

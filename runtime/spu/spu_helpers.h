@@ -1998,6 +1998,15 @@ SPU__XE_INLINE u128 spu_fi(u128 a, u128 b) {
     const __m128i zero = _mm_or_si128(_mm_cmpeq_epi32(exp, _mm_setzero_si128()), _mm_cmpeq_epi32(e2, _mm_setzero_si128()));
     return spu__xe_st(_mm_andnot_si128(zero, r));
 }
+#if defined(SPU_AVX2_ESTIMATES) && SPU_AVX2_ESTIMATES
+#include "spu_avx2_estimates.h"
+SPU__XE_INLINE u128 spu_frest(u128 a) {
+    return spu__xe_st(spu_avx2_frest(spu__xe_ld(a), spu_frest_fraction_lut));
+}
+SPU__XE_INLINE u128 spu_frsqest(u128 a) {
+    return spu__xe_st(spu_avx2_frsqest(spu__xe_ld(a), spu_frsqest_fraction_lut));
+}
+#else
 /* tbl[idx] for idx < 8 * n, n eight-entry rows: one cross-lane permute per row, then a select
  * on the row number (a gather is slow on several x86 cores for four lanes). */
 SPU__XE_INLINE __m128i spu__xe_lut(const uint32_t* tbl, int n, __m128i idx) {
@@ -2030,6 +2039,7 @@ SPU__XE_INLINE u128 spu_frsqest(u128 a) {
     rexp = _mm_blendv_epi8(rexp, _mm_set1_epi32(255), _mm_cmpeq_epi32(exp, _mm_setzero_si128()));
     return spu__xe_st(_mm_or_si128(_mm_slli_epi32(rexp, 23), frac));
 }
+#endif /* SPU_AVX2_ESTIMATES */
 /* cflts/cfltu: the 24-bit significand shifted by be - 150 + (173 - i8), saturated. An exponent-0
  * lane (zero/denormal) has significand 0 but still saturates on the shift amount (sh >= 8 signed,
  * sh >= 9 unsigned; console probe, see spu__cfl_lane), which m = 0 below models without masking
