@@ -55,11 +55,12 @@ static inline int xrd_index_publish(xrd_index_write put,void *u,uint32_t ea,cons
 }
 /* 1360 triangles / 8160 bytes per chunk. Exact recorded transfer geometry,
  * including lookahead. count is the number of 16-bit indices, not triangles. */
-static inline int xrd_index_phase(const xrd_index_point *points,unsigned vertices,
+typedef int (*xrd_index_keep_fn)(const void *,unsigned,unsigned,unsigned);
+static inline int xrd_index_phase_impl(const void *points,unsigned vertices,
     uint32_t src,uint32_t dst,unsigned count,int cull,xrd_index_read get,xrd_index_write put,
-    void *u,unsigned *kept)
+    void *u,unsigned *kept,xrd_index_keep_fn keep)
 {
-    if(!points||!vertices||vertices>65536u||!count||count%3||count>196608u||
+    if(!keep||!points||!vertices||vertices>65536u||!count||count%3||count>196608u||
        !get||!put||!kept||src<0x10000u||dst<0x10000u||((src|dst)&15u))return -1;
     const unsigned chunk=4080;uint64_t read_bytes=count<chunk?((count*2u+15u)&~15u):(uint64_t)(count/chunk+1)*8160u;
     if((uint64_t)src+read_bytes>UINT64_C(0x100000000)||(uint64_t)dst+2ull*count>UINT64_C(0x100000000)||
@@ -73,11 +74,17 @@ static inline int xrd_index_phase(const xrd_index_point *points,unsigned vertice
         for(unsigned i=0;i<current;i+=3){
             unsigned a=xrd_index_be16(b+2*i),q=xrd_index_be16(b+2*i+2),c=xrd_index_be16(b+2*i+4);
             if(a>=vertices||q>=vertices||c>=vertices)return -1;
-            if(!cull||xrd_index_keep(points[a],points[q],points[c])){memmove(b+2*n,b+2*i,6);n+=3;}
+            if(!cull||keep(points,a,q,c)){memmove(b+2*n,b+2*i,6);n+=3;}
         }
         if(xrd_index_publish(put,u,dst+2*total,b,2*n))return -1;
         total+=n;done+=current;current=next;slot^=1;
     }
     *kept=total;return 0;
 }
+static inline int xrd_index_keep_double(const void *points,unsigned a,unsigned b,unsigned c)
+{ const xrd_index_point *p=points;return xrd_index_keep(p[a],p[b],p[c]); }
+static inline int xrd_index_phase(const xrd_index_point *points,unsigned vertices,
+    uint32_t src,uint32_t dst,unsigned count,int cull,xrd_index_read get,xrd_index_write put,
+    void *u,unsigned *kept)
+{ return xrd_index_phase_impl(points,vertices,src,dst,count,cull,get,put,u,kept,xrd_index_keep_double); }
 #endif
