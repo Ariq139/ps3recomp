@@ -1175,3 +1175,84 @@ Git checkout still fails DNS. No native Windows integration,
 actual job replay, game files, phase profile or FPS measurement.
 The previous supplied raw-image archive was not present in this
 environment; no new title-specific frequency attribution.
+
+
+## Follow-up: exact native halfword multiply, byte sum, sign extension
+and extended carry/borrow (Dec 14)
+
+Seven existing x86 integer helpers now avoid unnecessary dword
+multiplication, scalar byte extraction or 64-bit lane widening:
+
+* MPYH uses one halfword shift and PMULLW. Only the high product
+  halfword contributes, so signedness cannot change the low 16 bits.
+* MPYHH uses PMADDWD with the other halfword zero; MPYHHU combines
+  unsigned high and low halfword products in the original word order.
+* SUMB sums adjacent unsigned bytes with PMADDUBSW (maximum pair 510,
+  no saturation), then PMADDWD (maximum word sum 1020). RB occupies
+  the high halfword, RA the low halfword, exactly as before.
+* XSWD duplicates the odd word of each SPU doubleword and inserts
+  the corresponding sign fill in its even word.
+* CGX uses unsigned add overflow or all-ones sum with incoming bit
+  zero set; BGX uses unsigned RB > RA or equality with incoming bit
+  zero set. All other bits of the third operand remain irrelevant.
+
+No new flag: these use PS3RECOMP_XRD664_X86_INTEGER_LANES (inherits
+the opt-in XRD profile). Existing SPU_X86 SSE4.1/non-scalar guard,
+original fallback and ARM paths are preserved. No new ISA flag
+for production; rebuild existing lifts, no re-lift. No changes
+to queue ordering, memory synchronization or architectural state
+commits. No archive of the title's generated jobs was available in
+this session, so no static or dynamic frequency attribution is made.
+
+### Validation and measurements
+
+Clang 17 C17, -O2 -Wall -Wextra -Werror -UNDEBUG, ASan/UBSan:
+3,726,968 full-vector comparisons per SSE4.1-only and AVX2 build.
+Each of 266,212 inputs is compared against the previous x86
+arithmetic and an independent scalar formulation for all seven
+operations. Covers all 65,536 halfword patterns with randomized
+other operands, selected signed/unsigned extrema, 200,000 randomized
+vectors including equality and complement cases, and both carry bits.
+GCC 14.2 also passed both builds without sanitizers. A standalone
+CMake Release build of the new CTest registration passed (1/1);
+the test has a baseline x86-64 launcher that skips on an unsupported
+host. This does not validate the full project CMake build.
+
+Pinned Intel Xeon Platinum 8573C logical CPU 0, Clang 17 -O3,
+four independent accumulators, 256 resident vector inputs, four
+million operations per timed arm, seven alternating-order pairs.
+Medians in ns/four lanes, including loop/accumulation/load costs:
+
+| Helper | SSE4.1 old | SSE4.1 new | AVX2 old | AVX2 new |
+| --- | ---: | ---: | ---: | ---: |
+| MPYH | 0.721 | 0.406 | 0.742 | 0.452 |
+| MPYHH | 0.575 | 0.500 | 0.720 | 0.600 |
+| MPYHHU | 0.814 | 0.651 | 0.787 | 0.706 |
+| SUMB | 5.211 | 1.122 | 5.542 | 1.030 |
+| XSWD | 0.640 | 0.472 | 0.664 | 0.363 |
+| CGX | 1.844 | 1.108 | 1.806 | 1.433 |
+| BGX | 2.121 | 1.005 | 2.197 | 1.234 |
+
+MPYU and ORX alternatives were rejected after two preliminary
+benchmark passes: MPYU was inconsistent across ISAs/runs and ORX
+was slower (second AVX2 run 0.691 -> 0.770 ns/vector). Both
+passed correctness but their original implementations remain.
+The final benchmark includes only the retained helpers.
+
+```sh
+clang -std=c17 -O2 -msse4.1 -mno-avx -mno-avx2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_x86_integer_misc.c -o /tmp/test_misc
+/tmp/test_misc
+clang -std=c17 -O2 -mavx2 -Wall -Wextra -Werror -UNDEBUG -fsanitize=address,undefined tests/test_spu_x86_integer_misc.c -o /tmp/test_misc_avx2
+/tmp/test_misc_avx2
+clang -std=c17 -O3 -mavx2 -Wall -Wextra -Werror -UNDEBUG -D_POSIX_C_SOURCE=200809L -DSPU_MISC_BENCH tests/test_spu_x86_integer_misc.c -o /tmp/bench_misc
+taskset -c 0 /tmp/bench_misc
+```
+
+Exact local tested blob hashes: helper
+2242c6d1e444e06356eebb77b8be0194774924f1; fixture
+ac24b90fe7a5095306fca6f143abf167492581cc. GitHub blob hashes
+match. Full Git checkout still fails DNS; wrapper integration and
+full-project registration are source-reviewed only. Windows
+build, production regression suite, actual job replay, AMD host
+performance and XRD664 gameplay FPS remain unmeasured.
+These isolated results are not a frame-rate speedup claim.

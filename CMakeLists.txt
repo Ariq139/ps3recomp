@@ -653,6 +653,10 @@ if(PS3RECOMP_BUILD_TESTS)
     # An ISA-specific fixture must not silently test the scalar fallback.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$"
        AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND NOT MSVC)
+        add_executable(test_spu_x86_integer_misc tests/test_spu_x86_integer_misc.c)
+        target_compile_options(test_spu_x86_integer_misc PRIVATE -msse4.1 -mno-avx -mno-avx2 -UNDEBUG)
+        add_test(NAME spu_x86_integer_misc COMMAND test_spu_x86_integer_misc)
+        set_tests_properties(spu_x86_integer_misc PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
         add_executable(test_spu_sse_float_compare tests/test_spu_sse_float_compare.c)
         target_compile_options(test_spu_sse_float_compare PRIVATE -msse2 -mno-avx -mno-avx2 -UNDEBUG)
         add_test(NAME spu_sse_float_compare COMMAND test_spu_sse_float_compare)
