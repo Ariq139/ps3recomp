@@ -807,7 +807,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
         (unsigned long long)fp, entry, args_ea, image_id);
 
     if (owned)
-        spu_run_lifted_job_abi_context(owned, ls, args_ea, image_id, 0, 0, 0);
+        spu_run_lifted_job_abi_context(owned, fn, ls, args_ea, image_id, 0, NULL, NULL);
     else
         spu_run_lifted_job_img(fn, ls, args_ea, image_id);
 
